@@ -1,0 +1,52 @@
+# Built-in agent definition: Kiro CLI (`kiro-cli`), called `kiro` in tenawa.
+# Options were read from `kiro-cli --help` and `kiro-cli chat --help` (kiro-cli
+# 3.11.0) on 2026-12-16, from the vendor's own release unpacked in a scratch
+# folder.
+# On 2026-12-17 it was started through tenawa in an isolated lab, offline: the
+# vendor's release unpacked in a scratch folder and run under a wrapper that
+# denied the network and the launch of a browser, with an empty home, 14 seconds
+# per run, no model call, no sign-in. So only its first screens were seen, once,
+# signed out. Seen (3.11.0):
+# `kiro-cli chat -- <prompt>` and `kiro-cli chat --trust-all-tools -- <prompt>`
+# were accepted, the row said `agent: kiro`, `program: kiro-cli`, `state:
+# unknown`, and the screen was "You are not logged in. Login now?" (Yes / No) in
+# all three runs. So prompt arrival, any state but `unknown` and the effect of
+# `--trust-all-tools` are NOT seen.
+# The format is described in `definitions/example.toml`.
+
+# The name callers use is the product's, the program is `kiro-cli` (the same
+# split as `agy`, whose product is the Antigravity CLI). A program named plain
+# `kiro` is Kiro's editor, not this agent, and is not listed below.
+name = "kiro"
+
+# A native universal executable (`kiro-cli`): the OS reports that name.
+programs = ["kiro-cli"]
+
+# `kiro-cli chat [OPTIONS] [INPUT]`: "AI assistant in your terminal". Its first
+# argument `chat` is a subcommand of the program, and it is the one that takes
+# the prompt.
+command = ["kiro-cli", "chat"]
+
+# `[INPUT]`: "The first question to ask". The `--` ends the options, so a prompt
+# that starts with `-` stays the input. `chat --help` lists NO subcommands of
+# its own (its help has options and the one argument, no `Commands:` section),
+# so there is no word behind `chat --` that could be run as a subcommand, and
+# every prompt is handed over (`prompt_at_start` is left at its default, `any`),
+# also one that names a top-level command (`login`, `update`, `mcp`, ...). That
+# the `--` form is read so by the real program was NOT probed: it was not
+# started, and its help shows no example of it.
+# Seen on 2026-12-17 (3.11.0, signed out): the program started with the argv
+# built as written here, and a prompt that is a command name (`whoami`) did not
+# run as one: the login question was the screen, as for any other prompt. That
+# the `--` form is read as the first question is NOT seen: the login question
+# came first.
+prompt_args = ["--", "{prompt}"]
+
+# `-a, --trust-all-tools`: "Allows the model to use any tool to run commands
+# without asking for confirmation".
+bypass_args = ["--trust-all-tools"]
+
+# No option that would make the program report its status was found in its
+# help, and none of the three runs showed a state other than `unknown` (the
+# screen was the login question).
+status_args = []

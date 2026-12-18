@@ -1,0 +1,25 @@
+# Built-in agent definition: OpenCode.
+# Options were read from `opencode --help` (OpenCode 1.18.22).
+# The format is described in `definitions/example.toml`.
+
+name = "opencode"
+
+# The installed program is native: the OS reports the name `opencode`.
+programs = ["opencode"]
+
+command = ["opencode"]
+
+# `opencode [project]` takes `--prompt` ("prompt to use"); its positional
+# argument is a folder, not a prompt. The value is attached with `=`, so a
+# prompt that starts with `-` or names a subcommand stays the value of this
+# option (`opencode --prompt=upgrade --help` prints the help of `opencode`,
+# not of `opencode upgrade`; seen with 1.18.22).
+prompt_args = ["--prompt={prompt}"]
+
+# "auto-approve permissions that are not explicitly denied (dangerous!)".
+bypass_args = ["--auto"]
+
+# OpenCode has no option that makes it report its status to the terminal, and
+# it reports none by itself. A plug-in on the person's side can do it
+# (`guide/opencode-status-plugin.md`); tenawa does not install it.
+status_args = []

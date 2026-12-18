@@ -1,0 +1,30 @@
+[package]
+name = "tenawa-agents"
+description = "tenawa agent definitions: built-in and user-defined agent programs"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+exclude.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+chrono = { version = "0.4.45", default-features = false, features = ["std"] }
+ruzstd = { version = "0.9.1", default-features = false, features = ["std"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+tenawa-core = { version = "0.1.0", path = "../tenawa-core" }
+tenawa-session = { version = "0.1.0", path = "../tenawa-session" }
+thiserror = "2.0.21"
+toml = "1.2.1"
+
+[dev-dependencies]
+serde_json = "1.0.154"
+tenawa-testkit = { path = "../tenawa-testkit" }

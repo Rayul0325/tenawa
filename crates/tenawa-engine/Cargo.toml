@@ -1,0 +1,36 @@
+[package]
+name = "tenawa-engine"
+description = "tenawa engine connection: talks to herdr-core over its public socket API"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+exclude.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+tenawa-core = { version = "0.1.0", path = "../tenawa-core" }
+thiserror = "2.0.21"
+tokio = { version = "1.54.1", features = ["full"] }
+
+# Windows only: reading the owner and the access list of a pipe and the account of this process
+# (decision 0100). The newer of the two versions that Cargo.lock already had.
+[target.'cfg(windows)'.dependencies]
+tenawa-win = { version = "0.1.0", path = "../tenawa-win" }
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Threading"] }
+
+[dev-dependencies]
+tenawa-testkit = { path = "../tenawa-testkit" }
+
+# The tests that make pipes of their own with a security descriptor of their own.
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Threading"] }

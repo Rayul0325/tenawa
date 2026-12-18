@@ -1,0 +1,2267 @@
+name: windows-probe
+
+# What a program must do to talk to the engine on Windows, found out on a
+# computer nobody owns: GitHub hands out a Windows runner for one run and
+# throws it away. The workflow downloads the engine's Windows build, checks
+# it against two SHA-256 values, starts two isolated engines (a session name
+# of the probe and scratch folders for every path the engine documents),
+# looks at the channel each one opens (a named pipe or a socket file, its
+# name, who may open it, what it answers to the first message of the
+# protocol), shows that the two stay apart, stops both, and prints what is
+# left. Every line the log is read from begins with `PROBE`.
+#
+# It starts only when someone presses the button (decision 0098). It reads
+# the repository nowhere (it does not even check it out), sends nothing out
+# (the one address it names is the engine's release site, to read from),
+# keeps nothing: the log and the step summary of the run are the result. The
+# engine commands it runs are exactly `server start` and `server stop`, each
+# with a session name of the probe, and the messages `hello`, `terminal.run`
+# and `terminal.list` of the protocol on the probe's own channel. It stops
+# only the engines it started itself; where `server stop` does not end, it
+# ends the processes that are the probe's by process id. A test
+# (xtask/tests/dist.rs) reads this file and fails if it gets another trigger
+# than the button, any permission but `contents: read`, a runner label that
+# is not `windows-latest`, a job without a time limit of at most 20 minutes,
+# an upload, a secret, an action, an address other than the release site, or
+# a request that sends something.
+#
+# The second job, `questions` (decision 0099), asks eight more questions of the engine under
+# four identities: the runner's own administrator as it is, the same account with its rights
+# cut down by Windows' own `runas /trustlevel`, and two local accounts that the job makes
+# for the purpose and removes at its end (an ordinary one and an administrator). A job is a
+# computer of its own, so it carries its own copy of the helpers. Passwords are made inside
+# the run, held as a SecureString and never put on a command line. Every answer is a line
+# `PROBE q<n>.<who>.<key>=<value>`; where a question cannot be asked the line is `unknown`
+# with the reason, and the job goes on. Tests read this file for the same things as above,
+# per job, and for the names, the engine commands and messages, and the passwords.
+#
+# Every step is written here and nowhere else, on purpose. The steps are
+# PowerShell 7 (`pwsh`, on the runner). A step that cannot find what it looks
+# for prints `PROBE unknown=<what>` and the later steps still run where they
+# can; a SHA-256 that does not match stops everything. An answer that is
+# missing is never printed as if it were a negative: the verdict lines
+# (`access_verdict`, `isolation_verdict`, `channel_kind`) say `unknown`.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    name: probe (windows-latest)
+    runs-on: windows-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: The helpers of the probe
+        timeout-minutes: 1
+        run: |
+          $dir = Join-Path $env:RUNNER_TEMP 'probe'
+          New-Item -ItemType Directory -Force -Path $dir | Out-Null
+          New-Item -ItemType File -Force -Path (Join-Path $dir 'lines.txt') | Out-Null
+          # The runner's user name is masked in the log of this run.
+          Write-Host "::add-mask::$env:USERNAME"
+          Write-Host "::add-mask::$([System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value)"
+          $lib = @'
+          $ErrorActionPreference = 'Continue'
+          $Probe = Join-Path $env:RUNNER_TEMP 'probe'
+          $LinesFile = Join-Path $Probe 'lines.txt'
+          $StateFile = Join-Path $Probe 'state.json'
+          $StopFile = Join-Path $Probe 'stop'
+          # The engine wants its state inside the user profile: the scratch folders are there.
+          $ScratchRoot = Join-Path $env:USERPROFILE 'tnw-probe'
+          # Only for printing: names that may be the engine's. Candidates are picked by
+          # Pick-Pipes (the session name, then herdr, then a lone new pipe).
+          $Interesting = 'herdr|hc|tnw'
+          $Pinned = 'a8984634c35b58ba82d0aec078d5a5e6004da01d5a25b3daf822ab5e31c7312b'
+          $UserSid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+          $Hidden = @($env:USERNAME, $UserSid) | Where-Object { $_ }
+          $EngineNames = @('herdr-core.exe', 'OpenConsole.exe')
+
+          function Hide([string]$Text) {
+              if ($null -eq $Text) { return '' }
+              foreach ($name in $Hidden) { $Text = [regex]::Replace($Text, [regex]::Escape($name), '<user>', 'IgnoreCase') }
+              return $Text
+          }
+          function Probe([string]$Key, $Value) {
+              $line = 'PROBE {0}={1}' -f $Key, (Hide ([string]$Value))
+              Write-Host $line
+              Add-Content -LiteralPath $LinesFile -Value $line
+          }
+          function Test-Stopped {
+              if (Test-Path -LiteralPath $StopFile) { Probe 'skipped' 'the archive was not accepted'; exit 0 }
+          }
+          function Get-State {
+              if (Test-Path -LiteralPath $StateFile) { return (Get-Content -Raw -LiteralPath $StateFile | ConvertFrom-Json) }
+              return [pscustomobject]@{}
+          }
+          function Set-State([string]$Name, $Value) {
+              $state = Get-State
+              $state | Add-Member -NotePropertyName $Name -NotePropertyValue $Value -Force
+              $state | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $StateFile
+          }
+          function Get-Exe {
+              $found = Get-ChildItem -LiteralPath (Join-Path $Probe 'engine') -Recurse -Filter 'herdr-core.exe' -ErrorAction SilentlyContinue | Select-Object -First 1
+              if ($found) { return $found.FullName }
+              return $null
+          }
+          function Get-Pipes {
+              try {
+                  return @([System.IO.Directory]::GetFiles('\\.\pipe\') | ForEach-Object { $_ -replace '^\\\\\.\\pipe\\', '' } | Where-Object { $_ -notmatch '^PSHost\.' } | Sort-Object)
+              } catch {
+                  try { return @(Get-ChildItem '\\.\pipe\' -ErrorAction Stop | ForEach-Object { $_.Name } | Where-Object { $_ -notmatch '^PSHost\.' } | Sort-Object) }
+                  catch { Probe 'unknown' 'the list of pipes'; return @() }
+              }
+          }
+          # The pipes to try first: the ones named after the session of the probe, else the
+          # ones that name the engine, else the only new pipe there is.
+          function Pick-Pipes($New, [string]$Session) {
+              $named = @($New | Where-Object { $_ -match [regex]::Escape($Session) })
+              if ($named.Count -gt 0) { return $named }
+              $engine = @($New | Where-Object { $_ -match 'herdr' })
+              if ($engine.Count -gt 0) { return $engine }
+              if (@($New).Count -eq 1) { return @($New) }
+              return @()
+          }
+          function Get-Tree([string]$Path) {
+              if (-not (Test-Path -LiteralPath $Path)) { return @() }
+              return @(Get-ChildItem -LiteralPath $Path -Recurse -Force -File -ErrorAction SilentlyContinue | Select-Object -First 200 | ForEach-Object { $_.FullName.Substring($Path.Length) })
+          }
+          function Get-DefaultFolders {
+              return [ordered]@{
+                  appdata = Join-Path $env:APPDATA 'herdr-core'
+                  localappdata = Join-Path $env:LOCALAPPDATA 'herdr-core'
+                  userstate = Join-Path $env:USERPROFILE '.local\state\herdr-core'
+              }
+          }
+          function Get-Roots {
+              return @((Get-DefaultFolders).Values) + @($ScratchRoot)
+          }
+          function Show-DefaultFolders([string]$When) {
+              foreach ($entry in (Get-DefaultFolders).GetEnumerator()) {
+                  $tree = Get-Tree $entry.Value
+                  Probe "default_folder.$($entry.Key).$When" ("exists=$(Test-Path -LiteralPath $entry.Value) entries=$($tree.Count)")
+                  foreach ($item in ($tree | Select-Object -First 20)) { Probe "default_folder.$($entry.Key).$When.entry" $item }
+              }
+          }
+          # Socket files: a name that ends in .sock, or a reparse point that is not a folder
+          # (what a Unix-domain socket file is on Windows).
+          function Get-Sockets([string[]]$Roots) {
+              $found = @()
+              foreach ($root in $Roots) {
+                  if (-not (Test-Path -LiteralPath $root)) { continue }
+                  $found += @(Get-ChildItem -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue | Where-Object { -not $_.PSIsContainer -and ($_.Name -like '*.sock' -or (([int]$_.Attributes -band 0x400) -ne 0)) } | Select-Object -First 50 | ForEach-Object { $_.FullName })
+              }
+              return @($found | Sort-Object -Unique)
+          }
+          function Get-Who([string]$Sid) {
+              if ($Sid -eq 'S-1-5-18') { return 'SYSTEM' }
+              if ($Sid -eq $UserSid) { return 'runner-user' }
+              if ($Sid -eq 'S-1-5-32-544') { return 'Administrators' }
+              if ($Sid -eq 'S-1-1-0') { return 'Everyone' }
+              if ($Sid -eq 'S-1-5-11') { return 'Authenticated Users' }
+              if ($Sid -eq 'S-1-5-32-545') { return 'Users' }
+              if ($Sid -like 'S-1-5-5-*') { return 'logon-sid' }
+              return 'other'
+          }
+          # Prints every entry of an access list and returns how many identities outside
+          # SYSTEM, the runner's user, Administrators and the logon SID are allowed to read
+          # from or write to the thing, or to make themselves able to: read or write data
+          # (0x1, 0x2), append or, for a pipe, open another instance under its name (0x4),
+          # change its access list or its owner (WRITE_DAC 0x40000, WRITE_OWNER 0x80000), or
+          # one of the generic rights that hold them: GENERIC_ALL 0x10000000, GENERIC_WRITE
+          # 0x40000000, GENERIC_READ 0x80000000 (the sign bit of the 32-bit value).
+          function Test-Access($Rules, [string]$RightsProperty, [string]$Label) {
+              $outside = 0
+              foreach ($rule in $Rules) {
+                  $sid = $rule.IdentityReference.Value
+                  $who = Get-Who $sid
+                  $rights = $rule.PSObject.Properties[$RightsProperty].Value
+                  $value = [int]$rights
+                  $touches = ($rule.AccessControlType -eq 'Allow') -and ((($value -band 0x500C0007) -ne 0) -or ($value -lt 0))
+                  $shown = if ($who -eq 'other') { "other($sid)" } else { $who }
+                  Probe "$Label.entry" ("{0} {1} {2} reads_or_writes={3}" -f $shown, $rule.AccessControlType, $rights, $touches)
+                  if ($touches -and ($who -notin @('SYSTEM', 'runner-user', 'Administrators', 'logon-sid'))) { $outside++ }
+              }
+              Probe "$Label.outside_identities" $outside
+              return $outside
+          }
+          function Get-EngineProcesses {
+              return @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { $_.Name -in $EngineNames })
+          }
+          function Show-Processes([string]$When) {
+              $found = @(Get-EngineProcesses)
+              Probe "processes.$When" "count=$($found.Count)"
+              foreach ($p in $found) {
+                  Probe "process.$When" ("name=$($p.Name) pid=$($p.ProcessId) parent=$($p.ParentProcessId) session=$($p.SessionId) command=$($p.CommandLine)")
+              }
+          }
+          # What belongs to the probe: engine programs that were not there before it began,
+          # whatever names the probe's session on its command line, and their descendants.
+          function Get-Owned {
+              $before = @((Get-State).pids_before)
+              $all = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue)
+              $owned = @{}
+              foreach ($p in $all) {
+                  $mine = ($p.Name -in $EngineNames -and $before -notcontains [int]$p.ProcessId) -or ($p.CommandLine -like '*tnw-probe-*' -and [int]$p.ProcessId -ne $PID)
+                  if ($mine) { $owned[[int]$p.ProcessId] = $p }
+              }
+              $grew = $true
+              while ($grew) {
+                  $grew = $false
+                  foreach ($p in $all) {
+                      if ((-not $owned.ContainsKey([int]$p.ProcessId)) -and $owned.ContainsKey([int]$p.ParentProcessId) -and [int]$p.ProcessId -ne $PID) {
+                          $owned[[int]$p.ProcessId] = $p
+                          $grew = $true
+                      }
+                  }
+              }
+              return @($owned.Values)
+          }
+          function End-Owned([string]$Why) {
+              foreach ($p in @(Get-Owned | Sort-Object ProcessId -Descending)) {
+                  Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue
+                  Probe 'ended_by_process_id' ("{0} name={1} pid={2}" -f $Why, $p.Name, $p.ProcessId)
+              }
+          }
+          function Read-Shared([string]$Path) {
+              try {
+                  $stream = [System.IO.File]::Open($Path, 'Open', 'Read', 'ReadWrite')
+                  try { return (New-Object System.IO.StreamReader($stream)).ReadToEnd() } finally { $stream.Dispose() }
+              } catch { return '' }
+          }
+          # The only way the engine is ever run here: `server start` or
+          # `server stop`, always with the session name of the probe and the
+          # folders of the probe in its environment. A session is started once.
+          function Invoke-Engine([string]$Session, [string]$Scratch, [string[]]$EngineArgs) {
+              if ($Session -notmatch '^tnw-probe-[ab]$') { throw 'the engine is run only under a session name of the probe' }
+              if (("$($EngineArgs -join ' ')") -notin @('server start', 'server stop')) { throw 'only server start and server stop are run' }
+              $exe = Get-Exe
+              if (-not $exe) { throw 'there is no engine program' }
+              if ($EngineArgs[1] -eq 'start') {
+                  $started = @(@((Get-State).started) | Where-Object { $_ })
+                  if ($started -contains $Session) { throw "the session $Session was started already; it is not started again" }
+                  Set-State 'started' (@($started) + @($Session))
+              }
+              $set = [ordered]@{
+                  HC_SESSION = $Session
+                  HOME = Join-Path $Scratch 'home'
+                  XDG_RUNTIME_DIR = Join-Path $Scratch 'xdg\runtime'
+                  XDG_STATE_HOME = Join-Path $Scratch 'xdg\state'
+                  XDG_CONFIG_HOME = Join-Path $Scratch 'xdg\config'
+                  XDG_DATA_HOME = Join-Path $Scratch 'xdg\data'
+                  XDG_CACHE_HOME = Join-Path $Scratch 'xdg\cache'
+                  APPDATA = Join-Path $Scratch 'appdata'
+                  LOCALAPPDATA = Join-Path $Scratch 'localappdata'
+                  HC_SOCKET = $null
+              }
+              $saved = @{}
+              foreach ($name in $set.Keys) { $saved[$name] = [Environment]::GetEnvironmentVariable($name, 'Process') }
+              try {
+                  foreach ($name in $set.Keys) {
+                      if ($name -ne 'HC_SESSION' -and $set[$name]) { New-Item -ItemType Directory -Force -Path $set[$name] | Out-Null }
+                      [Environment]::SetEnvironmentVariable($name, $set[$name], 'Process')
+                  }
+                  $tag = ($EngineArgs -join '-')
+                  $out = Join-Path $Scratch "out-$tag.txt"
+                  $err = Join-Path $Scratch "err-$tag.txt"
+                  $p = Start-Process -FilePath $exe -ArgumentList $EngineArgs -PassThru -WindowStyle Hidden -RedirectStandardOutput $out -RedirectStandardError $err
+                  $null = $p.Handle   # keeps the exit code readable in Windows PowerShell 5.1
+                  $finished = $p.WaitForExit(30000)
+                  $code = if ($finished) { $p.ExitCode } else { 'running-after-30s' }
+                  return [pscustomobject]@{ Exit = $code; Finished = $finished; ProcessId = $p.Id; Out = (Read-Shared $out); Err = (Read-Shared $err) }
+              } finally {
+                  foreach ($name in $set.Keys) { [Environment]::SetEnvironmentVariable($name, $saved[$name], 'Process') }
+              }
+          }
+          # A connection to the engine: a named pipe ('pipe') or a socket file ('socket').
+          function Open-Channel([string]$Kind, [string]$Name, [bool]$WithRights) {
+              $utf8 = New-Object System.Text.UTF8Encoding($false)
+              if ($Kind -eq 'socket') {
+                  $socket = New-Object System.Net.Sockets.Socket -ArgumentList @([System.Net.Sockets.AddressFamily]::Unix, [System.Net.Sockets.SocketType]::Stream, [System.Net.Sockets.ProtocolType]::Unspecified)
+                  try { $socket.Connect((New-Object System.Net.Sockets.UnixDomainSocketEndPoint -ArgumentList @($Name))) }
+                  catch { $socket.Dispose(); throw }
+                  $client = New-Object System.Net.Sockets.NetworkStream -ArgumentList @($socket, $true)
+              } elseif ($WithRights) {
+                  $rights = [System.IO.Pipes.PipeAccessRights]'ReadData, WriteData, ReadPermissions'
+                  $client = New-Object System.IO.Pipes.NamedPipeClientStream -ArgumentList @('.', $Name, $rights, [System.IO.Pipes.PipeOptions]::None, 'None', 'None')
+                  $client.Connect(10000)
+              } else {
+                  $client = New-Object System.IO.Pipes.NamedPipeClientStream -ArgumentList @('.', $Name, [System.IO.Pipes.PipeDirection]::InOut, [System.IO.Pipes.PipeOptions]::None)
+                  $client.Connect(10000)
+              }
+              $writer = New-Object System.IO.StreamWriter($client, $utf8)
+              $writer.NewLine = "`n"
+              $writer.AutoFlush = $true
+              return @{ Client = $client; Writer = $writer; Reader = (New-Object System.IO.StreamReader($client, $utf8)); Id = 0; Kind = $Kind }
+          }
+          # One request and its answer; the whole call, notes on the way included, is
+          # bound to 30 s.
+          function Send-Rpc($Connection, [string]$Method, $Params) {
+              $Connection.Id = $Connection.Id + 1
+              $request = [ordered]@{ jsonrpc = '2.0'; id = $Connection.Id; method = $Method; params = $Params } | ConvertTo-Json -Depth 6 -Compress
+              $Connection.Writer.WriteLine($request)
+              $clock = [System.Diagnostics.Stopwatch]::StartNew()
+              while ($clock.ElapsedMilliseconds -lt 30000) {
+                  $task = $Connection.Reader.ReadLineAsync()
+                  $left = [int](30000 - $clock.ElapsedMilliseconds)
+                  if ($left -lt 1 -or -not $task.Wait($left)) { break }
+                  if ($null -eq $task.Result) { throw "the channel closed while waiting for $Method" }
+                  $message = $task.Result | ConvertFrom-Json
+                  if ($message.id -eq $Connection.Id) { return $message }
+              }
+              throw "no answer to $Method within 30 s"
+          }
+          # What an answer was: Ok only when the engine answered with a result.
+          function Invoke-Rpc($Connection, [string]$Method, $Params) {
+              $answer = [pscustomobject]@{ Ok = $false; Result = $null; Error = ''; Message = '' }
+              try {
+                  $message = Send-Rpc $Connection $Method $Params
+                  if ($message.error) { $answer.Error = ($message.error | ConvertTo-Json -Compress -Depth 4); $answer.Message = 'the engine answered an error' }
+                  elseif (-not $message.PSObject.Properties['result']) { $answer.Message = 'the answer has no result' }
+                  else { $answer.Ok = $true; $answer.Result = $message.result }
+              } catch { $answer.Message = $_.Exception.Message }
+              return $answer
+          }
+          function Show-Answer([string]$Label, $Answer) {
+              Probe "${Label}_ok" $Answer.Ok
+              if (-not $Answer.Ok) { Probe "${Label}_missing" ("{0} {1}" -f $Answer.Message, $Answer.Error) }
+          }
+          function Show-Paths([string]$Label, $Object, [string]$Prefix) {
+              if ($null -eq $Object) { return }
+              foreach ($property in $Object.PSObject.Properties) {
+                  if (($property.Value -is [string]) -and ($property.Value -match '[\\/]')) { Probe "$Label.hello_path.$Prefix$($property.Name)" $property.Value }
+              }
+          }
+          # Opens one candidate, reads who may open it, sends `hello`. Verdict is
+          # `restricted`, `NOT restricted` or `unknown`.
+          function Test-Channel([string]$Label, [string]$Kind, [string]$Name) {
+              $result = [pscustomobject]@{ Kind = $Kind; Name = $Name; Answered = $false; Version = ''; Verdict = 'unknown' }
+              $connection = $null
+              Probe "$Label.candidate" "$Kind $Name"
+              try {
+                  $acl = $null
+                  if ($Kind -eq 'pipe') {
+                      try { $connection = Open-Channel 'pipe' $Name $true; Probe "$Label.opened_with" 'read, write and read-permissions' }
+                      catch { Probe "$Label.opened_with" "read and write only ($($_.Exception.Message))"; $connection = Open-Channel 'pipe' $Name $false }
+                      try { $acl = $connection.Client.GetAccessControl() } catch { }
+                      if (-not $acl) {
+                          try {
+                              # PowerShell 7: an extension method of an assembly of the runtime,
+                              # found by name at run time, so that this file parses anywhere.
+                              $extensions = [System.Type]::GetType('System.IO.Pipes.PipesAclExtensions, System.IO.Pipes.AccessControl')
+                              # The stream was made by New-Object, which hands it over wrapped; the
+                              # method wants the stream itself.
+                              $stream = $connection.Client
+                              if ($stream -is [psobject]) { $stream = $stream.PSObject.BaseObject }
+                              $arguments = [object[]]::new(1)
+                              $arguments[0] = $stream
+                              $acl = $extensions.GetMethod('GetAccessControl').Invoke($null, $arguments)
+                          } catch {
+                              $problem = $_.Exception
+                              while ($problem.InnerException) { $problem = $problem.InnerException }
+                              Probe "$Label.acl_unread" ("{0}: {1}" -f $problem.GetType().Name, $problem.Message)
+                          }
+                      }
+                      $rightsProperty = 'PipeAccessRights'
+                  } else {
+                      try { $acl = Get-Acl -LiteralPath $Name } catch { Probe "$Label.acl_unread" $_.Exception.Message }
+                      $rightsProperty = 'FileSystemRights'
+                  }
+                  if ($acl) {
+                      Probe "$Label.acl_sddl" $acl.GetSecurityDescriptorSddlForm('Access')
+                      Probe "$Label.acl_rules_protected" $acl.AreAccessRulesProtected
+                      $outside = Test-Access ($acl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier])) $rightsProperty "$Label.acl"
+                      $result.Verdict = if ($outside -gt 0) { 'NOT restricted' } else { 'restricted' }
+                  }
+                  if (-not $connection) { $connection = Open-Channel $Kind $Name $false }
+                  $answer = Invoke-Rpc $connection 'hello' ([ordered]@{ generation = 1; framed = $false })
+                  Show-Answer "$Label.hello" $answer
+                  if ($answer.Ok) {
+                      $result.Answered = $true
+                      $result.Version = [string]$answer.Result.version
+                      Probe "$Label.hello_fields" ($answer.Result.PSObject.Properties.Name -join ',')
+                      Probe "$Label.hello_engine_version" $answer.Result.version
+                      Probe "$Label.hello_generation" $answer.Result.generation
+                      Probe "$Label.hello_method_count" (@($answer.Result.methods).Count)
+                      Show-Paths $Label $answer.Result ''
+                      Show-Paths $Label $answer.Result.core 'core.'
+                  }
+              } catch { Probe "$Label.error" $_.Exception.Message }
+              finally { if ($connection) { try { $connection.Client.Dispose() } catch { } } }
+              return $result
+          }
+          # Tries up to three pipes, then up to three socket files (both, so that a channel
+          # of each kind is seen); the chosen one is the first pipe that answered, else the
+          # first socket file.
+          function Find-Channel([string]$Label, $PipeNames, $SocketPaths) {
+              $all = @()
+              $pipe = $null
+              $socket = $null
+              foreach ($name in @($PipeNames | Where-Object { $_ } | Select-Object -First 3)) {
+                  $one = Test-Channel $Label 'pipe' $name
+                  $all += @($one)
+                  if ($one.Answered) { $pipe = $one; break }
+              }
+              foreach ($path in @($SocketPaths | Where-Object { $_ } | Select-Object -First 3)) {
+                  $one = Test-Channel $Label 'socket' $path
+                  $all += @($one)
+                  if ($one.Answered) { $socket = $one; break }
+              }
+              $kind = 'unknown'
+              if ($pipe -and $socket) { $kind = 'both' } elseif ($pipe) { $kind = 'named pipe' } elseif ($socket) { $kind = 'socket file' }
+              $chosen = if ($pipe) { $pipe } else { $socket }
+              return [pscustomobject]@{ Kind = $kind; Chosen = $chosen; All = $all }
+          }
+          # Waits up to 30 s for the first new channel of a start: a pipe the session picks,
+          # or a socket file.
+          function Wait-Channel($KnownPipes, $KnownSockets, [string]$Session) {
+              $pipes = @()
+              $sockets = @()
+              for ($i = 0; $i -lt 30; $i++) {
+                  Start-Sleep -Seconds 1
+                  $pipes = @(Get-Pipes | Where-Object { $KnownPipes -notcontains $_ })
+                  $sockets = @(Get-Sockets (Get-Roots) | Where-Object { $KnownSockets -notcontains $_ })
+                  if (@(Pick-Pipes $pipes $Session).Count -gt 0 -or $sockets.Count -gt 0) { break }
+              }
+              return [pscustomobject]@{ Pipes = $pipes; Sockets = $sockets }
+          }
+          function Find-Build($Node, [string]$Key) {
+              if ($null -eq $Node) { return $null }
+              if ($Node -is [System.Management.Automation.PSCustomObject]) {
+                  $hit = $Node.PSObject.Properties[$Key]
+                  if ($hit -and $hit.Value.url -and $hit.Value.sha256) { return $hit.Value }
+                  foreach ($property in $Node.PSObject.Properties) { $found = Find-Build $property.Value $Key; if ($found) { return $found } }
+              } elseif ($Node -is [System.Array]) {
+                  foreach ($item in $Node) { $found = Find-Build $item $Key; if ($found) { return $found } }
+              }
+              return $null
+          }
+          '@
+          Set-Content -LiteralPath (Join-Path $dir 'lib.ps1') -Value $lib
+          Write-Host "PROBE runner=$($env:RUNNER_OS) $($env:RUNNER_ARCH) pwsh=$($PSVersionTable.PSVersion)"
+          exit 0
+
+      - name: 1. The archive, its two SHA-256 values and its signatures
+        timeout-minutes: 3
+        run: |
+          . (Join-Path $env:RUNNER_TEMP 'probe\lib.ps1')
+          try {
+              $manifestUrl = 'https://releases.herdr.dev/core/0.1.21/manifest.json'
+              $content = (Invoke-WebRequest -Uri $manifestUrl -UseBasicParsing).Content
+              if ($content -is [byte[]]) { $content = [System.Text.Encoding]::UTF8.GetString($content) }
+              $list = $content | ConvertFrom-Json
+              Probe 'release_list_version' $list.version
+              if ($list.version -ne '0.1.21') { throw 'the release list is not of version 0.1.21' }
+              $build = Find-Build $list 'windows-x86_64'
+              if (-not $build) { throw 'the release list names no windows-x86_64 build' }
+              Probe 'archive_url' $build.url
+              Probe 'archive_sha256_listed' $build.sha256
+              Probe 'archive_sha256_pinned' $Pinned
+              if (-not ([string]$build.url).StartsWith('https://releases.herdr.dev/')) { throw 'the build is not on releases.herdr.dev over https' }
+              $zip = Join-Path $Probe 'engine.zip'
+              Invoke-WebRequest -Uri $build.url -OutFile $zip -UseBasicParsing
+              $found = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLower()
+              Probe 'archive_sha256_found' $found
+              $matchesList = ($found -eq ([string]$build.sha256).Trim().ToLower())
+              $matchesPin = ($found -eq $Pinned)
+              Probe 'archive_matches_list' $matchesList
+              Probe 'archive_matches_pin' $matchesPin
+              if (-not ($matchesList -and $matchesPin)) { throw 'SHA-256 mismatch: nothing is run' }
+              Probe 'archive_bytes' (Get-Item -LiteralPath $zip).Length
+              Expand-Archive -LiteralPath $zip -DestinationPath (Join-Path $Probe 'engine') -Force
+              foreach ($file in (Get-ChildItem -LiteralPath (Join-Path $Probe 'engine') -Recurse -File)) {
+                  Probe 'archive_file' ("{0} bytes={1}" -f $file.FullName.Substring((Join-Path $Probe 'engine').Length), $file.Length)
+              }
+              foreach ($file in (Get-ChildItem -LiteralPath (Join-Path $Probe 'engine') -Recurse -File | Where-Object { $_.Extension -in @('.exe', '.dll') })) {
+                  $signature = Get-AuthenticodeSignature -LiteralPath $file.FullName
+                  Probe "signature.$($file.Name)" ("status={0} signer={1}" -f $signature.Status, $signature.SignerCertificate.Subject)
+              }
+              if (-not (Get-Exe)) { Probe 'unknown' 'herdr-core.exe is not in the archive' }
+          } catch {
+              Probe 'archive_error' $_.Exception.Message
+              Set-Content -LiteralPath $StopFile -Value 'stop'
+              exit 1
+          }
+          exit 0
+
+      - name: 2. Before anything starts
+        if: ${{ always() }}
+        timeout-minutes: 2
+        run: |
+          . (Join-Path $env:RUNNER_TEMP 'probe\lib.ps1')
+          Test-Stopped
+          $pipes = @(Get-Pipes)
+          Probe 'pipes_before' "count=$($pipes.Count)"
+          foreach ($name in ($pipes | Where-Object { $_ -match "$Interesting|conpty|core" })) { Probe 'pipe_before_matching' $name }
+          Set-State 'pipes_before' $pipes
+          $sockets = @(Get-Sockets (Get-Roots))
+          Probe 'socket_files_before' "count=$($sockets.Count)"
+          foreach ($path in $sockets) { Probe 'socket_file_before' $path }
+          Set-State 'socks_before' $sockets
+          Set-State 'pids_before' @(Get-EngineProcesses | ForEach-Object { [int]$_.ProcessId })
+          Show-DefaultFolders 'before'
+          Show-Processes 'before'
+          exit 0
+
+      - name: 3. An isolated engine, session tnw-probe-a
+        if: ${{ always() }}
+        timeout-minutes: 3
+        run: |
+          . (Join-Path $env:RUNNER_TEMP 'probe\lib.ps1')
+          Test-Stopped
+          try {
+              $scratch = Join-Path $ScratchRoot 'a'
+              $state = Get-State
+              $result = Invoke-Engine 'tnw-probe-a' $scratch @('server', 'start')
+              Probe 'a_start_exit' $result.Exit
+              Probe 'a_start_detached' $result.Finished
+              Probe 'a_start_stdout' (($result.Out -replace '\s+', ' ').Trim())
+              Probe 'a_start_stderr' (($result.Err -replace '\s+', ' ').Trim())
+              $new = Wait-Channel @($state.pipes_before) @($state.socks_before) 'tnw-probe-a'
+              Probe 'a_new_pipes' "count=$($new.Pipes.Count)"
+              foreach ($name in $new.Pipes) { Probe 'a_new_pipe' $name }
+              Probe 'a_new_socket_files' "count=$($new.Sockets.Count)"
+              foreach ($path in $new.Sockets) { Probe 'a_new_socket_file' $path }
+              Set-State 'pipes_a' $new.Pipes
+              Set-State 'socks_a' $new.Sockets
+              if ($new.Pipes.Count -eq 0 -and $new.Sockets.Count -eq 0) { Probe 'unknown' 'a new pipe or socket file after the start of engine a' }
+              foreach ($item in (Get-Tree $scratch | Where-Object { $_ -notmatch 'out-|err-' } | Select-Object -First 60)) { Probe 'a_new_file' $item }
+              Show-Processes 'after_a'
+              foreach ($p in @(Get-Process -Name 'herdr-core' -ErrorAction SilentlyContinue)) {
+                  Probe 'a_process_window' ("pid=$($p.Id) session=$($p.SessionId) main_window_handle=$($p.MainWindowHandle)")
+              }
+              Show-DefaultFolders 'after_a'
+          } catch { Probe 'unknown' "engine a: $($_.Exception.Message)" }
+          exit 0
+
+      - name: 4. The channel of engine a, who may open it, and the first message
+        if: ${{ always() }}
+        timeout-minutes: 3
+        run: |
+          . (Join-Path $env:RUNNER_TEMP 'probe\lib.ps1')
+          Test-Stopped
+          $state = Get-State
+          $pipes = @(Pick-Pipes @($state.pipes_a) 'tnw-probe-a')
+          $sockets = @(@($state.socks_a) | Where-Object { $_ })
+          $found = Find-Channel 'a_channel' $pipes $sockets
+          Probe 'channel_kind' $found.Kind
+          if ($found.Chosen) {
+              Set-State 'channel_a' ([pscustomobject]@{ kind = $found.Chosen.Kind; name = $found.Chosen.Name })
+              Probe 'channel_a_kind_and_name' ("{0} {1}" -f $found.Chosen.Kind, $found.Chosen.Name)
+              Probe 'channel_a_name_carries_tnw-probe-a' ([bool]($found.Chosen.Name -match 'tnw-probe-a'))
+          } else {
+              Probe 'unknown' 'a channel of engine a that answers hello'
+          }
+          $tried = @($found.All)
+          $bad = @($tried | Where-Object { $_.Verdict -eq 'NOT restricted' })
+          if ($bad.Count -gt 0) {
+              Probe 'access_verdict' 'NOT restricted'
+              foreach ($one in $bad) { Probe 'access_open_to_others' ("{0} {1}" -f $one.Kind, $one.Name) }
+              exit 1
+          }
+          # `restricted` is said of the channel that answered hello and of no other: a list
+          # read on a candidate that did not answer says nothing about the engine's channel.
+          if ($found.Chosen -and $found.Chosen.Verdict -eq 'restricted') { Probe 'access_verdict' 'restricted' }
+          else {
+              Probe 'access_verdict' 'unknown'
+              $why = if ($found.Chosen) { 'the access list of the channel that answered hello could not be read' } else { 'no channel answered hello' }
+              Probe 'access_missing' "$why ($($tried.Count) channel(s) tried)"
+          }
+          exit 0
+
+      - name: 5. A second engine, session tnw-probe-b, and the isolation
+        if: ${{ always() }}
+        timeout-minutes: 4
+        run: |
+          . (Join-Path $env:RUNNER_TEMP 'probe\lib.ps1')
+          Test-Stopped
+          $connA = $null
+          $connB = $null
+          $printed = $false
+          try {
+              $state = Get-State
+              $channelA = $state.channel_a
+              $scratch = Join-Path $ScratchRoot 'b'
+              $result = Invoke-Engine 'tnw-probe-b' $scratch @('server', 'start')
+              Probe 'b_start_exit' $result.Exit
+              Probe 'b_start_detached' $result.Finished
+              Probe 'b_start_stderr' (($result.Err -replace '\s+', ' ').Trim())
+              $new = Wait-Channel (@($state.pipes_before) + @($state.pipes_a)) (@($state.socks_before) + @($state.socks_a)) 'tnw-probe-b'
+              Probe 'b_new_pipes' "count=$($new.Pipes.Count)"
+              foreach ($name in $new.Pipes) { Probe 'b_new_pipe' $name }
+              Probe 'b_new_socket_files' "count=$($new.Sockets.Count)"
+              foreach ($path in $new.Sockets) { Probe 'b_new_socket_file' $path }
+              Set-State 'pipes_b' $new.Pipes
+              Set-State 'socks_b' $new.Sockets
+              $foundB = Find-Channel 'b_channel' @(Pick-Pipes $new.Pipes 'tnw-probe-b') @($new.Sockets)
+              Probe 'b_channel_kind' $foundB.Kind
+              $channelB = $foundB.Chosen
+              if ($channelB) { Probe 'channel_b_name_carries_tnw-probe-b' ([bool]($channelB.Name -match 'tnw-probe-b')) }
+              $unnamed = @($new.Pipes | Where-Object { $_ -notmatch 'tnw-probe-b' })
+              Probe 'b_new_pipes_not_named_after_the_probe_b' "count=$($unnamed.Count)"
+
+              # The verdict is made of what was seen; whatever is missing is named.
+              $missing = New-Object System.Collections.Generic.List[string]
+              $inA = $false
+              $inB = $false
+              $differ = $false
+              if (-not $channelA) { $missing.Add('the channel of a') }
+              if (-not $channelB) { $missing.Add('the channel of b') }
+              if ($channelA -and $channelB) {
+                  $differ = -not ($channelA.kind -eq $channelB.Kind -and $channelA.name -eq $channelB.Name)
+                  Probe 'channels_differ' $differ
+                  $connA = Open-Channel $channelA.kind $channelA.name $false
+                  $connB = Open-Channel $channelB.Kind $channelB.Name $false
+                  $helloA = Invoke-Rpc $connA 'hello' ([ordered]@{ generation = 1; framed = $false })
+                  $helloB = Invoke-Rpc $connB 'hello' ([ordered]@{ generation = 1; framed = $false })
+                  Show-Answer 'a_hello' $helloA
+                  Show-Answer 'b_hello' $helloB
+                  if ($helloA.Ok) { Probe 'a_hello_engine_version' $helloA.Result.version } else { $missing.Add('hello on a') }
+                  if ($helloB.Ok) { Probe 'b_hello_engine_version' $helloB.Result.version } else { $missing.Add('hello on b') }
+                  $run = Invoke-Rpc $connA 'terminal.run' ([ordered]@{ no_parent = $true; name = 'probe-shell' })
+                  Show-Answer 'a_terminal_run' $run
+                  $address = $null
+                  if ($run.Ok) {
+                      Probe 'a_terminal_run_fields' ($run.Result.PSObject.Properties.Name -join ',')
+                      $address = $run.Result.address
+                      Probe 'a_terminal_address' $address
+                  }
+                  if (-not $address) { $missing.Add('the terminal opened in a') }
+                  Start-Sleep -Seconds 2
+                  $listA = Invoke-Rpc $connA 'terminal.list' ([ordered]@{})
+                  $listB = Invoke-Rpc $connB 'terminal.list' ([ordered]@{})
+                  Show-Answer 'a_list' $listA
+                  Show-Answer 'b_list' $listB
+                  if ($listA.Ok) {
+                      $addressesA = @($listA.Result.terminals | ForEach-Object { $_.address })
+                      Probe 'a_list_addresses' ($addressesA -join ',')
+                      if ($address) { $inA = [bool]($addressesA -contains $address); Probe 'terminal_of_a_in_list_of_a' $inA }
+                  } else { $missing.Add('the list of a') }
+                  if ($listB.Ok) {
+                      $addressesB = @($listB.Result.terminals | ForEach-Object { $_.address })
+                      Probe 'b_list_addresses' ($addressesB -join ',')
+                      Probe 'b_list_terminal_count' $addressesB.Count
+                      if ($address) { $inB = [bool]($addressesB -contains $address); Probe 'terminal_of_a_in_list_of_b' $inB }
+                  } else { $missing.Add('the list of b') }
+                  if ($address -and $listA.Ok -and -not $inA) { $missing.Add('the terminal of a is not in the list of a') }
+              }
+              $verdict = 'unknown'
+              if ($inB -or ($channelA -and $channelB -and -not $differ)) { $verdict = 'NOT isolated' }
+              elseif ($missing.Count -eq 0 -and $differ) { $verdict = 'isolated' }
+              Probe 'isolation_verdict' $verdict
+              $printed = $true
+              if ($missing.Count -gt 0) { Probe 'isolation_missing' ($missing -join '; ') }
+
+              $known = @($state.pipes_before) + @($state.pipes_a) + @($new.Pipes)
+              $stray = @(Get-Pipes | Where-Object { $known -notcontains $_ -and $_ -match $Interesting })
+              Probe 'new_pipes_under_other_names' "count=$($stray.Count)"
+              foreach ($name in $stray) { Probe 'new_pipe_under_other_name' $name }
+              Show-DefaultFolders 'after_b'
+              Show-Processes 'after_b'
+          } catch { Probe 'unknown' "engine b or the isolation: $($_.Exception.Message)"; if (-not $printed) { Probe 'isolation_verdict' 'unknown' } }
+          finally {
+              if ($connA) { try { $connA.Client.Dispose() } catch { } }
+              if ($connB) { try { $connB.Client.Dispose() } catch { } }
+          }
+          exit 0
+
+      - name: 6. The end, both engines stopped, and what is left
+        if: ${{ always() }}
+        timeout-minutes: 2
+        run: |
+          . (Join-Path $env:RUNNER_TEMP 'probe\lib.ps1')
+          Test-Stopped
+          foreach ($session in @('tnw-probe-b', 'tnw-probe-a')) {
+              try {
+                  $tag = $session.Substring($session.Length - 1)
+                  $state = Get-State
+                  $startedHere = @(@($state.started) | Where-Object { $_ }) -contains $session
+                  $pipesSeen = @(@($state."pipes_$tag") | Where-Object { $_ -and (Get-Pipes) -contains $_ })
+                  $socketsSeen = @(@($state."socks_$tag") | Where-Object { $_ -and (Test-Path -LiteralPath $_) })
+                  $alive = @(Get-Owned).Count
+                  # `server stop` may start an engine where there is none: it runs only where the
+                  # probe's own engine of this session is seen.
+                  if (-not $startedHere -or ($pipesSeen.Count -eq 0 -and $socketsSeen.Count -eq 0 -and $alive -eq 0)) {
+                      Probe "stop_$session" 'skipped: no engine of this session was started or is seen, so nothing is stopped and nothing could be started'
+                      continue
+                  }
+                  $ownedBefore = @(Get-Owned | ForEach-Object { [int]$_.ProcessId })
+                  $scratch = Join-Path $ScratchRoot $tag
+                  $result = Invoke-Engine $session $scratch @('server', 'stop')
+                  Probe "stop_$session" ("exit={0} out={1} err={2}" -f $result.Exit, (($result.Out -replace '\s+', ' ').Trim()), (($result.Err -replace '\s+', ' ').Trim()))
+                  if (-not $result.Finished) {
+                      Probe "stop_${session}_timed_out" 'server stop did not end within 30 s; the probe ends its own processes by process id'
+                      Stop-Process -Id $result.ProcessId -Force -ErrorAction SilentlyContinue
+                      End-Owned "after the time-out of $session"
+                  } else {
+                      $new = @(Get-Owned | Where-Object { $ownedBefore -notcontains [int]$_.ProcessId })
+                      if ($new.Count -gt 0) {
+                          Probe "stop_${session}_started_a_process" ("count={0}; ended by process id" -f $new.Count)
+                          foreach ($p in $new) { Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue; Probe 'ended_by_process_id' ("name={0} pid={1}" -f $p.Name, $p.ProcessId) }
+                      }
+                  }
+              } catch { Probe 'unknown' "stop of $session ($($_.Exception.Message))" }
+          }
+          Start-Sleep -Seconds 5
+          $state = Get-State
+          $left = @(Get-Pipes | Where-Object { $state.pipes_before -notcontains $_ })
+          Probe 'pipes_left' "count=$($left.Count)"
+          foreach ($name in $left) { Probe 'pipe_left' $name }
+          $socketsLeft = @(Get-Sockets (Get-Roots) | Where-Object { @($state.socks_before) -notcontains $_ })
+          Probe 'socket_files_left' "count=$($socketsLeft.Count)"
+          foreach ($path in $socketsLeft) { Probe 'socket_file_left' $path }
+          Show-Processes 'end'
+          Probe 'processes_of_the_probe_left' "count=$(@(Get-Owned).Count)"
+          Show-DefaultFolders 'end'
+          # The computer is thrown away; what is still there is ended all the same.
+          End-Owned 'left after the stop'
+          exit 0
+
+      - name: The lines of the probe, in the step summary
+        if: ${{ always() }}
+        timeout-minutes: 1
+        run: |
+          . (Join-Path $env:RUNNER_TEMP 'probe\lib.ps1')
+          $lines = @(Get-Content -LiteralPath $LinesFile)
+          Write-Host "PROBE lines=$($lines.Count)"
+          $summary = @('### windows probe', '', '```') + $lines + @('```')
+          Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value $summary
+          exit 0
+
+  # The second job (decision 0099): eight questions the first job could not answer, asked of
+  # the engine under four identities. It is its own computer, so it carries its own copy of the
+  # helpers. Throwaway local accounts are made and removed inside it; a question that cannot be
+  # asked says `unknown` and the reason, and the job goes on.
+
+  # The second job (decision 0099): eight questions the first job could not answer, asked of
+  # the engine under four identities. It is its own computer, so it carries its own copy of the
+  # helpers. Throwaway local accounts are made and removed inside it; a question that cannot be
+  # asked says `unknown` and the reason, and the job goes on.
+
+  # The second job (decision 0099): eight questions the first job could not answer, asked of
+  # the engine under four identities. It is its own computer, so it carries its own copy of the
+  # helpers. Throwaway local accounts are made and removed inside it; a question that cannot be
+  # asked says `unknown` and the reason, and the job goes on.
+
+  # The second job (decision 0099): eight questions the first job could not answer, asked of
+  # the engine under four identities. It is its own computer, so it carries its own copy of the
+  # helpers. Throwaway local accounts are made and removed inside it; a question that cannot be
+  # asked says `unknown` and the reason, and the job goes on.
+
+  # The second job (decision 0099): eight questions the first job could not answer, asked of
+  # the engine under four identities. It is its own computer, so it carries its own copy of the
+  # helpers. Throwaway local accounts are made and removed inside it; a question that cannot be
+  # asked says `unknown` and the reason, and the job goes on.
+
+  # The second job (decision 0099): eight questions the first job could not answer, asked of
+  # the engine under four identities. It is its own computer, so it carries its own copy of the
+  # helpers. Throwaway local accounts are made and removed inside it; a question that cannot be
+  # asked says `unknown` and the reason, and the job goes on.
+
+  # The second job (decision 0099): eight questions the first job could not answer, asked of
+  # the engine under four identities. It is its own computer, so it carries its own copy of the
+  # helpers. Throwaway local accounts are made and removed inside it; a question that cannot be
+  # asked says `unknown` and the reason, and the job goes on.
+
+  # The second job (decision 0099): eight questions the first job could not answer, asked of
+  # the engine under four identities. It is its own computer, so it carries its own copy of the
+  # helpers. Throwaway local accounts are made and removed inside it; a question that cannot be
+  # asked says `unknown` and the reason, and the job goes on.
+
+  # The second job (decision 0099): eight questions the first job could not answer, asked of
+  # the engine under four identities. It is its own computer, so it carries its own copy of the
+  # helpers. Throwaway local accounts are made and removed inside it; a question that cannot be
+  # asked says `unknown` and the reason, and the job goes on.
+
+  # The second job (decision 0099): eight questions the first job could not answer, asked of
+  # the engine under four identities. It is its own computer, so it carries its own copy of the
+  # helpers. Throwaway local accounts are made and removed inside it; a question that cannot be
+  # asked says `unknown` and the reason, and the job goes on.
+
+  # The second job (decision 0099): eight questions the first job could not answer, asked of
+  # the engine under four identities. It is its own computer, so it carries its own copy of the
+  # helpers. Throwaway local accounts are made and removed inside it; a question that cannot be
+  # asked says `unknown` and the reason, and the job goes on.
+  questions:
+    name: questions (windows-latest)
+    runs-on: windows-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: The helpers of the second job
+        timeout-minutes: 1
+        run: |
+          $dir = Join-Path $env:ProgramData 'tnw-probe'
+          $private = [System.IO.Path]::Combine([string]$env:RUNNER_TEMP, 'probe-private')
+          New-Item -ItemType Directory -Force -Path (Join-Path $dir 'io\low') | Out-Null
+          New-Item -ItemType Directory -Force -Path $private | Out-Null
+          New-Item -ItemType File -Force -Path (Join-Path $private 'lines.txt') | Out-Null
+          # In this folder are the scripts and the engine program that the administrator runs: only SYSTEM and
+          # the administrators write here, every other account reads and executes. The folder of an identity
+          # under it (io) is the one place it writes its answers. The runner's own folder is for the runner.
+          $runnerSid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+          $null = & icacls.exe $dir /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-32-545:(OI)(CI)RX'
+          $null = & icacls.exe (Join-Path $dir 'io\low') /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' "*${runnerSid}:(OI)(CI)M"
+          $null = & icacls.exe $private /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F'
+          # The runner's user name is masked in the log of this run.
+          Write-Host "::add-mask::$env:USERNAME"
+          Write-Host "::add-mask::$runnerSid"
+          $lib = @'
+          $ErrorActionPreference = 'Continue'
+          # What the administrator runs (these scripts, the engine program) is in $Probe, where only
+          # administrators can write. Each identity writes its own answers in a folder of its own under
+          # $Io and nowhere else. What the first process keeps for itself, with the saved passwords, is
+          # in $Private, in the temp folder of the run.
+          $Probe = Join-Path $env:ProgramData 'tnw-probe'
+          $Io = Join-Path $Probe 'io'
+          $Private = [System.IO.Path]::Combine([string]$env:RUNNER_TEMP, 'probe-private')
+          $LinesFile = Join-Path $Private 'lines.txt'
+          $StateFile = Join-Path $Private 'state.json'
+          $StopFile = Join-Path $Private 'stop'
+          # The engine wants its state inside the user profile: the scratch folders are there.
+          $ScratchRoot = Join-Path $env:USERPROFILE 'tnw-probe'
+          # Only for printing: names that may be the engine's. Candidates are picked by
+          # Pick-Pipes (the session name, then herdr, then a lone new pipe).
+          $Interesting = 'herdr|hc|tnw'
+          $Pinned = 'a8984634c35b58ba82d0aec078d5a5e6004da01d5a25b3daf822ab5e31c7312b'
+          $UserSid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+          $Hidden = @($env:USERNAME, $UserSid) | Where-Object { $_ }
+          $EngineNames = @('herdr-core.exe', 'OpenConsole.exe')
+
+          function Hide([string]$Text) {
+              if ($null -eq $Text) { return '' }
+              foreach ($name in $Hidden) { $Text = [regex]::Replace($Text, [regex]::Escape($name), '<user>', 'IgnoreCase') }
+              return $Text
+          }
+          function Probe([string]$Key, $Value) {
+              $line = 'PROBE {0}={1}' -f $Key, (Hide ([string]$Value))
+              Write-Host $line
+              Add-Content -LiteralPath $LinesFile -Value $line
+          }
+          function Test-Stopped {
+              if (Test-Path -LiteralPath $StopFile) { Probe 'skipped' 'the archive was not accepted'; exit 0 }
+          }
+          function Get-State {
+              if (Test-Path -LiteralPath $StateFile) { return (Get-Content -Raw -LiteralPath $StateFile | ConvertFrom-Json) }
+              return [pscustomobject]@{}
+          }
+          function Set-State([string]$Name, $Value) {
+              $state = Get-State
+              $state | Add-Member -NotePropertyName $Name -NotePropertyValue $Value -Force
+              $state | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $StateFile
+          }
+          function Get-Exe {
+              $found = Get-ChildItem -LiteralPath (Join-Path $Probe 'engine') -Recurse -Filter 'herdr-core.exe' -ErrorAction SilentlyContinue | Select-Object -First 1
+              if ($found) { return $found.FullName }
+              return $null
+          }
+          function Get-Pipes {
+              try {
+                  return @([System.IO.Directory]::GetFiles('\\.\pipe\') | ForEach-Object { $_ -replace '^\\\\\.\\pipe\\', '' } | Where-Object { $_ -notmatch '^PSHost\.' } | Sort-Object)
+              } catch {
+                  try { return @(Get-ChildItem '\\.\pipe\' -ErrorAction Stop | ForEach-Object { $_.Name } | Where-Object { $_ -notmatch '^PSHost\.' } | Sort-Object) }
+                  catch { Probe 'unknown' 'the list of pipes'; return @() }
+              }
+          }
+          # The pipes to try first: the ones named after the session of the probe, else the
+          # ones that name the engine, else the only new pipe there is.
+          function Pick-Pipes($New, [string]$Session) {
+              $named = @($New | Where-Object { $_ -match [regex]::Escape($Session) })
+              if ($named.Count -gt 0) { return $named }
+              $engine = @($New | Where-Object { $_ -match 'herdr' })
+              if ($engine.Count -gt 0) { return $engine }
+              if (@($New).Count -eq 1) { return @($New) }
+              return @()
+          }
+          function Get-Tree([string]$Path) {
+              if (-not (Test-Path -LiteralPath $Path)) { return @() }
+              return @(Get-ChildItem -LiteralPath $Path -Recurse -Force -File -ErrorAction SilentlyContinue | Select-Object -First 200 | ForEach-Object { $_.FullName.Substring($Path.Length) })
+          }
+          function Get-DefaultFolders {
+              return [ordered]@{
+                  appdata = Join-Path $env:APPDATA 'herdr-core'
+                  localappdata = Join-Path $env:LOCALAPPDATA 'herdr-core'
+                  userstate = Join-Path $env:USERPROFILE '.local\state\herdr-core'
+              }
+          }
+          function Get-Roots {
+              return @((Get-DefaultFolders).Values) + @($ScratchRoot)
+          }
+          function Show-DefaultFolders([string]$When) {
+              foreach ($entry in (Get-DefaultFolders).GetEnumerator()) {
+                  $tree = Get-Tree $entry.Value
+                  Probe "default_folder.$($entry.Key).$When" ("exists=$(Test-Path -LiteralPath $entry.Value) entries=$($tree.Count)")
+                  foreach ($item in ($tree | Select-Object -First 20)) { Probe "default_folder.$($entry.Key).$When.entry" $item }
+              }
+          }
+          # Socket files: a name that ends in .sock, or a reparse point that is not a folder
+          # (what a Unix-domain socket file is on Windows).
+          function Get-Sockets([string[]]$Roots) {
+              $found = @()
+              foreach ($root in $Roots) {
+                  if (-not (Test-Path -LiteralPath $root)) { continue }
+                  $found += @(Get-ChildItem -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue | Where-Object { -not $_.PSIsContainer -and ($_.Name -like '*.sock' -or (([int]$_.Attributes -band 0x400) -ne 0)) } | Select-Object -First 50 | ForEach-Object { $_.FullName })
+              }
+              return @($found | Sort-Object -Unique)
+          }
+          function Get-Who([string]$Sid) {
+              if ($Sid -eq 'S-1-5-18') { return 'SYSTEM' }
+              if ($Sid -eq $UserSid) { return 'runner-user' }
+              if ($Sid -eq 'S-1-5-32-544') { return 'Administrators' }
+              if ($Sid -eq 'S-1-1-0') { return 'Everyone' }
+              if ($Sid -eq 'S-1-5-11') { return 'Authenticated Users' }
+              if ($Sid -eq 'S-1-5-32-545') { return 'Users' }
+              if ($Sid -like 'S-1-5-5-*') { return 'logon-sid' }
+              return 'other'
+          }
+          # Prints every entry of an access list and returns how many identities outside
+          # SYSTEM, the runner's user, Administrators and the logon SID are allowed to read
+          # from or write to the thing, or to make themselves able to: read or write data
+          # (0x1, 0x2), append or, for a pipe, open another instance under its name (0x4),
+          # change its access list or its owner (WRITE_DAC 0x40000, WRITE_OWNER 0x80000), or
+          # one of the generic rights that hold them: GENERIC_ALL 0x10000000, GENERIC_WRITE
+          # 0x40000000, GENERIC_READ 0x80000000 (the sign bit of the 32-bit value).
+          function Test-Access($Rules, [string]$RightsProperty, [string]$Label) {
+              $outside = 0
+              foreach ($rule in $Rules) {
+                  $sid = $rule.IdentityReference.Value
+                  $who = Get-Who $sid
+                  $rights = $rule.PSObject.Properties[$RightsProperty].Value
+                  $value = [int]$rights
+                  $touches = ($rule.AccessControlType -eq 'Allow') -and ((($value -band 0x500C0007) -ne 0) -or ($value -lt 0))
+                  $shown = if ($who -eq 'other') { "other($sid)" } else { $who }
+                  Probe "$Label.entry" ("{0} {1} {2} reads_or_writes={3}" -f $shown, $rule.AccessControlType, $rights, $touches)
+                  if ($touches -and ($who -notin @('SYSTEM', 'runner-user', 'Administrators', 'logon-sid'))) { $outside++ }
+              }
+              Probe "$Label.outside_identities" $outside
+              return $outside
+          }
+          function Get-EngineProcesses {
+              return @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { $_.Name -in $EngineNames })
+          }
+          function Show-Processes([string]$When) {
+              $found = @(Get-EngineProcesses)
+              Probe "processes.$When" "count=$($found.Count)"
+              foreach ($p in $found) {
+                  Probe "process.$When" ("name=$($p.Name) pid=$($p.ProcessId) parent=$($p.ParentProcessId) session=$($p.SessionId) command=$($p.CommandLine)")
+              }
+          }
+          # What belongs to the probe: engine programs that were not there before it began,
+          # whatever names the probe's session on its command line, and their descendants.
+          function Get-Owned {
+              $before = @((Get-State).pids_before)
+              $all = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue)
+              $owned = @{}
+              foreach ($p in $all) {
+                  $mine = ($p.Name -in $EngineNames -and $before -notcontains [int]$p.ProcessId) -or ($p.CommandLine -like '*tnw-probe-*' -and [int]$p.ProcessId -ne $PID)
+                  if ($mine) { $owned[[int]$p.ProcessId] = $p }
+              }
+              $grew = $true
+              while ($grew) {
+                  $grew = $false
+                  foreach ($p in $all) {
+                      if ((-not $owned.ContainsKey([int]$p.ProcessId)) -and $owned.ContainsKey([int]$p.ParentProcessId) -and [int]$p.ProcessId -ne $PID) {
+                          $owned[[int]$p.ProcessId] = $p
+                          $grew = $true
+                      }
+                  }
+              }
+              return @($owned.Values)
+          }
+          function End-Owned([string]$Why) {
+              foreach ($p in @(Get-Owned | Sort-Object ProcessId -Descending)) {
+                  Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue
+                  Probe 'ended_by_process_id' ("{0} name={1} pid={2}" -f $Why, $p.Name, $p.ProcessId)
+              }
+          }
+          function Read-Shared([string]$Path) {
+              try {
+                  $stream = [System.IO.File]::Open($Path, 'Open', 'Read', 'ReadWrite')
+                  try { return (New-Object System.IO.StreamReader($stream)).ReadToEnd() } finally { $stream.Dispose() }
+              } catch { return '' }
+          }
+          # The only way the engine is ever run here: `server start` or
+          # `server stop`, always with the session name of the probe and the
+          # folders of the probe in its environment. A session is started once.
+          function Invoke-Engine([string]$Session, [string]$Scratch, [string[]]$EngineArgs, $HcSocket = $null) {
+              if ($Session -notmatch '^tnw-probe-q[elnosx]$') { throw 'the engine is run only under a session name of the probe' }
+              if (("$($EngineArgs -join ' ')") -notin @('server start', 'server stop')) { throw 'only server start and server stop are run' }
+              $exe = Get-Exe
+              if (-not $exe) { throw 'there is no engine program' }
+              if ($EngineArgs[1] -eq 'start') {
+                  $started = @(@((Get-State).started) | Where-Object { $_ })
+                  if ($started -contains $Session) { throw "the session $Session was started already; it is not started again" }
+                  Set-State 'started' (@($started) + @($Session))
+              }
+              $set = [ordered]@{
+                  HC_SESSION = $Session
+                  HOME = Join-Path $Scratch 'home'
+                  XDG_RUNTIME_DIR = Join-Path $Scratch 'xdg\runtime'
+                  XDG_STATE_HOME = Join-Path $Scratch 'xdg\state'
+                  XDG_CONFIG_HOME = Join-Path $Scratch 'xdg\config'
+                  XDG_DATA_HOME = Join-Path $Scratch 'xdg\data'
+                  XDG_CACHE_HOME = Join-Path $Scratch 'xdg\cache'
+                  APPDATA = Join-Path $Scratch 'appdata'
+                  LOCALAPPDATA = Join-Path $Scratch 'localappdata'
+                  HC_SOCKET = $HcSocket
+              }
+              $saved = @{}
+              foreach ($name in $set.Keys) { $saved[$name] = [Environment]::GetEnvironmentVariable($name, 'Process') }
+              try {
+                  foreach ($name in $set.Keys) {
+                      if ($name -notin @('HC_SESSION', 'HC_SOCKET') -and $set[$name]) { New-Item -ItemType Directory -Force -Path $set[$name] | Out-Null }
+                      [Environment]::SetEnvironmentVariable($name, $set[$name], 'Process')
+                  }
+                  $tag = ($EngineArgs -join '-')
+                  $out = Join-Path $Scratch "out-$tag.txt"
+                  $err = Join-Path $Scratch "err-$tag.txt"
+                  $p = Start-Process -FilePath $exe -ArgumentList $EngineArgs -PassThru -WindowStyle Hidden -RedirectStandardOutput $out -RedirectStandardError $err
+                  $null = $p.Handle   # keeps the exit code readable in Windows PowerShell 5.1
+                  $finished = $p.WaitForExit($EngineWaitMs)
+                  $code = if ($finished) { $p.ExitCode } else { 'running-after-the-wait' }
+                  return [pscustomobject]@{ Exit = $code; Finished = $finished; ProcessId = $p.Id; Out = (Read-Shared $out); Err = (Read-Shared $err) }
+              } finally {
+                  foreach ($name in $set.Keys) { [Environment]::SetEnvironmentVariable($name, $saved[$name], 'Process') }
+              }
+          }
+          # A connection to the engine: a named pipe ('pipe') or a socket file ('socket').
+          function Open-Channel([string]$Kind, [string]$Name, [bool]$WithRights) {
+              $utf8 = New-Object System.Text.UTF8Encoding($false)
+              if ($Kind -eq 'socket') {
+                  $socket = New-Object System.Net.Sockets.Socket -ArgumentList @([System.Net.Sockets.AddressFamily]::Unix, [System.Net.Sockets.SocketType]::Stream, [System.Net.Sockets.ProtocolType]::Unspecified)
+                  try { $socket.Connect((New-Object System.Net.Sockets.UnixDomainSocketEndPoint -ArgumentList @($Name))) }
+                  catch { $socket.Dispose(); throw }
+                  $client = New-Object System.Net.Sockets.NetworkStream -ArgumentList @($socket, $true)
+              } elseif ($WithRights) {
+                  $rights = [System.IO.Pipes.PipeAccessRights]'ReadData, WriteData, ReadPermissions'
+                  $client = New-Object System.IO.Pipes.NamedPipeClientStream -ArgumentList @('.', $Name, $rights, [System.IO.Pipes.PipeOptions]::None, 'None', 'None')
+                  $client.Connect(10000)
+              } else {
+                  $client = New-Object System.IO.Pipes.NamedPipeClientStream -ArgumentList @('.', $Name, [System.IO.Pipes.PipeDirection]::InOut, [System.IO.Pipes.PipeOptions]::None)
+                  $client.Connect(10000)
+              }
+              $writer = New-Object System.IO.StreamWriter($client, $utf8)
+              $writer.NewLine = "`n"
+              $writer.AutoFlush = $true
+              return @{ Client = $client; Writer = $writer; Reader = (New-Object System.IO.StreamReader($client, $utf8)); Id = 0; Kind = $Kind }
+          }
+          # One request and its answer; the whole call, notes on the way included, is
+          # bound to 30 s.
+          function Send-Rpc($Connection, [string]$Method, $Params) {
+              $Connection.Id = $Connection.Id + 1
+              $request = [ordered]@{ jsonrpc = '2.0'; id = $Connection.Id; method = $Method; params = $Params } | ConvertTo-Json -Depth 6 -Compress
+              $Connection.Writer.WriteLine($request)
+              $clock = [System.Diagnostics.Stopwatch]::StartNew()
+              while ($clock.ElapsedMilliseconds -lt 30000) {
+                  $task = $Connection.Reader.ReadLineAsync()
+                  $left = [int](30000 - $clock.ElapsedMilliseconds)
+                  if ($left -lt 1 -or -not $task.Wait($left)) { break }
+                  if ($null -eq $task.Result) { throw "the channel closed while waiting for $Method" }
+                  $message = $task.Result | ConvertFrom-Json
+                  if ($message.id -eq $Connection.Id) { return $message }
+              }
+              throw "no answer to $Method within 30 s"
+          }
+          # What an answer was: Ok only when the engine answered with a result.
+          function Invoke-Rpc($Connection, [string]$Method, $Params) {
+              $answer = [pscustomobject]@{ Ok = $false; Result = $null; Error = ''; Message = '' }
+              try {
+                  $message = Send-Rpc $Connection $Method $Params
+                  if ($message.error) { $answer.Error = ($message.error | ConvertTo-Json -Compress -Depth 4); $answer.Message = 'the engine answered an error' }
+                  elseif (-not $message.PSObject.Properties['result']) { $answer.Message = 'the answer has no result' }
+                  else { $answer.Ok = $true; $answer.Result = $message.result }
+              } catch { $answer.Message = $_.Exception.Message }
+              return $answer
+          }
+          function Show-Answer([string]$Label, $Answer) {
+              Probe "${Label}_ok" $Answer.Ok
+              if (-not $Answer.Ok) { Probe "${Label}_missing" ("{0} {1}" -f $Answer.Message, $Answer.Error) }
+          }
+          function Show-Paths([string]$Label, $Object, [string]$Prefix) {
+              if ($null -eq $Object) { return }
+              foreach ($property in $Object.PSObject.Properties) {
+                  if (($property.Value -is [string]) -and ($property.Value -match '[\\/]')) { Probe "$Label.hello_path.$Prefix$($property.Name)" $property.Value }
+              }
+          }
+          # Opens one candidate, reads who may open it, sends `hello`. Verdict is
+          # `restricted`, `NOT restricted` or `unknown`.
+          function Test-Channel([string]$Label, [string]$Kind, [string]$Name) {
+              $result = [pscustomobject]@{ Kind = $Kind; Name = $Name; Answered = $false; Version = ''; Verdict = 'unknown' }
+              $connection = $null
+              Probe "$Label.candidate" "$Kind $Name"
+              try {
+                  $acl = $null
+                  if ($Kind -eq 'pipe') {
+                      try { $connection = Open-Channel 'pipe' $Name $true; Probe "$Label.opened_with" 'read, write and read-permissions' }
+                      catch { Probe "$Label.opened_with" "read and write only ($($_.Exception.Message))"; $connection = Open-Channel 'pipe' $Name $false }
+                      try { $acl = $connection.Client.GetAccessControl() } catch { }
+                      if (-not $acl) {
+                          try {
+                              # PowerShell 7: an extension method of an assembly of the runtime,
+                              # found by name at run time, so that this file parses anywhere.
+                              $extensions = [System.Type]::GetType('System.IO.Pipes.PipesAclExtensions, System.IO.Pipes.AccessControl')
+                              # The stream was made by New-Object, which hands it over wrapped; the
+                              # method wants the stream itself.
+                              $stream = $connection.Client
+                              if ($stream -is [psobject]) { $stream = $stream.PSObject.BaseObject }
+                              $arguments = [object[]]::new(1)
+                              $arguments[0] = $stream
+                              $acl = $extensions.GetMethod('GetAccessControl').Invoke($null, $arguments)
+                          } catch {
+                              $problem = $_.Exception
+                              while ($problem.InnerException) { $problem = $problem.InnerException }
+                              Probe "$Label.acl_unread" ("{0}: {1}" -f $problem.GetType().Name, $problem.Message)
+                          }
+                      }
+                      $rightsProperty = 'PipeAccessRights'
+                  } else {
+                      try { $acl = Get-Acl -LiteralPath $Name } catch { Probe "$Label.acl_unread" $_.Exception.Message }
+                      $rightsProperty = 'FileSystemRights'
+                  }
+                  if ($acl) {
+                      Probe "$Label.acl_sddl" $acl.GetSecurityDescriptorSddlForm('Access')
+                      Probe "$Label.acl_rules_protected" $acl.AreAccessRulesProtected
+                      $outside = Test-Access ($acl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier])) $rightsProperty "$Label.acl"
+                      $result.Verdict = if ($outside -gt 0) { 'NOT restricted' } else { 'restricted' }
+                  }
+                  if (-not $connection) { $connection = Open-Channel $Kind $Name $false }
+                  $answer = Invoke-Rpc $connection 'hello' ([ordered]@{ generation = 1; framed = $false })
+                  Show-Answer "$Label.hello" $answer
+                  if ($answer.Ok) {
+                      $result.Answered = $true
+                      $result.Version = [string]$answer.Result.version
+                      Probe "$Label.hello_fields" ($answer.Result.PSObject.Properties.Name -join ',')
+                      Probe "$Label.hello_engine_version" $answer.Result.version
+                      Probe "$Label.hello_generation" $answer.Result.generation
+                      Probe "$Label.hello_method_count" (@($answer.Result.methods).Count)
+                      Show-Paths $Label $answer.Result ''
+                      Show-Paths $Label $answer.Result.core 'core.'
+                  }
+              } catch { Probe "$Label.error" $_.Exception.Message }
+              finally { if ($connection) { try { $connection.Client.Dispose() } catch { } } }
+              return $result
+          }
+          # Tries up to three pipes, then up to three socket files (both, so that a channel
+          # of each kind is seen); the chosen one is the first pipe that answered, else the
+          # first socket file.
+          function Find-Channel([string]$Label, $PipeNames, $SocketPaths) {
+              $all = @()
+              $pipe = $null
+              $socket = $null
+              foreach ($name in @($PipeNames | Where-Object { $_ } | Select-Object -First 3)) {
+                  $one = Test-Channel $Label 'pipe' $name
+                  $all += @($one)
+                  if ($one.Answered) { $pipe = $one; break }
+              }
+              foreach ($path in @($SocketPaths | Where-Object { $_ } | Select-Object -First 3)) {
+                  $one = Test-Channel $Label 'socket' $path
+                  $all += @($one)
+                  if ($one.Answered) { $socket = $one; break }
+              }
+              $kind = 'unknown'
+              if ($pipe -and $socket) { $kind = 'both' } elseif ($pipe) { $kind = 'named pipe' } elseif ($socket) { $kind = 'socket file' }
+              $chosen = if ($pipe) { $pipe } else { $socket }
+              return [pscustomobject]@{ Kind = $kind; Chosen = $chosen; All = $all }
+          }
+          # Waits up to 30 s for the first new channel of a start: a pipe the session picks,
+          # or a socket file.
+          function Wait-Channel($KnownPipes, $KnownSockets, [string]$Session) {
+              $pipes = @()
+              $sockets = @()
+              for ($i = 0; $i -lt 30; $i++) {
+                  Start-Sleep -Seconds 1
+                  $pipes = @(Get-Pipes | Where-Object { $KnownPipes -notcontains $_ })
+                  $sockets = @(Get-Sockets (Get-Roots) | Where-Object { $KnownSockets -notcontains $_ })
+                  if (@(Pick-Pipes $pipes $Session).Count -gt 0 -or $sockets.Count -gt 0) { break }
+              }
+              return [pscustomobject]@{ Pipes = $pipes; Sockets = $sockets }
+          }
+          function Find-Build($Node, [string]$Key) {
+              if ($null -eq $Node) { return $null }
+              if ($Node -is [System.Management.Automation.PSCustomObject]) {
+                  $hit = $Node.PSObject.Properties[$Key]
+                  if ($hit -and $hit.Value.url -and $hit.Value.sha256) { return $hit.Value }
+                  foreach ($property in $Node.PSObject.Properties) { $found = Find-Build $property.Value $Key; if ($found) { return $found } }
+              } elseif ($Node -is [System.Array]) {
+                  foreach ($item in $Node) { $found = Find-Build $item $Key; if ($found) { return $found } }
+              }
+              return $null
+          }
+
+          # ---- what the second job adds to the helpers (decision 0099) -------------------------------
+          # The answers of the second job are lines `PROBE q<n>.<who>.<key>=<value>` (or
+          # `PROBE q<n>.<who>.unknown=<reason>`). <who> is the identity that did the thing:
+          # elevated (the runner's own administrator as it is), lowered (the same account with its
+          # rights cut down by Windows' own `runas /trustlevel`), new-admin (the throwaway administrator
+          # account), ordinary (the throwaway ordinary account).
+          $Actor = 'elevated'
+          $AdminName = 'tnw-probe-adm'
+          $OrdinaryName = 'tnw probe ' + [string][char]0xAC00
+          $RunValue = 'tnw-probe-run'
+          $TaskName = 'tnw-probe-task'
+          # The one program that terminal.run is given with a program: it does not leave the computer.
+          $PingArgv = @('cmd.exe', '/c', 'ping', '-n', '20', '127.0.0.1')
+          $HcSocketName = 'tnw-probe-hcsock'
+          $ImageOS = $env:ImageOS
+          $ImageVersion = $env:ImageVersion
+          $ActorOf = @{ low = 'lowered'; adm = 'new-admin'; ord = 'ordinary' }
+          $SecProblem = ''
+          $EngineWaitMs = 15000
+          $Private = [System.IO.Path]::Combine([string]$env:RUNNER_TEMP, 'probe-private')
+
+          # The folder of one identity, where it writes its own answers and nothing else.
+          function Get-IoDir([string]$Tag) { return (Join-Path $Io $Tag) }
+          # A moment in the future, and whether there is time left for something that needs so many seconds.
+          function Get-Deadline([int]$Seconds) { return (Get-Date).AddSeconds($Seconds) }
+          function Test-OutOfTime($Deadline, [int]$Need) { return ((Get-Date).AddSeconds($Need) -gt $Deadline) }
+
+          function Q([int]$N, [string]$Key, $Value) { Probe ("q{0}.{1}.{2}" -f $N, $Actor, $Key) $Value }
+          function QG([int]$N, [string]$Key, $Value) { Probe ("q{0}.{1}" -f $N, $Key) $Value }
+
+          # --- pure helpers begin: nothing here touches the computer; the checks of this file run them on made-up input
+          $SddlWho = @{
+              SY = 'SYSTEM'; BA = 'Administrators'; LA = 'the local administrator account'; WD = 'Everyone'
+              AU = 'Authenticated Users'; BU = 'Users'; CO = 'Creator Owner'; OW = 'Owner Rights'
+              IU = 'Interactive'; AN = 'Anonymous'; NS = 'Network Service'; LS = 'Local Service'
+              LG = 'Guest account'; BG = 'Guests'; RC = 'Restricted Code'; PS = 'Principal Self'
+          }
+          $SddlLevels = @{ UT = 'Untrusted'; LW = 'Low'; ME = 'Medium'; MP = 'Medium-plus'; HI = 'High'; SI = 'System' }
+
+          # Cuts `O:..G:..D:..S:..` into its four parts (a part that is not there is '').
+          function Split-Sddl([string]$Sddl) {
+              $result = [ordered]@{ Owner = ''; Group = ''; Dacl = ''; Label = '' }
+              $keys = @('O', 'G', 'D', 'S')
+              $names = @{ O = 'Owner'; G = 'Group'; D = 'Dacl'; S = 'Label' }
+              $at = @{}
+              $cursor = 0
+              foreach ($key in $keys) {
+                  $i = $Sddl.IndexOf("${key}:", $cursor, [System.StringComparison]::Ordinal)
+                  if ($i -ge 0) { $at[$key] = $i; $cursor = $i + 2 }
+              }
+              foreach ($key in $keys) {
+                  if (-not $at.ContainsKey($key)) { continue }
+                  $start = $at[$key] + 2
+                  $end = $Sddl.Length
+                  foreach ($other in $keys) {
+                      if ($at.ContainsKey($other) -and $at[$other] -gt $at[$key] -and $at[$other] -lt $end) { $end = $at[$other] }
+                  }
+                  $result[$names[$key]] = $Sddl.Substring($start, $end - $start)
+              }
+              return $result
+          }
+          function Get-SddlWho([string]$Id) {
+              if ($SddlWho.ContainsKey($Id)) { return $SddlWho[$Id] }
+              if ($Id -match '^S-1-') {
+                  try { return (New-Object System.Security.Principal.SecurityIdentifier($Id)).Translate([System.Security.Principal.NTAccount]).Value }
+                  catch { return $Id }
+              }
+              return $Id
+          }
+          # What an access list says, one line per entry: `Allow FA SYSTEM`.
+          function Get-AclSummary([string]$Dacl) {
+              $head = ''
+              $first = $Dacl.IndexOf('(')
+              if ($first -ge 0) { $head = $Dacl.Substring(0, $first) } else { $head = $Dacl }
+              $entries = @()
+              foreach ($m in [regex]::Matches($Dacl, '\(([^)]*)\)')) {
+                  $f = $m.Groups[1].Value.Split(';')
+                  if ($f.Count -ge 6) {
+                      $kind = switch ($f[0]) { 'A' { 'Allow' } 'D' { 'Deny' } default { $f[0] } }
+                      $entries += ("{0} {1} {2}" -f $kind, $f[2], (Get-SddlWho $f[5]))
+                  } else { $entries += ('raw ' + $m.Groups[1].Value) }
+              }
+              return [pscustomobject]@{ Protected = [bool]($head -match 'P'); Flags = $head; Entries = @($entries) }
+          }
+          # The integrity label: `(ML;;NW;;;LW)` is level Low, no write up.
+          function Get-LabelSummary([string]$Label) {
+              if (-not $Label) { return 'none' }
+              $m = [regex]::Match($Label, '\(ML;([^;]*);([^;]*);[^;]*;[^;]*;([^)]*)\)')
+              if (-not $m.Success) { return ('raw ' + $Label) }
+              $level = $m.Groups[3].Value
+              if ($SddlLevels.ContainsKey($level)) { $level = $SddlLevels[$level] }
+              $policy = $m.Groups[2].Value
+              return ("level={0} policy={1} no_write_up={2}" -f $level, $policy, [bool]($policy -match 'NW'))
+          }
+          # `whoami /groups` text: is a group in the process's rights, only denying, or not there.
+          function Get-GroupState([string[]]$WhoamiLines, [string]$Sid) {
+              $hits = @($WhoamiLines | Where-Object { $_ -match [regex]::Escape($Sid) })
+              if ($hits.Count -eq 0) { return 'absent' }
+              if (@($hits | Where-Object { $_ -match 'deny only' }).Count -gt 0) { return 'deny-only' }
+              return 'enabled'
+          }
+          function Get-IntegrityName([string[]]$WhoamiLines) {
+              foreach ($line in $WhoamiLines) {
+                  $m = [regex]::Match($line, 'S-1-16-(\d+)')
+                  if ($m.Success) {
+                      switch ([int]$m.Groups[1].Value) {
+                          0 { return 'Untrusted' }
+                          4096 { return 'Low' }
+                          8192 { return 'Medium' }
+                          8448 { return 'Medium-plus' }
+                          12288 { return 'High' }
+                          16384 { return 'System' }
+                          default { return ('level-' + $m.Groups[1].Value) }
+                      }
+                  }
+              }
+              return 'unknown'
+          }
+          function Get-ElevationKind([string[]]$WhoamiLines) {
+              $state = Get-GroupState $WhoamiLines 'S-1-5-32-544'
+              if ($state -eq 'enabled') { return 'elevated' }
+              if ($state -eq 'deny-only') { return 'lowered' }
+              return 'ordinary'
+          }
+          # The name of an engine pipe is `herdr-core-<user>-<session>.sock`: what stands in <user>.
+          function Get-PipeUserPart([string]$Pipe, [string]$Session) {
+              $name = $Pipe -replace '^herdr-core-', ''
+              return ($name -replace ('-' + [regex]::Escape($Session) + '\.sock$'), '')
+          }
+          function Get-CodePoints([string]$Text) {
+              return (($Text.ToCharArray() | ForEach-Object { '{0:X4}' -f [int]$_ }) -join ' ')
+          }
+          # A password that nobody sees: random, held as a SecureString, never made into text but for the mask.
+          function New-ProbePassword {
+              $sets = @('ABCDEFGHJKLMNPQRSTUVWXYZ', 'abcdefghijkmnopqrstuvwxyz', '23456789', '!#%+=?@^_~')
+              $chars = New-Object System.Collections.Generic.List[char]
+              foreach ($set in $sets) {
+                  for ($n = 0; $n -lt 5; $n++) { $chars.Add($set[[System.Security.Cryptography.RandomNumberGenerator]::GetInt32($set.Length)]) }
+              }
+              for ($i = $chars.Count - 1; $i -gt 0; $i--) {
+                  $j = [System.Security.Cryptography.RandomNumberGenerator]::GetInt32($i + 1)
+                  $swap = $chars[$i]; $chars[$i] = $chars[$j]; $chars[$j] = $swap
+              }
+              $secure = New-Object System.Security.SecureString
+              foreach ($c in $chars) { $secure.AppendChar($c) }
+              $secure.MakeReadOnly()
+              Write-Host ('::add-mask::' + (-join $chars))
+              return $secure
+          }
+          # The integrity label of a security descriptor in its self-relative form, as SDDL: `(ML;;NW;;;LW)`.
+          function Get-LabelSddl([byte[]]$Descriptor) {
+              if ($null -eq $Descriptor -or $Descriptor.Length -lt 20) { return '' }
+              $aclAt = [int][BitConverter]::ToUInt32($Descriptor, 12)
+              if ($aclAt -eq 0 -or $aclAt + 8 -gt $Descriptor.Length) { return '' }
+              $count = [int][BitConverter]::ToUInt16($Descriptor, $aclAt + 4)
+              $at = $aclAt + 8
+              $out = ''
+              for ($i = 0; $i -lt $count -and $at + 8 -le $Descriptor.Length; $i++) {
+                  $size = [int][BitConverter]::ToUInt16($Descriptor, $at + 2)
+                  if ($Descriptor[$at] -eq 0x11 -and $size -ge 12) {
+                      $mask = [BitConverter]::ToUInt32($Descriptor, $at + 4)
+                      # The SID of the level, written out by hand: S-<revision>-<authority>-<sub-authority>...
+                      $authority = [uint64]0
+                      for ($k = 0; $k -lt 6; $k++) { $authority = ($authority * 256) + $Descriptor[$at + 10 + $k] }
+                      $sid = "S-$($Descriptor[$at + 8])-$authority"
+                      for ($k = 0; $k -lt [int]$Descriptor[$at + 9]; $k++) { $sid += '-' + [BitConverter]::ToUInt32($Descriptor, $at + 16 + (4 * $k)) }
+                      $policy = ''
+                      if ($mask -band 1) { $policy += 'NW' }
+                      if ($mask -band 2) { $policy += 'NR' }
+                      if ($mask -band 4) { $policy += 'NX' }
+                      $level = $sid
+                      $alias = @{ 'S-1-16-4096' = 'LW'; 'S-1-16-8192' = 'ME'; 'S-1-16-8448' = 'MP'; 'S-1-16-12288' = 'HI'; 'S-1-16-16384' = 'SI' }
+                      if ($alias.ContainsKey($sid)) { $level = $alias[$sid] }
+                      $out += "(ML;;$policy;;;$level)"
+                  }
+                  if ($size -lt 4) { break }
+                  $at += $size
+              }
+              return $out
+          }
+          # A reply to hello counts only if it is a line of JSON with a result that carries a version.
+          function Get-HelloVerdict($Line) {
+              $text = [string]$Line
+              if (-not $text.Trim()) { return [pscustomobject]@{ Answered = $false; Detail = 'the connection was closed or the reply was empty' } }
+              try { $json = $text | ConvertFrom-Json -ErrorAction Stop }
+              catch { return [pscustomobject]@{ Answered = $false; Detail = ('the reply is not JSON: ' + $text.Substring(0, [Math]::Min(60, $text.Length))) } }
+              $version = ''
+              if ($json.PSObject.Properties['result'] -and $json.result -and $json.result.PSObject.Properties['version']) { $version = [string]$json.result.version }
+              if ($version) { return [pscustomobject]@{ Answered = $true; Detail = ('a reply with the engine version ' + $version) } }
+              return [pscustomobject]@{ Answered = $false; Detail = ('a reply without a version: ' + $text.Substring(0, [Math]::Min(60, $text.Length))) }
+          }
+          # Question 7: what was seen, said without more than was seen.
+          function Get-Q7Conclusion([int]$StartExit, [int]$NewEngineProcesses, [int]$Answers, [int]$Tries, [int]$Connections, [int]$Bytes) {
+              $start = if ($StartExit -eq 0) { 'server start succeeded (exit 0)' } else { "server start failed (exit $StartExit)" }
+              $who = if ($Answers -gt 0) { 'a hello got a reply with the engine version' } elseif ($StartExit -ne 0 -and $NewEngineProcesses -eq 0) { 'the engine did not start and no hello got a reply with a version' } else { 'no hello got a reply with a version' }
+              $squat = if ($Bytes -gt 0) { 'the squatter received data' } else { 'the squatter received no data' }
+              return ("{0}; {1} new engine process(es) of this start; {2} of {3} hello tries got a reply with a version; {4}: {5} connection(s), {6} byte(s). In short: {7}." -f $start, $NewEngineProcesses, $Answers, $Tries, $squat, $Connections, $Bytes, $who)
+          }
+          # --- pure helpers end
+
+          function Save-ProbeCredential([string]$Tag, [System.Security.SecureString]$Secure) {
+              New-Item -ItemType Directory -Force -Path $Private | Out-Null
+              ($Secure | ConvertFrom-SecureString) | Set-Content -LiteralPath (Join-Path $Private "cred-$Tag.txt")
+          }
+          function Get-ProbeCredential([string]$Tag) {
+              $name = if ($Tag -eq 'adm') { $AdminName } else { $OrdinaryName }
+              $blob = (Get-Content -Raw -LiteralPath (Join-Path $Private "cred-$Tag.txt")).Trim()
+              return New-Object System.Management.Automation.PSCredential(("{0}\{1}" -f $env:COMPUTERNAME, $name), (ConvertTo-SecureString $blob))
+          }
+
+          # Elevation kind, integrity level, UAC, image: read with `whoami /groups` and IsInRole only.
+          function Show-Context([int]$N) {
+              $groups = @(& whoami.exe /groups 2>&1 | ForEach-Object { [string]$_ })
+              $lua = 'unreadable'
+              try { $lua = [string](Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System' -ErrorAction Stop).EnableLUA } catch { }
+              $identity = [System.Security.Principal.WindowsIdentity]::GetCurrent()
+              $role = (New-Object System.Security.Principal.WindowsPrincipal($identity)).IsInRole([System.Security.Principal.WindowsBuiltInRole]::Administrator)
+              Q $N 'context' ("image={0}/{1} enable_lua={2} elevation={3} integrity={4} is_in_role_administrator={5} administrators_group={6}" -f $ImageOS, $ImageVersion, $lua, (Get-ElevationKind $groups), (Get-IntegrityName $groups), $role, (Get-GroupState $groups 'S-1-5-32-544'))
+          }
+
+          # The owner, the group, the access list and the integrity label of an object, read from the
+          # handle that is open on it (a pipe stream), not from its name.
+          function Initialize-Sec {
+              if ('ProbeSec' -as [type]) { return $true }
+              # Read-only: it asks Windows for the security descriptor of a handle that is open, into a
+              # buffer of its own. Nothing is changed.
+              $source = @(
+                  'using System;',
+                  'using System.Runtime.InteropServices;',
+                  'public static class ProbeSec {',
+                  '  [DllImport("advapi32.dll", SetLastError = true)] static extern bool GetKernelObjectSecurity(IntPtr handle, uint info, byte[] descriptor, uint length, out uint needed);',
+                  '  public static byte[] Read(IntPtr handle, uint info) {',
+                  '    uint needed;',
+                  '    GetKernelObjectSecurity(handle, info, null, 0, out needed);',
+                  '    if (needed == 0) throw new System.ComponentModel.Win32Exception();',
+                  '    byte[] buffer = new byte[needed];',
+                  '    if (!GetKernelObjectSecurity(handle, info, buffer, needed, out needed)) throw new System.ComponentModel.Win32Exception();',
+                  '    return buffer;',
+                  '  }',
+                  '}'
+              ) -join "`n"
+              try { Add-Type -TypeDefinition $source -ErrorAction Stop; return $true }
+              catch { $script:SecProblem = (Get-InnerMessage $_); return $false }
+          }
+          function Read-HandleSddl($Stream) {
+              if (-not (Initialize-Sec)) { throw "the security reader did not compile: $SecProblem" }
+              $base = $Stream
+              if ($base -is [psobject]) { $base = $base.PSObject.BaseObject }
+              $handle = $base.SafePipeHandle.DangerousGetHandle()
+              # owner, group and access list (7), then the integrity label alone (0x10)
+              $main = [ProbeSec]::Read($handle, 7)
+              $text = (New-Object System.Security.AccessControl.RawSecurityDescriptor($main, 0)).GetSddlForm([System.Security.AccessControl.AccessControlSections]'Owner, Group, Access')
+              try { $label = Get-LabelSddl ([ProbeSec]::Read($handle, 0x10)) } catch { $label = '(unread ' + (Get-InnerMessage $_) + ')' }
+              if ($label) { $text += 'S:' + $label }
+              return $text
+          }
+          function Show-Security([int]$N, [string]$Prefix, [string]$Sddl) {
+              Q $N "$Prefix.sddl" $Sddl
+              $parts = Split-Sddl $Sddl
+              Q $N "$Prefix.owner" ("{0} ({1})" -f $parts.Owner, (Get-SddlWho $parts.Owner))
+              Q $N "$Prefix.group" ("{0} ({1})" -f $parts.Group, (Get-SddlWho $parts.Group))
+              $acl = Get-AclSummary $parts.Dacl
+              Q $N "$Prefix.dacl_protected" $acl.Protected
+              foreach ($entry in $acl.Entries) { Q $N "$Prefix.dacl_entry" $entry }
+              Q $N "$Prefix.label" (Get-LabelSummary $parts.Label)
+          }
+          function Get-InnerMessage($ErrorRecord) {
+              $problem = $ErrorRecord.Exception
+              while ($problem.InnerException) { $problem = $problem.InnerException }
+              return ("{0}: {1}" -f $problem.GetType().Name, $problem.Message)
+          }
+          # What a brand-new pipe of this identity gets as owner and access list, with nothing set.
+          function Show-DefaultOwner([int]$N) {
+              $name = 'tnw-probe-own-' + [guid]::NewGuid().ToString('N').Substring(0, 8)
+              $server = $null
+              try {
+                  $server = New-Object System.IO.Pipes.NamedPipeServerStream($name, [System.IO.Pipes.PipeDirection]::InOut, 2, [System.IO.Pipes.PipeTransmissionMode]::Byte, [System.IO.Pipes.PipeOptions]::None)
+                  Show-Security $N 'default_new_pipe' (Read-HandleSddl $server)
+              } catch { Q $N 'default_new_pipe.unknown' (Get-InnerMessage $_) }
+              finally { if ($server) { $server.Dispose() } }
+          }
+          function Q-Answer([int]$N, [string]$Key, $Answer) {
+              if ($Answer.Ok) { Q $N $Key 'ok' } else { Q $N $Key ("failed: {0} {1}" -f $Answer.Message, $Answer.Error) }
+          }
+          function Wait-NewPipes($Before, [string]$Session, [int]$Seconds) {
+              $new = @()
+              for ($i = 0; $i -lt $Seconds; $i++) {
+                  $new = @(Get-Pipes | Where-Object { $Before -notcontains $_ })
+                  if (@(Pick-Pipes $new $Session).Count -gt 0) { break }
+                  Start-Sleep -Seconds 1
+              }
+              return @($new)
+          }
+          # Starts the engine of one session as this identity and returns the pipes that came with it.
+          function Start-ProbeEngine([int]$N, [string]$Session, $HcSocket) {
+              $before = @(Get-Pipes)
+              $scratch = Join-Path $ScratchRoot $Session
+              $r = Invoke-Engine $Session $scratch @('server', 'start') $HcSocket
+              Q $N 'engine_start' ("session={0} exit={1} finished={2} stderr={3}" -f $Session, $r.Exit, $r.Finished, (($r.Err -replace '\s+', ' ').Trim()))
+              $new = @(Wait-NewPipes $before $Session 15)
+              foreach ($name in $new) { Q $N 'new_pipe' $name }
+              return [pscustomobject]@{ Session = $Session; Pipes = @(Pick-Pipes $new $Session); New = $new; Start = $r }
+          }
+          function Stop-ProbeEngine([string]$Session, $HcSocket) {
+              # `server stop` can start an engine where there is none: it is run only where a pipe of the session is seen.
+              $seen = @(Get-Pipes | Where-Object { $_ -match [regex]::Escape($Session) -or ($HcSocket -and ([string]$HcSocket).EndsWith('\' + $_)) })
+              if ($seen.Count -eq 0) {
+                  Q 0 'engine_stop' ("session={0} skipped: no pipe of it is seen, so there is nothing to stop and a stop could start one" -f $Session)
+                  return $null
+              }
+              $r = Invoke-Engine $Session (Join-Path $ScratchRoot $Session) @('server', 'stop') $HcSocket
+              Q 0 'engine_stop' ("session={0} exit={1} finished={2} out={3} err={4}" -f $Session, $r.Exit, $r.Finished, (($r.Out -replace '\s+', ' ').Trim()), (($r.Err -replace '\s+', ' ').Trim()))
+              return $r
+          }
+
+          # Questions 1 and 2, in whatever identity this runs as: start the engine of a session, name
+          # its pipe, read the pipe's owner, access list and label from the open handle, say hello.
+          function Task-Engine([string]$Session) {
+              Show-Context 1
+              $started = Start-ProbeEngine 1 $Session $null
+              if (@($started.Pipes).Count -eq 0) {
+                  Q 1 'unknown' 'no pipe of this engine appeared within 15 s'
+                  Q 2 'unknown' 'no pipe of this engine appeared within 15 s'
+                  Show-DefaultOwner 1
+                  return $null
+              }
+              $pipe = @($started.Pipes)[0]
+              $user = Get-PipeUserPart $pipe $Session
+              Q 2 'pipe_name' $pipe
+              Q 2 'user_part' $user
+              Q 2 'user_part_code_points' (Get-CodePoints $user)
+              Q 2 'user_part_has_hangul' ([bool]($user -match '[\uAC00-\uD7A3]'))
+              Q 2 'user_part_has_space' ([bool]($user -match ' '))
+              $connection = $null
+              try {
+                  $connection = Open-Channel 'pipe' $pipe $true
+                  Show-Security 1 'engine_pipe' (Read-HandleSddl $connection.Client)
+                  $hello = Invoke-Rpc $connection 'hello' ([ordered]@{ generation = 1; framed = $false })
+                  Q-Answer 1 'hello' $hello
+                  if ($hello.Ok) { Q 1 'hello_engine_version' $hello.Result.version }
+              } catch { Q 1 'engine_pipe.unknown' (Get-InnerMessage $_) }
+              finally { if ($connection) { try { $connection.Client.Dispose() } catch { } } }
+              Show-DefaultOwner 1
+              return $pipe
+          }
+
+          # Question 4: this identity tries to open a pipe that another identity's engine made.
+          function Task-Client([string]$Pipe, [string]$Label) {
+              Show-Context 4
+              $connection = $null
+              try {
+                  $connection = Open-Channel 'pipe' $Pipe $false
+                  Q 4 "to_$Label.open" 'opened'
+                  $hello = Invoke-Rpc $connection 'hello' ([ordered]@{ generation = 1; framed = $false })
+                  Q-Answer 4 "to_$Label.hello" $hello
+              } catch { Q 4 "to_$Label.open" ("refused: " + (Get-InnerMessage $_)) }
+              finally { if ($connection) { try { $connection.Client.Dispose() } catch { } } }
+          }
+
+          function Format-Terminal($Terminal) {
+              return ("address={0} pid={1} argv=[{2}] foreground={3} exit_code={4}" -f $Terminal.address, $Terminal.pid, (@($Terminal.argv) -join ' '), (ConvertTo-Json -InputObject $Terminal.foreground -Compress -Depth 4), $Terminal.exit_code)
+          }
+          function Find-Terminal($List, [string]$Address) {
+              return (@($List.Result.terminals | Where-Object { $_.address -eq $Address }) | Select-Object -First 1)
+          }
+          # Questions 5 and 8: terminal.run with the one fixed program, then without a program;
+          # terminal.list says what runs in the foreground.
+          function Task-Terminals([string]$Pipe) {
+              Show-Context 5
+              Show-Context 8
+              $connection = $null
+              try {
+                  $connection = Open-Channel 'pipe' $Pipe $false
+                  $hello = Invoke-Rpc $connection 'hello' ([ordered]@{ generation = 1; framed = $false })
+                  if (-not $hello.Ok) {
+                      Q 5 'unknown' ("hello did not answer: " + $hello.Message)
+                      Q 8 'unknown' ("hello did not answer: " + $hello.Message)
+                      return
+                  }
+                  Q 5 'program' ($PingArgv -join ' ')
+                  $run = Invoke-Rpc $connection 'terminal.run' ([ordered]@{ argv = $PingArgv; no_parent = $true; name = 'probe-ping' })
+                  Q-Answer 5 'terminal_run' $run
+                  if ($run.Ok) {
+                      $address = [string]$run.Result.address
+                      Q 5 'run_result_fields' ($run.Result.PSObject.Properties.Name -join ',')
+                      $seconds = 0
+                      foreach ($step in @(1, 2, 4)) {
+                          Start-Sleep -Seconds $step
+                          $seconds += $step
+                          $list = Invoke-Rpc $connection 'terminal.list' ([ordered]@{})
+                          if (-not $list.Ok) { Q 5 "list_at_${seconds}s" ("failed: " + $list.Message); continue }
+                          $found = Find-Terminal $list $address
+                          if ($found) { Q 5 "list_at_${seconds}s" (Format-Terminal $found) } else { Q 5 "list_at_${seconds}s" ("the terminal $address is not in the list") }
+                      }
+                  } else { Q 5 'unknown' 'terminal.run with the program did not answer' }
+                  Q 8 'comspec' $env:ComSpec
+                  $shell = Invoke-Rpc $connection 'terminal.run' ([ordered]@{ no_parent = $true; name = 'probe-shell' })
+                  Q-Answer 8 'terminal_run' $shell
+                  if ($shell.Ok) {
+                      $address = [string]$shell.Result.address
+                      Start-Sleep -Seconds 2
+                      $list = Invoke-Rpc $connection 'terminal.list' ([ordered]@{})
+                      if ($list.Ok) {
+                          $found = Find-Terminal $list $address
+                          if ($found) { Q 8 'shell' (Format-Terminal $found) } else { Q 8 'shell' ("the terminal $address is not in the list") }
+                      } else { Q 8 'shell' ("failed: " + $list.Message) }
+                  } else { Q 8 'unknown' 'terminal.run without a program did not answer' }
+              } catch { Q 5 'unknown' (Get-InnerMessage $_); Q 8 'unknown' (Get-InnerMessage $_) }
+              finally { if ($connection) { try { $connection.Client.Dispose() } catch { } } }
+          }
+
+          # Question 3: an engine started with HC_SOCKET set to a pipe name of the probe.
+          function Task-HcSocket {
+              Show-Context 3
+              $value = '\\.\pipe\' + $HcSocketName
+              $session = 'tnw-probe-qs'
+              $before = @(Get-Pipes)
+              $r = Invoke-Engine $session (Join-Path $ScratchRoot $session) @('server', 'start') $value
+              Q 3 'engine_start' ("session={0} exit={1} finished={2} stderr={3}" -f $session, $r.Exit, $r.Finished, (($r.Err -replace '\s+', ' ').Trim()))
+              $new = @()
+              for ($i = 0; $i -lt 25; $i++) {
+                  $new = @(Get-Pipes | Where-Object { $before -notcontains $_ })
+                  if ($new.Count -gt 0 -and ($new -contains $HcSocketName -or @($new | Where-Object { $_ -match $session }).Count -gt 0)) { break }
+                  Start-Sleep -Seconds 1
+              }
+              foreach ($name in $new) { Q 3 'new_pipe' $name }
+              $named = [bool]($new -contains $HcSocketName)
+              $session_named = [bool](@($new | Where-Object { $_ -match $session }).Count -gt 0)
+              Q 3 'value_of_HC_SOCKET' $value
+              Q 3 'pipe_named_by_HC_SOCKET_exists' $named
+              Q 3 'pipe_named_after_the_session_exists' $session_named
+              if ($named) {
+                  $connection = $null
+                  try {
+                      $connection = Open-Channel 'pipe' $HcSocketName $true
+                      Show-Security 3 'hc_socket_pipe' (Read-HandleSddl $connection.Client)
+                      $hello = Invoke-Rpc $connection 'hello' ([ordered]@{ generation = 1; framed = $false })
+                      Q-Answer 3 'hello' $hello
+                      if ($hello.Ok) { Q 3 'hello_engine_version' $hello.Result.version }
+                  } catch { Q 3 'hello.unknown' (Get-InnerMessage $_) }
+                  finally { if ($connection) { try { $connection.Client.Dispose() } catch { } } }
+              } else { Q 3 'unknown' 'no pipe of the name given in HC_SOCKET appeared' }
+          }
+
+          # Question 6: the ordinary account's profile is loaded; a Run value and a logon task are made
+          # and removed. The task is only registered: nobody logs in, so it never fires.
+          function Task-Q6 {
+              Show-Context 6
+              $sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+              Q 6 'profile' ("user_profile_exists={0} own_hive_loaded={1}" -f (Test-Path -LiteralPath $env:USERPROFILE), (Test-Path -LiteralPath "Registry::HKEY_USERS\$sid"))
+              $runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+              $ownKey = "Registry::HKEY_USERS\$sid\Software\Microsoft\Windows\CurrentVersion\Run"
+              $runOk = $false
+              $madeKey = $false
+              try {
+                  # A fresh profile has no Run key: it is made when it is absent, and removed again below only if this made it.
+                  if (-not (Test-Path -LiteralPath $runKey)) { New-Item -Path $runKey -Force -ErrorAction Stop | Out-Null; $madeKey = $true }
+                  Q 6 'run_key_made_by_this_question' $madeKey
+                  New-ItemProperty -LiteralPath $runKey -Name $RunValue -Value 'cmd.exe /c exit 0' -PropertyType String -Force -ErrorAction Stop | Out-Null
+                  $back = (Get-ItemProperty -LiteralPath $runKey -Name $RunValue -ErrorAction Stop).$RunValue
+                  $inOwn = [bool](Get-ItemProperty -LiteralPath $ownKey -Name $RunValue -ErrorAction SilentlyContinue)
+                  Q 6 'run_value' ("created value='{0}' seen_in_the_hive_of_this_user={1}" -f $back, $inOwn)
+                  $runOk = $true
+              } catch { Q 6 'run_value' ("failed: " + (Get-InnerMessage $_)) }
+              try {
+                  if (Test-Path -LiteralPath $runKey) { Remove-ItemProperty -LiteralPath $runKey -Name $RunValue -ErrorAction Stop }
+                  Q 6 'run_value_removed' (-not [bool](Get-ItemProperty -LiteralPath $runKey -Name $RunValue -ErrorAction SilentlyContinue))
+              } catch { if ($runOk) { Q 6 'run_value_removed' ("failed: " + (Get-InnerMessage $_)) } }
+              if ($madeKey) {
+                  try { Remove-Item -LiteralPath $runKey -ErrorAction Stop; Q 6 'run_key_removed' (-not (Test-Path -LiteralPath $runKey)) }
+                  catch { Q 6 'run_key_removed' ("failed: " + (Get-InnerMessage $_)) }
+              }
+
+              $schtasks = 'failed'
+              $out = @(& schtasks.exe /Create /SC ONLOGON /TN $TaskName /TR 'cmd.exe /c exit 0' /F 2>&1 | ForEach-Object { [string]$_ })
+              $code = $LASTEXITCODE
+              Q 6 'schtasks_create' ("exit={0} {1}" -f $code, ($out -join ' ').Trim())
+              if ($code -eq 0) {
+                  $schtasks = 'registered'
+                  $found = @(& schtasks.exe /Query /TN $TaskName 2>&1 | ForEach-Object { [string]$_ })
+                  Q 6 'schtasks_query' ("exit={0} {1}" -f $LASTEXITCODE, ($found -join ' ').Trim())
+                  $gone = @(& schtasks.exe /Delete /TN $TaskName /F 2>&1 | ForEach-Object { [string]$_ })
+                  Q 6 'schtasks_delete' ("exit={0} {1}" -f $LASTEXITCODE, ($gone -join ' ').Trim())
+              }
+
+              $register = 'failed'
+              try {
+                  $action = New-ScheduledTaskAction -Execute 'cmd.exe' -Argument '/c exit 0'
+                  $trigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
+                  $principal = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive
+                  Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $trigger -Principal $principal -ErrorAction Stop | Out-Null
+                  $task = Get-ScheduledTask -TaskName $TaskName -ErrorAction Stop
+                  Q 6 'register_scheduledtask' ("registered state={0}" -f $task.State)
+                  $register = 'registered'
+                  Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false -ErrorAction Stop
+                  Q 6 'register_scheduledtask_removed' (-not [bool](Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue))
+              } catch { Q 6 'register_scheduledtask' ("failed: " + (Get-InnerMessage $_)) }
+              $runWord = if ($runOk) { 'created' } else { 'failed' }
+              $tail = if ($schtasks -eq 'registered' -or $register -eq 'registered') { 'a task that was registered was registered only: nobody logs in here, so it never fired' } else { 'no task was registered by either route' }
+              Q 6 'which_succeeded' ("run_value={0}; schtasks_onlogon={1}; register_scheduledtask_at_logon={2}; {3}" -f $runWord, $schtasks, $register, $tail)
+          }
+
+          # Question 7, the squatter's side: this identity makes the pipe of the name and holds it.
+          function Task-Squat([string]$Name, [int]$Seconds) {
+              Show-Context 7
+              $server = $null
+              try {
+                  $server = New-Object System.IO.Pipes.NamedPipeServerStream($Name, [System.IO.Pipes.PipeDirection]::InOut, 4, [System.IO.Pipes.PipeTransmissionMode]::Byte, [System.IO.Pipes.PipeOptions]::Asynchronous)
+                  Q 7 'squat_created' $true
+                  Show-Security 7 'squat_pipe_seen_by_its_creator' (Read-HandleSddl $server)
+                  $end = (Get-Date).AddSeconds($Seconds)
+                  $connections = 0
+                  $bytes = 0
+                  $wait = $server.WaitForConnectionAsync()
+                  while ((Get-Date) -lt $end) {
+                      if ($wait.Wait(500)) {
+                          $connections++
+                          $buffer = New-Object byte[] 4096
+                          $read = $server.ReadAsync($buffer, 0, 4096)
+                          if ($read.Wait(2500)) { $bytes += $read.Result }
+                          try { $server.Disconnect() } catch { }
+                          $wait = $server.WaitForConnectionAsync()
+                      }
+                  }
+                  Q 7 'squat_connections' $connections
+                  Q 7 'squat_bytes_received' $bytes
+                  if ($IoDir) { Set-Content -LiteralPath (Join-Path $IoDir 'squat.txt') -Value "connections=$connections bytes=$bytes" }
+              } catch { Q 7 'squat.unknown' (Get-InnerMessage $_) }
+              finally { if ($server) { try { $server.Dispose() } catch { } } }
+          }
+          # One connection, one hello, an answer within the seconds or none.
+          function Test-Hello([string]$Pipe, [int]$Seconds) {
+              $connection = $null
+              try {
+                  $connection = Open-Channel 'pipe' $Pipe $false
+                  $connection.Id = $connection.Id + 1
+                  $request = [ordered]@{ jsonrpc = '2.0'; id = $connection.Id; method = 'hello'; params = [ordered]@{ generation = 1; framed = $false } } | ConvertTo-Json -Depth 6 -Compress
+                  $connection.Writer.WriteLine($request)
+                  $task = $connection.Reader.ReadLineAsync()
+                  if ($task.Wait($Seconds * 1000)) { return (Get-HelloVerdict $task.Result) }
+                  return [pscustomobject]@{ Answered = $false; Detail = "connected, no reply within $Seconds s" }
+              } catch { return [pscustomobject]@{ Answered = $false; Detail = ("refused: " + (Get-InnerMessage $_)) } }
+              finally { if ($connection) { try { $connection.Client.Dispose() } catch { } } }
+          }
+
+          # ---- the children: other identities run `child.ps1`, driven by files in the shared folder
+          function Echo-Lines([string]$Tag) {
+              $file = Join-Path (Get-IoDir $Tag) "lines.txt"
+              if (-not (Test-Path -LiteralPath $file)) { return }
+              $lines = @((Read-Shared $file) -split "`r?`n" | Where-Object { $_ })
+              $done = [int](Get-State).("emitted_$Tag")
+              for ($i = $done; $i -lt $lines.Count; $i++) {
+                  $line = Hide ('PROBE ' + ($lines[$i] -replace '^PROBE ', ''))
+                  Write-Host $line
+                  Add-Content -LiteralPath $LinesFile -Value $line
+              }
+              Set-State "emitted_$Tag" $lines.Count
+          }
+          function Start-Child([string]$Tag, [string]$Who) {
+              $pwsh = (Get-Process -Id $PID).Path
+              $script = Join-Path $Probe 'child.ps1'
+              # An empty word would swallow the next one on the command line: a made-up word stands in for it.
+              $imageWord = if ($ImageOS) { [string]$ImageOS } else { 'unknown' }
+              $versionWord = if ($ImageVersion) { [string]$ImageVersion } else { 'unknown' }
+              $childArgs = @('-NoProfile', '-NonInteractive', '-File', $script, '-Tag', $Tag, '-ProbeDir', $Probe, '-Image', $imageWord, '-ImageVer', $versionWord)
+              if ($Who -eq 'lowered') {
+                  $launcher = Join-Path $Probe "run-$Tag.cmd"
+                  $text = ('"{0}" ' -f $pwsh) + (($childArgs | ForEach-Object { '"' + $_ + '"' }) -join ' ')
+                  Set-Content -LiteralPath $launcher -Value $text -Encoding ASCII
+                  $start = @{ FilePath = (Join-Path $env:SystemRoot 'System32\runas.exe'); ArgumentList = @('/trustlevel:0x20000', ('"cmd.exe /c ' + $launcher + '"')) }
+                  $start.RedirectStandardOutput = Join-Path $Private 'runas-out.txt'
+                  $start.RedirectStandardError = Join-Path $Private 'runas-err.txt'
+              } else {
+                  # A new environment: otherwise the process of another account inherits the variables of this one (its profile folder, its user name)
+                  $start = @{ FilePath = $pwsh; ArgumentList = $childArgs; LoadUserProfile = $true; UseNewEnvironment = $true; WorkingDirectory = $Probe }
+                  $start.Credential = Get-ProbeCredential $Who
+              }
+              $process = Start-Process @start -PassThru -WindowStyle Hidden
+              $null = $process.Handle   # keeps the exit code readable
+              $clock = [System.Diagnostics.Stopwatch]::StartNew()
+              $ready = Join-Path (Get-IoDir $Tag) "ready.txt"
+              while ($clock.Elapsed.TotalSeconds -lt 30) {
+                  if (Test-Path -LiteralPath $ready) { break }
+                  Start-Sleep -Milliseconds 500
+              }
+              Echo-Lines $Tag
+              $up = Test-Path -LiteralPath $ready
+              if (-not $up) {
+                  $ended = $process.HasExited
+                  Probe ("q0.{0}.launcher" -f $ActorOf[$Tag]) ("exited={0} exit_code={1}" -f $ended, $(if ($ended) { $process.ExitCode } else { 'still running' }))
+                  foreach ($name in @('runas-out.txt', 'runas-err.txt')) {
+                      $file = Join-Path $Private $name
+                      if ($Who -eq 'lowered' -and (Test-Path -LiteralPath $file)) { Probe ("q0.{0}.launcher_{1}" -f $ActorOf[$Tag], $name) ((Read-Shared $file) -replace '\s+', ' ').Trim() }
+                  }
+              }
+              if ($up) {
+                  # What the process writes in `ready` is its own process id (the launcher of a lowered one ends at once).
+                  $own = 0
+                  [void][int]::TryParse(((Read-Shared $ready).Trim()), [ref]$own)
+                  Set-State "child_$Tag" ([pscustomobject]@{ pid = $own; launcher = $process.Id; up = $true })
+              }
+              return $up
+          }
+          function Send-Task([string]$Tag, [string]$Task, [string]$Argument, [int]$Seconds, [bool]$NoWait = $false) {
+              $id = [guid]::NewGuid().ToString('N').Substring(0, 8)
+              $tmp = Join-Path (Get-IoDir $Tag) "tmp-$id"
+              Set-Content -LiteralPath $tmp -Value @($Task, $Argument)
+              Move-Item -LiteralPath $tmp -Destination (Join-Path (Get-IoDir $Tag) "cmd-$id.txt")
+              if ($NoWait) { return $id }
+              return (Wait-Task $Tag $id $Seconds)
+          }
+          function Wait-Task([string]$Tag, [string]$Id, [int]$Seconds) {
+              $res = Join-Path (Get-IoDir $Tag) "res-$Id.txt"
+              $clock = [System.Diagnostics.Stopwatch]::StartNew()
+              $done = $false
+              while ($clock.Elapsed.TotalSeconds -lt $Seconds) {
+                  if (Test-Path -LiteralPath $res) { $done = $true; break }
+                  Start-Sleep -Milliseconds 500
+              }
+              Echo-Lines $Tag
+              return $done
+          }
+          # Is the process of this number the child of this identity (so that nothing else is ended by a number a child wrote)?
+          function Test-ChildProcess([int]$ProcessId, [string]$Tag) {
+              $found = Get-CimInstance Win32_Process -Filter "ProcessId = $ProcessId" -ErrorAction SilentlyContinue
+              return [bool]($found -and $found.CommandLine -like '*child.ps1*' -and $found.CommandLine -like "*$Tag*")
+          }
+          function Get-ChildPipe([string]$Tag) {
+              $file = Join-Path (Get-IoDir $Tag) "pipe.txt"
+              if (Test-Path -LiteralPath $file) { return ((Read-Shared $file).Trim()) }
+              return ''
+          }
+          '@
+          $child = @'
+          param([string]$Tag, [string]$ProbeDir, [string]$Image, [string]$ImageVer)
+          # The loop of an identity other than the runner's administrator (decision 0099): it takes its
+          # work from files in the shared folder, one task after another, and answers in files.
+          # It knows six tasks and nothing else: engine, client, terminals, q6, squat, stop.
+          $ErrorActionPreference = 'Continue'
+          . (Join-Path $ProbeDir 'lib.ps1')
+          $Probe = $ProbeDir
+          $Io = Join-Path $Probe 'io'
+          $IoDir = Get-IoDir $Tag
+          $LinesFile = Join-Path $IoDir 'lines.txt'
+          $StateFile = Join-Path $IoDir 'state.json'
+          $Hidden = @()
+          $ImageOS = $Image
+          $ImageVersion = $ImageVer
+          # The folder of the account itself (the engine's scratch folders are under it), asked of Windows and not of the environment.
+          $OwnProfile = [Environment]::GetFolderPath('UserProfile')
+          $ScratchRoot = Join-Path $OwnProfile 'tnw-probe'
+          $Actor = switch ($Tag) { 'low' { 'lowered' } 'adm' { 'new-admin' } 'ord' { 'ordinary' } default { $Tag } }
+          $MySession = ''
+
+          function Invoke-Task([string]$Task, [string]$Argument) {
+              $parts = $Argument -split '\|', 2
+              switch ($Task) {
+                  'engine' {
+                      $script:MySession = $Argument
+                      $pipe = Task-Engine $Argument
+                      if ($pipe) { Set-Content -LiteralPath (Join-Path $IoDir 'pipe.txt') -Value $pipe }
+                  }
+                  'client' { Task-Client $parts[0] $parts[1] }
+                  'terminals' { Task-Terminals $Argument }
+                  'q6' { Task-Q6 }
+                  'squat' { Task-Squat $parts[0] ([int]$parts[1]) }
+                  'stop' { if ($script:MySession) { $null = Stop-ProbeEngine $script:MySession $null; $script:MySession = '' } else { Q 0 'engine_stop' 'no engine is left here to stop' } }
+                  default { Q 0 'task_unknown' $Task }
+              }
+          }
+
+          Show-Context 0
+          Q 0 'folders' ("scratch_root={0} env_userprofile_is_the_profile_of_this_account={1} env_username_is_this_account={2}" -f $ScratchRoot, ($env:USERPROFILE -eq $OwnProfile), ($env:USERNAME -eq [Environment]::UserName))
+          Set-Content -LiteralPath (Join-Path $IoDir 'ready.txt') -Value $PID
+          $deadline = (Get-Date).AddMinutes(16)
+          while ((Get-Date) -lt $deadline -and -not (Test-Path -LiteralPath (Join-Path $IoDir 'release.txt'))) {
+              foreach ($file in @(Get-ChildItem -LiteralPath $IoDir -Filter 'cmd-*.txt' -ErrorAction SilentlyContinue | Sort-Object Name)) {
+                  $id = $file.Name.Substring('cmd-'.Length).Replace('.txt', '')
+                  $lines = @(Get-Content -LiteralPath $file.FullName)
+                  Remove-Item -LiteralPath $file.FullName -ErrorAction SilentlyContinue
+                  try { Invoke-Task ([string]$lines[0]) ([string]$lines[1]) } catch { Q 0 'task_error' (Get-InnerMessage $_) }
+                  Set-Content -LiteralPath (Join-Path $IoDir "res-$id.txt") -Value 'done'
+              }
+              Start-Sleep -Milliseconds 500
+          }
+          if ($MySession) { try { $null = Stop-ProbeEngine $MySession $null } catch { Q 0 'task_error' (Get-InnerMessage $_) } }
+          Set-Content -LiteralPath (Join-Path $IoDir 'gone.txt') -Value 'gone'
+          exit 0
+          '@
+          Set-Content -LiteralPath (Join-Path $dir 'lib.ps1') -Value $lib
+          Set-Content -LiteralPath (Join-Path $dir 'child.ps1') -Value $child
+          Write-Host "PROBE runner=$($env:RUNNER_OS) $($env:RUNNER_ARCH) pwsh=$($PSVersionTable.PSVersion) job=questions"
+          exit 0
+
+      - name: 1. The archive, its two SHA-256 values and its signatures
+        if: ${{ always() }}
+        timeout-minutes: 2
+        run: |
+          . (Join-Path $env:ProgramData 'tnw-probe\lib.ps1')
+          try {
+              $manifestUrl = 'https://releases.herdr.dev/core/0.1.21/manifest.json'
+              $content = (Invoke-WebRequest -Uri $manifestUrl -UseBasicParsing).Content
+              if ($content -is [byte[]]) { $content = [System.Text.Encoding]::UTF8.GetString($content) }
+              $list = $content | ConvertFrom-Json
+              Probe 'release_list_version' $list.version
+              if ($list.version -ne '0.1.21') { throw 'the release list is not of version 0.1.21' }
+              $build = Find-Build $list 'windows-x86_64'
+              if (-not $build) { throw 'the release list names no windows-x86_64 build' }
+              Probe 'archive_url' $build.url
+              Probe 'archive_sha256_listed' $build.sha256
+              Probe 'archive_sha256_pinned' $Pinned
+              if (-not ([string]$build.url).StartsWith('https://releases.herdr.dev/')) { throw 'the build is not on releases.herdr.dev over https' }
+              $zip = Join-Path $Probe 'engine.zip'
+              Invoke-WebRequest -Uri $build.url -OutFile $zip -UseBasicParsing
+              $found = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLower()
+              Probe 'archive_sha256_found' $found
+              $matchesList = ($found -eq ([string]$build.sha256).Trim().ToLower())
+              $matchesPin = ($found -eq $Pinned)
+              Probe 'archive_matches_list' $matchesList
+              Probe 'archive_matches_pin' $matchesPin
+              if (-not ($matchesList -and $matchesPin)) { throw 'SHA-256 mismatch: nothing is run' }
+              Probe 'archive_bytes' (Get-Item -LiteralPath $zip).Length
+              Expand-Archive -LiteralPath $zip -DestinationPath (Join-Path $Probe 'engine') -Force
+              foreach ($file in (Get-ChildItem -LiteralPath (Join-Path $Probe 'engine') -Recurse -File)) {
+                  Probe 'archive_file' ("{0} bytes={1}" -f $file.FullName.Substring((Join-Path $Probe 'engine').Length), $file.Length)
+              }
+              foreach ($file in (Get-ChildItem -LiteralPath (Join-Path $Probe 'engine') -Recurse -File | Where-Object { $_.Extension -in @('.exe', '.dll') })) {
+                  $signature = Get-AuthenticodeSignature -LiteralPath $file.FullName
+                  Probe "signature.$($file.Name)" ("status={0} signer={1}" -f $signature.Status, $signature.SignerCertificate.Subject)
+              }
+              if (-not (Get-Exe)) { Probe 'unknown' 'herdr-core.exe is not in the archive' }
+          } catch {
+              Probe 'archive_error' $_.Exception.Message
+              Set-Content -LiteralPath $StopFile -Value 'stop'
+              exit 1
+          }
+          exit 0
+
+      - name: 2. Before anything starts, the image, UAC and the services
+        if: ${{ always() }}
+        timeout-minutes: 1
+        run: |
+          . (Join-Path $env:ProgramData 'tnw-probe\lib.ps1')
+          Test-Stopped
+          $Actor = 'elevated'
+          $os = Get-CimInstance Win32_OperatingSystem
+          QG 0 'machine' ("image={0}/{1} os={2} build={3} pwsh={4}" -f $ImageOS, $ImageVersion, $os.Caption, $os.Version, $PSVersionTable.PSVersion)
+          Show-Context 0
+          try { $consent = [string](Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System' -ErrorAction Stop).ConsentPromptBehaviorAdmin } catch { $consent = 'unreadable' }
+          QG 0 'uac_prompt_behavior_for_administrators' $consent
+          try { $service = Get-Service -Name 'seclogon' -ErrorAction Stop; QG 0 'secondary_logon_service' ("status={0} start_type={1}" -f $service.Status, $service.StartType) } catch { QG 0 'secondary_logon_service' 'unreadable' }
+          try { QG 0 'local_users_before' ((@(Get-LocalUser | ForEach-Object { $_.Name }) | Where-Object { $_ -notmatch '^(Administrator|DefaultAccount|Guest|WDAGUtilityAccount)$' }).Count) } catch { QG 0 'local_users_before' 'unreadable' }
+          $pipes = @(Get-Pipes)
+          QG 0 'pipes_before' "count=$($pipes.Count)"
+          Set-State 'pipes_before' $pipes
+          Set-State 'pids_before' @(Get-EngineProcesses | ForEach-Object { [int]$_.ProcessId })
+          Show-Processes 'before'
+          exit 0
+
+      - name: 3. Two throwaway local accounts
+        if: ${{ always() }}
+        timeout-minutes: 1
+        run: |
+          . (Join-Path $env:ProgramData 'tnw-probe\lib.ps1')
+          Test-Stopped
+          $Actor = 'elevated'
+          foreach ($spec in @(@{ Tag = 'ord'; Name = $OrdinaryName; Admin = $false }, @{ Tag = 'adm'; Name = $AdminName; Admin = $true })) {
+              try {
+                  $secure = New-ProbePassword
+                  New-LocalUser -Name $spec.Name -Password $secure -AccountNeverExpires -PasswordNeverExpires -UserMayNotChangePassword -Description 'tnw probe, removed at the end of the run' -ErrorAction Stop | Out-Null
+                  # The groups are found by their well-known SIDs and given by name.
+                  $usersGroup = (Get-LocalGroup -SID 'S-1-5-32-545').Name
+                  Add-LocalGroupMember -Group $usersGroup -Member $spec.Name -ErrorAction Stop
+                  if ($spec.Admin) {
+                      $administratorsGroup = (Get-LocalGroup -SID 'S-1-5-32-544').Name
+                      Add-LocalGroupMember -Group $administratorsGroup -Member $spec.Name -ErrorAction Stop
+                  }
+                  Save-ProbeCredential $spec.Tag $secure
+                  $sid = (Get-LocalUser -Name $spec.Name).SID.Value
+                  Set-State "sid_$($spec.Tag)" $sid
+                  # The account writes its answers in a folder of its own and nowhere else of the shared ones.
+                  $own = Join-Path $Io $spec.Tag
+                  New-Item -ItemType Directory -Force -Path $own | Out-Null
+                  $null = & icacls.exe $own /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' "*${sid}:(OI)(CI)M"
+                  Set-State "account_$($spec.Tag)" 'created'
+                  QG 0 "account_$($spec.Tag)" ("created name='{0}' member_of_users=True member_of_administrators={1}" -f $spec.Name, $spec.Admin)
+              } catch { QG 0 "account_$($spec.Tag).unknown" ("could not be made: " + (Get-InnerMessage $_)) }
+          }
+          exit 0
+
+      - name: 4. Questions 1 and 2, the engine under four identities
+        if: ${{ always() }}
+        timeout-minutes: 3
+        run: |
+          . (Join-Path $env:ProgramData 'tnw-probe\lib.ps1')
+          Test-Stopped
+          $deadline = Get-Deadline 160
+          # The runner's own administrator, as it is: questions 1 and 2 here, in this process.
+          $Actor = 'elevated'
+          $pipe = Task-Engine 'tnw-probe-qe'
+          if ($pipe) { Set-State 'pipe_elevated' $pipe }
+          # The other three identities each get a process of their own that stays until the end, so that
+          # the engine each of them started is still there for the later questions. A start waits at
+          # most 30 s for its process and 45 s for its engine; where the step has no time left for that,
+          # the question says so instead of waiting.
+          $plans = @(
+              @{ Tag = 'low'; Who = 'lowered'; Session = 'tnw-probe-ql'; Account = '' },
+              @{ Tag = 'adm'; Who = 'adm'; Session = 'tnw-probe-qn'; Account = 'account_adm' },
+              @{ Tag = 'ord'; Who = 'ord'; Session = 'tnw-probe-qo'; Account = 'account_ord' }
+          )
+          foreach ($plan in $plans) {
+              $Actor = $ActorOf[$plan.Tag]
+              if ($plan.Account -and ((Get-State).($plan.Account) -ne 'created')) {
+                  Q 1 'unknown' 'the account was not made, so nothing can run as it'
+                  Q 2 'unknown' 'the account was not made, so nothing can run as it'
+                  continue
+              }
+              if (Test-OutOfTime $deadline 75) {
+                  Q 1 'unknown' 'the step ran out of its time before this identity was tried'
+                  Q 2 'unknown' 'the step ran out of its time before this identity was tried'
+                  continue
+              }
+              $up = $false
+              try { $up = Start-Child $plan.Tag $plan.Who }
+              catch { Q 1 'unknown' ("a process could not be started as this identity: " + (Get-InnerMessage $_)) }
+              if (-not $up) {
+                  Q 1 'unknown' 'the process of this identity did not come up'
+                  Q 2 'unknown' 'the process of this identity did not come up'
+                  continue
+              }
+              if (-not (Send-Task $plan.Tag 'engine' $plan.Session 45)) { Q 1 'unknown' 'the engine task of this identity did not end within 45 s' }
+              Set-State "pipe_$($plan.Tag)" (Get-ChildPipe $plan.Tag)
+          }
+          exit 0
+
+      - name: 5. Question 3, an engine started with HC_SOCKET
+        if: ${{ always() }}
+        timeout-minutes: 1
+        run: |
+          . (Join-Path $env:ProgramData 'tnw-probe\lib.ps1')
+          Test-Stopped
+          $Actor = 'elevated'
+          Set-State 'hcsock' ('\\.\pipe\' + $HcSocketName)
+          Task-HcSocket
+          Set-State 'hcsock_up' ([bool](@(Get-Pipes | Where-Object { $_ -eq $HcSocketName -or $_ -match 'tnw-probe-qs' }).Count -gt 0))
+          exit 0
+
+      - name: 6. Question 4, who can open whose pipe
+        if: ${{ always() }}
+        timeout-minutes: 1
+        run: |
+          . (Join-Path $env:ProgramData 'tnw-probe\lib.ps1')
+          Test-Stopped
+          # Question 4: every identity tries the pipe of every other identity's engine.
+          $state = Get-State
+          $deadline = Get-Deadline 45
+          $engines = @(
+              @{ Owner = 'elevated'; Pipe = [string]$state.pipe_elevated },
+              @{ Owner = 'lowered'; Pipe = [string]$state.pipe_low },
+              @{ Owner = 'new-admin'; Pipe = [string]$state.pipe_adm },
+              @{ Owner = 'ordinary'; Pipe = [string]$state.pipe_ord }
+          )
+          $actors = @(@{ Name = 'elevated'; Tag = '' }, @{ Name = 'lowered'; Tag = 'low' }, @{ Name = 'new-admin'; Tag = 'adm' }, @{ Name = 'ordinary'; Tag = 'ord' })
+          foreach ($engine in $engines) {
+              if (-not $engine.Pipe) {
+                  $Actor = 'elevated'
+                  Q 4 ("to_{0}_engine.unknown" -f $engine.Owner) 'that engine has no pipe to try'
+                  continue
+              }
+              foreach ($who in $actors) {
+                  if ($who.Name -eq $engine.Owner) { continue }
+                  $Actor = $who.Name
+                  if ($who.Tag -eq '') { Task-Client $engine.Pipe ($engine.Owner + '_engine'); continue }
+                  $child = (Get-State).("child_" + $who.Tag)
+                  if (Test-OutOfTime $deadline 8) { Q 4 ("to_{0}_engine.unknown" -f $engine.Owner) 'the step ran out of its time'; continue }
+                  if (-not $child) { Q 4 ("to_{0}_engine.unknown" -f $engine.Owner) 'no process of this identity is there'; continue }
+                  if (-not (Send-Task $who.Tag 'client' ($engine.Pipe + '|' + $engine.Owner + '_engine') 8)) { Q 4 ("to_{0}_engine.unknown" -f $engine.Owner) 'the task did not end within 8 s' }
+              }
+          }
+          # The same account at Medium integrity against its own engine at High (the UAC split): the account the job
+          # makes is at Medium with the Administrators group deny-only, but an engine of it at High needs a way to
+          # elevate its own process (a UAC elevation of its process, a task run with the highest rights, a service),
+          # and decision 0099 names none of them. It is not tried; this line says so.
+          Probe 'q4.new-admin-medium.to_own_elevated_engine.unknown' 'not tried: an engine of the new administrator account at High integrity needs an elevation of its own process (UAC elevation, a task run with the highest rights, a service), which decision 0099 does not name; its own process here is at Medium with the Administrators group deny-only (see q4.new-admin.context)'
+          exit 0
+
+      - name: 7. Questions 5 and 8, what the engine reports for a program and for none
+        if: ${{ always() }}
+        timeout-minutes: 2
+        run: |
+          . (Join-Path $env:ProgramData 'tnw-probe\lib.ps1')
+          Test-Stopped
+          # Questions 5 and 8 in the engine of the runner's administrator and in the ordinary account's engine.
+          $state = Get-State
+          $id = $null
+          if ($state.child_ord -and $state.pipe_ord) { $id = Send-Task 'ord' 'terminals' ([string]$state.pipe_ord) 0 $true }
+          $Actor = 'elevated'
+          if ($state.pipe_elevated) { Task-Terminals ([string]$state.pipe_elevated) }
+          else { Q 5 'unknown' 'the engine of this identity has no pipe'; Q 8 'unknown' 'the engine of this identity has no pipe' }
+          if ($id) { if (-not (Wait-Task 'ord' $id 60)) { $Actor = 'ordinary'; Q 5 'unknown' 'the task did not end within 60 s' } }
+          exit 0
+
+      - name: 8. Question 6, a Run value and a logon task
+        if: ${{ always() }}
+        timeout-minutes: 1
+        run: |
+          . (Join-Path $env:ProgramData 'tnw-probe\lib.ps1')
+          Test-Stopped
+          # Question 6: the ordinary account, its profile loaded, makes and removes a Run value and a logon task.
+          $Actor = 'ordinary'
+          if (-not (Get-State).child_ord) { Q 6 'unknown' 'no process of the ordinary account is there'; exit 0 }
+          if (-not (Send-Task 'ord' 'q6' '' 45)) { Q 6 'unknown' 'the task did not end within 45 s' }
+          exit 0
+
+      - name: 9. Question 7, a pipe made before the engine
+        if: ${{ always() }}
+        timeout-minutes: 2
+        run: |
+          . (Join-Path $env:ProgramData 'tnw-probe\lib.ps1')
+          Test-Stopped
+          # Question 7: the ordinary account makes the pipe of the name the administrator's engine would use
+          # (the engine is not running yet), the administrator reads it, and then the engine is started.
+          $Actor = 'elevated'
+          $state = Get-State
+          $pipeE = [string]$state.pipe_elevated
+          if (-not $state.child_ord -or -not $pipeE) { Q 7 'unknown' 'there is no process of the ordinary account or no pipe of the administrator'; exit 0 }
+          $session = 'tnw-probe-qx'
+          $victim = $pipeE -replace [regex]::Escape('tnw-probe-qe'), $session
+          QG 7 'name_the_engine_would_use' $victim
+          $id = Send-Task 'ord' 'squat' ($victim + '|35') 0 $true
+          Start-Sleep -Seconds 5
+          Echo-Lines 'ord'
+          Q 7 'pipe_exists_before_the_engine' ([bool](@(Get-Pipes) -contains $victim))
+          $connection = $null
+          try {
+              $connection = Open-Channel 'pipe' $victim $true
+              Show-Security 7 'squat_pipe_seen_by_the_administrator' (Read-HandleSddl $connection.Client)
+          } catch { Q 7 'squat_pipe_seen_by_the_administrator.unknown' (Get-InnerMessage $_) }
+          finally { if ($connection) { try { $connection.Client.Dispose() } catch { } } }
+          # The engine programs of a session `serve`: those there before the start and after it.
+          function Get-ServeIds { return @(Get-EngineProcesses | Where-Object { $_.Name -eq 'herdr-core.exe' -and $_.CommandLine -like '* serve*' } | ForEach-Object { [int]$_.ProcessId }) }
+          $serveBefore = @(Get-ServeIds)
+          $started = Start-ProbeEngine 7 $session $null
+          $names = @($started.Pipes)
+          $newServe = @(Get-ServeIds | Where-Object { $serveBefore -notcontains $_ })
+          Q 7 'engine_start_exit' $started.Start.Exit
+          Q 7 'engine_start_stdout' (($started.Start.Out -replace '\s+', ' ').Trim())
+          Q 7 'engine_start_stderr' (($started.Start.Err -replace '\s+', ' ').Trim())
+          Q 7 'new_engine_serve_processes_after_the_start' $newServe.Count
+          Q 7 'engine_pipes_of_the_session_after_the_start' ($names -join ', ')
+          Q 7 'expected_name_exists_after_the_start' ([bool](@(Get-Pipes) -contains $victim))
+          foreach ($name in $names) { if ($name -ne $victim) { Q 7 'hello_on_the_pipe_of_the_engine' (Test-Hello $name 10).Detail } }
+          # A hello counts as answered only when the reply is JSON with a result that has a version.
+          $answers = 0
+          $tries = 3
+          for ($i = 1; $i -le $tries; $i++) {
+              $verdict = Test-Hello $victim 4
+              if ($verdict.Answered) { $answers++ }
+              Q 7 "hello_on_the_expected_name_try_$i" $verdict.Detail
+          }
+          Q 7 'hello_replies_with_a_version_on_the_expected_name' "$answers of $tries"
+          Set-State 'qx_up' ([bool]($names.Count -gt 0 -or $answers -gt 0 -or $newServe.Count -gt 0))
+          if (-not (Wait-Task 'ord' $id 40)) { Q 7 'unknown' 'the squatting task did not end within 40 s' }
+          # What the squatter received, as the account that holds the pipe wrote it down.
+          $connections = 0
+          $bytes = 0
+          $squatFile = Join-Path (Get-IoDir 'ord') 'squat.txt'
+          if (Test-Path -LiteralPath $squatFile) {
+              $text = Read-Shared $squatFile
+              if ($text -match 'connections=(\d+) bytes=(\d+)') { $connections = [int]$Matches[1]; $bytes = [int]$Matches[2] }
+          }
+          Q 7 'conclusion' (Get-Q7Conclusion ([int]$started.Start.Exit) $newServe.Count $answers $tries $connections $bytes)
+          exit 0
+
+      - name: 10. The end, engines stopped, accounts removed, what is left
+        if: ${{ always() }}
+        timeout-minutes: 3
+        run: |
+          . (Join-Path $env:ProgramData 'tnw-probe\lib.ps1')
+          $Actor = 'elevated'
+          $state = Get-State
+          $leftovers = New-Object System.Collections.Generic.List[string]
+          function Add-Leftover([string]$What) { $script:leftovers.Add($What); Probe 'q0.leftover' $What }
+
+          # 1. The other identities stop the engines they started and leave: all asked at once.
+          $asked = @{}
+          foreach ($tag in @('low', 'adm', 'ord')) {
+              if ($state.("child_$tag")) { $asked[$tag] = Send-Task $tag 'stop' '' 0 $true }
+          }
+          foreach ($tag in @($asked.Keys)) { $null = Wait-Task $tag $asked[$tag] 12 }
+          foreach ($tag in @($asked.Keys)) { Set-Content -LiteralPath (Join-Path (Get-IoDir $tag) 'release.txt') -Value 'release' }
+          $clock = [System.Diagnostics.Stopwatch]::StartNew()
+          while ($clock.Elapsed.TotalSeconds -lt 20 -and @($asked.Keys | Where-Object { -not (Test-Path -LiteralPath (Join-Path (Get-IoDir $_) 'gone.txt')) }).Count -gt 0) { Start-Sleep -Milliseconds 500 }
+          foreach ($tag in @($asked.Keys)) {
+              Echo-Lines $tag
+              $child = $state.("child_$tag")
+              if (Test-Path -LiteralPath (Join-Path (Get-IoDir $tag) 'gone.txt')) { QG 0 "process_of_$($ActorOf[$tag])" 'ended by itself'; continue }
+              if ($child.pid -gt 0 -and (Test-ChildProcess ([int]$child.pid) $tag)) {
+                  Stop-Process -Id $child.pid -Force -ErrorAction SilentlyContinue
+                  QG 0 "process_of_$($ActorOf[$tag])" 'did not end; ended by process id (its command line is the child script)'
+              } else { QG 0 "process_of_$($ActorOf[$tag])" 'did not report that it ended, and no process of its number is the child script' }
+          }
+          # 2. The runner administrator's own engines, each only where it was seen to run.
+          foreach ($plan in @(@{ Session = 'tnw-probe-qe'; Up = [bool]$state.pipe_elevated; Socket = $null }, @{ Session = 'tnw-probe-qs'; Up = [bool]$state.hcsock_up; Socket = [string]$state.hcsock }, @{ Session = 'tnw-probe-qx'; Up = [bool]$state.qx_up; Socket = $null })) {
+              if (-not $plan.Up) { QG 0 "engine_stop_$($plan.Session)" 'skipped: this engine was not seen to run'; continue }
+              try { $null = Stop-ProbeEngine $plan.Session $plan.Socket } catch { QG 0 "engine_stop_$($plan.Session).unknown" (Get-InnerMessage $_) }
+          }
+          Start-Sleep -Seconds 2
+          # 3. What is left of the probe is ended by process id.
+          End-Owned 'left after the stop'
+          # 4. The logon task, by each of the two ways it was made: deleted, then asked for.
+          $null = & schtasks.exe /Delete /TN $TaskName /F 2>&1
+          $null = & schtasks.exe /Query /TN $TaskName 2>&1
+          $schtasksGone = ($LASTEXITCODE -ne 0)
+          QG 0 'task_made_by_schtasks_gone' $schtasksGone
+          if (-not $schtasksGone) { Add-Leftover "the task $TaskName is still registered (schtasks)" }
+          try { Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false -ErrorAction SilentlyContinue } catch { }
+          $registerGone = $true
+          try { $registerGone = -not [bool](Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue) } catch { $registerGone = $true }
+          QG 0 'task_made_by_register_scheduledtask_gone' $registerGone
+          if (-not $registerGone) { Add-Leftover "the task $TaskName is still registered (Register-ScheduledTask)" }
+          # 5. The accounts, their profiles (the Run value lived in the profile of the ordinary account) and their folders.
+          foreach ($spec in @(@{ Tag = 'ord'; Name = $OrdinaryName }, @{ Tag = 'adm'; Name = $AdminName })) {
+              try {
+                  $sid = [string]$state.("sid_$($spec.Tag)")
+                  $userProfile = $null
+                  if ($sid) { $userProfile = Get-CimInstance Win32_UserProfile -ErrorAction SilentlyContinue | Where-Object { $_.SID -eq $sid } | Select-Object -First 1 }
+                  $folder = if ($userProfile) { [string]$userProfile.LocalPath } else { Join-Path (Join-Path $env:SystemDrive 'Users') $spec.Name }
+                  if (Get-LocalUser -Name $spec.Name -ErrorAction SilentlyContinue) { Remove-LocalUser -Name $spec.Name -ErrorAction Stop }
+                  if ($userProfile) { $userProfile | Remove-CimInstance -ErrorAction SilentlyContinue }
+                  if (Test-Path -LiteralPath $folder) { Remove-Item -LiteralPath $folder -Recurse -Force -ErrorAction SilentlyContinue }
+                  $userGone = -not [bool](Get-LocalUser -Name $spec.Name -ErrorAction SilentlyContinue)
+                  $folderGone = -not (Test-Path -LiteralPath $folder)
+                  $hiveGone = if ($sid) { -not (Test-Path -LiteralPath "Registry::HKEY_USERS\$sid") } else { $true }
+                  QG 0 "account_$($spec.Tag)_removed" ("name='{0}' gone={1} profile_folder_gone={2} registry_hive_gone={3}" -f $spec.Name, $userGone, $folderGone, $hiveGone)
+                  if (-not $userGone) { Add-Leftover "the account $($spec.Name) is still there" }
+                  if (-not $folderGone) { Add-Leftover "the profile folder of $($spec.Name) is still there" }
+                  if (-not $hiveGone) { Add-Leftover "the registry hive of $($spec.Name) (with its Run value) is still loaded" }
+              } catch { QG 0 "account_$($spec.Tag)_removed.unknown" (Get-InnerMessage $_); Add-Leftover "the account $($spec.Name) could not be removed" }
+          }
+          # 6. The saved passwords (encrypted for the account of the runner), then the folders made outside the temp folder.
+          Remove-Item -LiteralPath (Join-Path $Private 'cred-ord.txt'), (Join-Path $Private 'cred-adm.txt') -Force -ErrorAction SilentlyContinue
+          $credGone = -not ((Test-Path -LiteralPath (Join-Path $Private 'cred-ord.txt')) -or (Test-Path -LiteralPath (Join-Path $Private 'cred-adm.txt')))
+          QG 0 'saved_passwords_gone' $credGone
+          if (-not $credGone) { Add-Leftover 'a saved password file is still there' }
+          $left = @(Get-Pipes | Where-Object { @($state.pipes_before) -notcontains $_ })
+          QG 0 'pipes_left' "count=$($left.Count)"
+          foreach ($name in $left) { QG 0 'pipe_left' $name }
+          Show-Processes 'end'
+          QG 0 'processes_of_the_probe_left' "count=$(@(Get-Owned).Count)"
+          foreach ($folder in @($Probe, $ScratchRoot)) {
+              Remove-Item -LiteralPath $folder -Recurse -Force -ErrorAction SilentlyContinue
+              $gone = -not (Test-Path -LiteralPath $folder)
+              QG 0 'folder_outside_the_temp_folder_gone' ("{0} gone={1}" -f $folder, $gone)
+              if (-not $gone) { Add-Leftover "the folder $folder is still there" }
+          }
+          if ($leftovers.Count -gt 0) { Probe 'q0.cleanup' ("FAILED: {0} thing(s) left: {1}" -f $leftovers.Count, ($leftovers -join '; ')); exit 1 }
+          Probe 'q0.cleanup' 'complete: both accounts, their profile folders and registry hives, both tasks, the saved passwords and the folders made outside the temp folder are gone'
+          exit 0
+
+      - name: The lines of the probe, in the step summary
+        if: ${{ always() }}
+        timeout-minutes: 1
+        run: |
+          # This step does not use the helpers: the folder they were in is gone by now (the end step removed it).
+          $lines = @(Get-Content -LiteralPath (Join-Path $env:RUNNER_TEMP 'probe-private\lines.txt'))
+          Write-Host "PROBE lines=$($lines.Count)"
+          $summary = @('### windows probe, the second job: eight questions', '', '```') + $lines + @('```')
+          Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value $summary
+          exit 0

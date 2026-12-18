@@ -1,0 +1,30 @@
+# Built-in agent definition: Codex CLI.
+# Options were read from `codex --help` (codex-cli 0.169.0).
+# The format is described in `definitions/example.toml`.
+
+name = "codex"
+
+# The npm package starts as `node <path>/codex`; the native program is `codex`.
+programs = ["codex"]
+interpreters = ["node"]
+
+command = ["codex"]
+
+# `codex [OPTIONS] [PROMPT]`: after `--` nothing is read as an option or as a
+# subcommand, so a prompt that starts with `-` or names a subcommand stays a
+# prompt (`codex -- completion` starts Codex; seen with codex-cli 0.171.0,
+# signed out and without a network).
+prompt_args = ["--", "{prompt}"]
+
+bypass_args = ["--dangerously-bypass-approvals-and-sandbox"]
+
+# Fixed by the product rules. `codex --help`: "Run without the shared
+# background server"; the engine's manual: without it Codex's commands execute
+# outside the engine.
+status_args = ["--no-daemon"]
+
+limits = "codex"
+
+[history]
+path = "~/.codex/sessions"
+format = "codex"

@@ -1,0 +1,112 @@
+# Built-in agent definition: Droid, the Factory CLI (`droid`).
+# Options were read from `droid --help` and from the help of `droid exec`,
+# `resume`, `update`, `daemon`, `mcp` and `doctor` (Droid 1.35.0) on 2026-12-17,
+# from the vendor's own release archive for macOS (arm64), unpacked in a
+# scratch folder, with an empty home and the network denied. The vendor's
+# install script (`https://app.factory.ai/cli`) was downloaded as text and READ,
+# never run: it fetches that archive and a `.sha256` file from fixed addresses
+# under `downloads.factory.ai` and checks it. The archive's SHA-256 equals the
+# vendor's published `.sha256`. Only `--version`, `--help`, `<subcommand>
+# --help` and flags followed by `--version` (or run without a terminal) were
+# run.
+# On 2026-12-17 it was started for real through tenawa in an isolated lab
+# (1.35.0, native build, one run per start mode, one Mac): the program under a
+# sandbox with the network denied, an empty home, signed out, no model call.
+# Seen: argv `droid <prompt>` (`prompt_sent: true`; a held prompt of one word was
+# not put on the command line: argv `droid`); the OS reported the program name
+# `droid`; the screen was a splash, then "Please login with your Factory
+# account to continue." with Login / Sign in to a Factory Custom Deployment /
+# Exit (Login opens a browser; it was not pressed); the state was `unknown`, the
+# title "Droid". Not seen: the prompt arriving, any state but `unknown`.
+# The format is described in `definitions/example.toml`.
+
+name = "droid"
+
+# A native executable (a Mach-O file): the OS reports the name `droid`. Also
+# on npm, as `@factory/cli` (its maintainers include factory.ai addresses; it
+# was looked at with the install scripts switched off, not run): its `bin/droid`
+# is a node script that runs the platform package's binary, and the package's
+# install step replaces that script by a hard link to the binary. So a person
+# who installed it with npm and kept the install scripts has the binary, and one
+# who switched them off has a node script named `droid`: `node` is listed as an
+# interpreter. Seen on 2026-12-17: the native build ran, as `droid`, and was
+# recognised by rule 1 of the recognizer (the OS name is listed in `programs`),
+# so `node` played no part; the npm form was not seen running. Recognition goes
+# by file names and
+# nothing else, so another program that is also called `droid` (the Android
+# ones are called that) would be recognised as this agent.
+programs = ["droid"]
+interpreters = ["node"]
+
+# `droid [options] [command] [prompt...]`; "droid  Start interactive mode
+# (default)".
+command = ["droid"]
+
+# `droid "review app.tsx"  Start with an initial prompt` (the help's own example)
+# stays interactive; `droid exec [prompt]` is the non-interactive one and is not
+# used. The prompt is the last argument, as in the example, and not behind `--`:
+# what the program does with `--` was NOT seen (without a terminal it took the
+# whole argument list, `--` included, as the prompt text, so nothing is known
+# about it with one). The same program reads a first word that is the name of a
+# command as that command (`resume`, `exec`, `update`, `mcp`, ...), and what it
+# does with a prompt that names one was not probed (`update` would install a
+# new version). So only a prompt of several words is handed over, one whose
+# first word is no command name and does not start with `-`; any other is sent
+# with `say` once the agent is ready (the rule of `claude` and `devin`). That
+# an argument that holds whitespace is read as a prompt, and that it arrives as
+# the first message, was NOT seen: the login screen came first (2026-12-17).
+prompt_args = ["{prompt}"]
+prompt_at_start = "several_words"
+
+# Every command and alias of `droid --help` (1.35.0), and `help`; and six commands
+# that the help does not list and that answered `droid <name> --help` with their
+# own usage on 2026-12-17: `exit-courier`, `record-triage-input`,
+# `session-index-refresh`, `wiki-read`, `wiki-search`, `wiki-upload`. Those names
+# were found by trying the words of the program's own string table around its
+# command definitions, not from the help. Five more names (`dataset`, `evals`,
+# `import`, `loop`, `work-item`) are held back as a caution: asked for `--help` the
+# program says "unknown command '<name>'" where any other unknown word gets its main
+# help, so it knows the name in some form; none of them was seen to run. A second
+# pass of the same 1,049 names compared their output with the main help, which also
+# shows names that are aliases. Hidden commands elsewhere in it are NOT ruled out.
+subcommands = [
+    "resume", "exec", "acp", "daemon", "search", "find", "update", "mcp", "plugin", "computer", "doctor",
+    "analytics", "exit-courier", "record-triage-input", "session-index-refresh", "wiki-read", "wiki-search",
+    "wiki-upload", "dataset", "evals", "import", "loop", "work-item", "help",
+]
+
+# No option is added for the start mode `bypass`. The one option that skips all
+# permission checks, `--skip-permissions-unsafe` ("Skip ALL permission checks"),
+# is listed only by `droid exec --help`, and the program says so for the
+# interactive command: given there it is "not a droid command, so droid read it
+# as a prompt" (seen, without a terminal). The interactive command has `--auto
+# <level>` ("Autonomy level: low|medium|high"); its help does not say that a
+# level turns permission questions off, so it is not guessed to. So the start
+# mode `bypass` starts the agent as `ask` does and the result says `bypass:
+# false` (seen on 2026-12-17: it did).
+# Also not added to `ask`: nothing in the help says what the program does by
+# default, so whether the interactive start asks before a tool call was not
+# seen; a start that is not `bypass` must not silently approve everything, and
+# this definition adds nothing that would make it do that.
+bypass_args = []
+
+# No option that makes the program report its status was found in its help.
+# Seen on 2026-12-17 (1.35.0, signed out): `unknown` from the second second on, at
+# the login screen; nothing else. The program starts a child `droid exit-courier`
+# (one of the commands that its help does not list, listed above) by itself:
+# seen below the session's `droid` in two of the three runs, a few seconds after
+# the start.
+status_args = []
+
+# `[history]` and `limits` are left out: `droid search` reads its own store of
+# sessions, the help names no format, and no way to read limits was found.
+#
+# What a person who starts it should know (from the help, not seen): it needs
+# a sign-in before there is a model; even `--version` writes files into the
+# home (`~/.factory`: logs, a certificate cache and an installation id); the
+# help offers `--no-telemetry` and `--no-cloud-sync` ("so its session contents
+# are not synced to Factory"), which implies that both are on unless told, and
+# tenawa adds neither (it does not change an agent's settings); `droid update`
+# installs new versions, and whether it also does so by itself was not seen;
+# and `droid daemon` and `droid computer` ("Remote Control registrations") are
+# commands of a background server and of remote control, not run here.

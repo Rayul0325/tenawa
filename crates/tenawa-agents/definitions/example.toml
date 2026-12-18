@@ -1,0 +1,79 @@
+# Example agent definition for tenawa. The program `robo` is made up.
+#
+# One file describes one agent program. Put a copy in the `agents` folder of
+# the tenawa config folder (usually `~/.config/tenawa/agents/`), named
+# `<anything>.toml`, and the agent can be started and recognized without any
+# change to tenawa. `tenawa agents` lists the definitions that were read and
+# the files that were skipped, with the reason.
+#
+# Every key is listed here. A key that is not listed makes the file invalid
+# (so a typo is reported instead of being ignored).
+
+# Required. The name callers use (`agent = "robo"`). 1-32 characters: a-z,
+# 0-9, `-` and `_`, starting with a letter or a digit. The built-in names (`claude`, `codex`,
+# `agy`, `opencode`, `cursor-agent`, `grok`, `devin`, `gemini`, `qwen`, `kiro`, `copilot`, `goose`, `amp`, `aider`, `cline`, `crush`, `droid`, `kilo`, `vibe`, `auggie`, `cn`, `pi`) cannot be redefined.
+name = "robo"
+
+# Required. File names that identify the running program: the name the OS
+# reports for it, or the name it was started under.
+programs = ["robo"]
+
+# Optional. Interpreters the agent may run under. When the foreground program
+# is one of these, the script it runs (its first argument that is not an
+# option) is compared with `programs` instead.
+interpreters = ["python3", "python"]
+
+# Required. The program to start and its fixed arguments. It is run as given,
+# without a shell: one element is one argument.
+command = ["robo", "--color=never"]
+
+# Optional (default `["{prompt}"]`). The arguments that carry the prompt,
+# added last and only when there is a prompt. `{prompt}` must appear exactly
+# once; it is replaced by the prompt text, every character unchanged, inside
+# that one argument. If the program would read a prompt that starts with `-`
+# as an option, say here how to pass it safely:
+#   ["--", "{prompt}"]          after the end-of-options marker
+#   ["--task={prompt}"]         attached to an option
+# Check also what the program does with a prompt that is exactly the name of
+# one of its subcommands: some programs run it as that subcommand even after
+# `--`. If no form keeps every prompt a prompt, write an empty list:
+#   []                          the agent is started without the prompt
+#                               (`prompt_sent: false`); send it with `say`
+prompt_args = ["--task={prompt}"]
+
+# Optional (default `"any"`: every prompt is handed over). For a program that
+# runs a prompt naming one of its subcommands and has no form that prevents
+# it, `"several_words"` hands over only a prompt of several words (whitespace
+# or U+FEFF between two other characters, U+FEFF because some programs cut it
+# from the ends of an argument): no single argument that holds whitespace is
+# the name of a command. A prompt of one word is then held back
+# (`prompt_sent: false`), and so is one whose first word starts with `-`;
+# send it with `say`. Not allowed with an empty `prompt_args`.
+# prompt_at_start = "several_words"
+
+# Optional, read only with `prompt_at_start = "several_words"`: names of the
+# program's subcommands. A prompt whose first word is one of them is held back
+# too, for a program that might read `<subcommand> <more words>` in one
+# argument as that subcommand.
+# subcommands = ["update", "login"]
+
+# Optional. Added when the agent is started in "do not ask for permission"
+# (bypass) mode. Without it tenawa adds nothing for that mode, and what the
+# agent does is up to its own settings.
+bypass_args = ["--yes"]
+
+# Optional. Added on every start, for an agent that reports its status to the
+# terminal only when told to.
+status_args = []
+
+# Optional. How the agent's account limits are read: `claude` or `codex`.
+# Leave it out for an agent whose limits tenawa cannot read.
+# limits = "claude"
+
+# Optional. Where the agent keeps its conversation logs and the name of their
+# format (`claude` or `codex`). `~` is the home folder. Leave the table out
+# for an agent whose logs tenawa cannot read: searching past conversations is
+# then not available for it.
+# [history]
+# path = "~/.claude/projects"
+# format = "claude"

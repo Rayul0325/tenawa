@@ -1,0 +1,1755 @@
+#![cfg(windows)]
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::print_stderr, clippy::print_stdout)]
+//! `tenawa serve` and the reading tools on Windows (decisions 0102 and 0103), through the real programs: the built
+//! `tenawa.exe` is started by the rig of the test kit at the ORDINARY (medium) integrity level, as a long-lived child
+//! held in a job (a test that dies leaves nothing), and the command line talks to it with the same program, also at
+//! the ordinary level. The test process itself is elevated on the GitHub runner (a high integrity level); the engine
+//! is started OUTSIDE the job by the space (`start_engine_lowered`, as the rig phase did), at the ordinary level too.
+//!
+//! What the tests never touch: the real folders of a person. Every child gets the whole environment of the space
+//! (`TENAWA_CONFIG_DIR` and `TENAWA_DATA_DIR` inside the scratch folder of the space, `HOME`, `LOCALAPPDATA` and the
+//! others the same), and no variable of the real environment but the machine-level ones the space passes. The
+//! elevated test process opens the store of the test folder once before a service runs there, so that its folders are
+//! the account's alone (what the store makes), which the service at the ordinary level can open (decision 0101). The
+//! space itself makes neither of the two folders of tenawa: a folder that this elevated process makes belongs to the
+//! Administrators group and inherits its list, which the store refuses (the first run of this file stopped all
+//! fourteen tests there).
+//!
+//! Nothing a failure says holds a path, a pipe name or value, a host or an account (the log of the job is public).
+//! Everything that is printed or put into a failure text is one of four things, and `xtask/tests/dist.rs` refuses
+//! any other (every `panic!`, `assert!` and `println!` of this file is looked at; there is no `assert_eq!`, whose failure line starts with its own words and not with the word of the test):
+//!
+//! - a fixed literal, or a number or a word that the test chose itself;
+//! - the result of `scrub` (`Scene::scrub`, `cut`, `show`, `said`, `stop`, `say`, `gave_up_line`), which hides the
+//!   scratch folder and the folder it is in, the computer, the account, the temporary folders and the value that
+//!   names a pipe (`tenawa_testkit::scrub`, tested on every system);
+//! - the owner and the list of a folder or file as kinds and counts (`looks_like`, `store_facts`, `shape`);
+//! - a number or a count (the length of a list, a number of tries).
+//!
+//! What an assertion COMPARES is the program's own answer, as it was printed: only what a failure says is scrubbed.
+//! The `unwrap`s of this file are on an `Option` (no text), on an error of the operating system that says a code
+//! and a kind and never the path it was about, or on a reason of `tenawa_win` that says what could not be read of
+//! the token (a code), none of which can carry a place or a name.
+//!
+//! A wait that ran out says so on ONE line that starts with the fixed word of its test (`OVERVIEW-LOOK=the-screen-
+//! never-showed-42 tries=.. limit=..s last=[..]`, `Scene::gave_up_line`): what it waited for, how many tries, what
+//! the last answer was (the exit code, the error code and message, the rows and their states, the screen cut short)
+//! and, when the test has an engine, the end of what the space says (the end of the log of the engine). Any other
+//! failure of the scene starts with the same word (`Scene::stop`). So the summary of the job, which copies the lines
+//! that start with a fixed word, shows a failure the way it shows a test that ran to `ok`.
+//!
+//! Every test says what it showed in one line of its own that starts with a fixed word (the Windows job copies the
+//! lines into its summary and fails when a test that ran to `ok` said none of its lines):
+//!
+//! | test | line |
+//! |---|---|
+//! | `serve_at_medium_answers_status_over_its_pipe` | `SERVE-STATUS=` |
+//! | `overview_and_look_answer_over_the_cli_at_medium` | `OVERVIEW-LOOK=` |
+//! | `a_changing_tool_through_the_service_is_refused_with_unsupported_and_the_screen_does_not_change` | `CHANGING-TOOLS=` |
+//! | `hide_marks_the_session_and_the_command_line_shows_it_as_hidden` | `HIDE=` |
+//! | `a_cli_at_high_talks_to_the_service_at_medium` | `CLI-AT-HIGH=` (`talks`, or `unknown` when this process is not at the high level) |
+//! | `the_service_pipe_is_protected_to_system_and_the_account_on_every_instance` | `SERVICE-PIPE=` |
+//! | `a_name_taken_before_the_service_stops_serve_and_a_planted_pipe_gets_no_byte` | `NAME-TAKEN=` (and which way the second part went: `planted=not-opened` or `planted=refused-after-check`) |
+//! | `a_second_serve_command_on_the_same_folder_ends_well_and_says_already_running` | `SECOND-SERVE=` |
+//! | `no_service_is_server_unreachable_and_nothing_is_made` | `NO-SERVICE=` |
+//! | `the_service_pipe_refuses_a_remote_client` | `REMOTE=` (`refused` or `unknown <reason>`) |
+//! | `serve_ends_on_ctrl_break_and_a_new_serve_starts` | `SERVE-SHUTDOWN=` (`seen`, or `unknown send: ...` when the break could not be sent) |
+//! | `engine_start_self_is_answered_with_a_message_and_starts_nothing` | `ENGINE-START-SELF=` (the job holds the service and console hosts only) |
+//! | `nothing_listens_on_tcp_or_udp_while_serve_runs` | `NO-LISTENER=` |
+//! | `the_serve_command_refuses_in_an_elevated_window_and_makes_nothing` | `SERVE-AT-HIGH=` (`refused` or `unknown <reason>`) |
+//! | `stdio_mcp_lists_only_the_reading_tools_and_look_answers` | `STDIO-MCP=` |
+//! | `doctor_at_medium_names_an_engine_started_as_administrator` | `DOCTOR-AT-MEDIUM=` (`named`, or `unknown <reason>` when this process is not at the high level) |
+//! | `the_store_that_the_elevated_test_made_opens_in_the_command_line_at_medium` | `STORE-AT-MEDIUM=` |
+//! | `the_value_that_the_service_made_at_medium_is_read_by_the_elevated_test` | `VALUE-AT-HIGH=` |
+//! | `a_setting_that_the_elevated_test_wrote_is_read_by_the_command_line_at_medium` | `SETTINGS-AT-MEDIUM=` |
+//!
+//! The last three are the building blocks that the fourteen stand on, each one thing, so that a run says which of them
+//! is not there: the store that this (elevated) process makes opens in a command line at the ordinary level; a value
+//! file that the service made at the ordinary level is read here; a setting written here is read at the ordinary
+//! level. Each says in its line the owner and the access list it found, as kinds and counts.
+//!
+//! Five tests, and only these five by name, may say `unknown` instead of failing, each for one reason that is not
+//! the service's doing; every other outcome of them fails, and every other test fails when it could not show its
+//! fact (the job pins the five names, and the check.yml comment says the same):
+//!
+//! - `REMOTE=`: no remote open of a pipe could be made on this computer at all, not even to a pipe that accepts
+//!   remote clients;
+//! - `SERVE-SHUTDOWN=`: the helper of the rig could not send the break, and the service did not receive one (a
+//!   service that got the break must end with 0 having said it stopped, and a new one must start: else it fails);
+//! - `SERVE-AT-HIGH=`, `CLI-AT-HIGH=` and `DOCTOR-AT-MEDIUM=`: this test process does not run at the high level (a
+//!   run from an ordinary window has no elevated process to try, and an engine it starts would not be one that an
+//!   ordinary process is kept out of); at the high level they show their claim or fail.
+//!
+//! What the tests decide is in `tenawa_testkit::serve_judge` (pure, tested on every system). The `unsafe` calls of
+//! this file are single calls with a comment, each allowed on its own statement.
+
+use serde_json::{Value, json};
+use std::ffi::c_void;
+use std::fs::File;
+use std::os::windows::fs::OpenOptionsExt;
+use std::os::windows::io::AsRawHandle;
+use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::{Duration, Instant};
+use tenawa_core::descriptor::{Descriptor, Who, read_descriptor, sid_to_string};
+use tenawa_core::names::Dirs;
+use tenawa_core::service_pipe::{Verdict, judge_service_pipe, service_pipe_name};
+use tenawa_engine::{EngineExt, EngineStart, RunRequest, SocketEngine};
+use tenawa_store::{Mark, SETTINGS_FILE, ServicePipeError, Store, read_service_pipe};
+use tenawa_testkit::EngineSpace;
+use tenawa_testkit::guard::{find_helper_above, is_engine_pipe_of};
+use tenawa_testkit::rig::lowered::{self, HeldChild, Spec};
+use tenawa_testkit::rig::{self, Report};
+use tenawa_testkit::scrub::{Hide, one_line, tail};
+use tenawa_testkit::serve_judge::{
+    HighTalk, Shutdown, StdioEnd, StdioSaid, judge_cli_at_high, judge_doctor_at_medium,
+    judge_job_of_a_service_that_started_nothing, judge_planted_pipe, judge_serve_shutdown, judge_stdio_end,
+    judge_stdio_mcp,
+};
+use tenawa_testkit::system_facts::{descriptor_with_label, listeners_of};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::windows::named_pipe::{NamedPipeServer, PipeMode, ServerOptions};
+use windows_sys::Win32::Foundation::LocalFree;
+use windows_sys::Win32::Security::Authorization::{
+    ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+};
+use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
+
+/// The right to read the security of an object and no other (`READ_CONTROL`).
+const READ_CONTROL: u32 = 0x0002_0000;
+/// `ERROR_PIPE_BUSY` and `ERROR_FILE_NOT_FOUND`: what an open of a pipe says while no instance is free or there.
+const PIPE_BUSY: i32 = 231;
+const FILE_NOT_FOUND: i32 = 2;
+/// How long the service gets to say it is ready, and how long a command line gets to answer.
+const READY_LIMIT: Duration = Duration::from_secs(90);
+const COMMAND_LIMIT: Duration = Duration::from_secs(90);
+/// `FILE_FLAG_BACKUP_SEMANTICS` (a folder can be opened) and `FILE_FLAG_OPEN_REPARSE_POINT` (a link is looked at, not
+/// followed): how the store opens what it looks at.
+const BACKUP_SEMANTICS: u32 = 0x0200_0000;
+const OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+/// How long a screen or a list of sessions gets to show what a test waits for, and how long a pipe gets to have an
+/// instance to open.
+const SCREEN_LIMIT: Duration = Duration::from_secs(40);
+const PIPE_OPEN_LIMIT: Duration = Duration::from_secs(20);
+/// The program the session of a test runs: it prints `42` and then stays, as an interactive shell does.
+const SESSION: [&str; 3] = ["cmd.exe", "/k", "set /a 6*7"];
+
+fn exe() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_tenawa"))
+}
+
+/// `done` until it says something or `limit` is over. A wait whose end is a failure keeps what the last try saw and how
+/// many tries there were, and says both (`Scene::gave_up_line`).
+fn wait_until<T>(limit: Duration, mut done: impl FnMut() -> Option<T>) -> Option<T> {
+    let began = Instant::now();
+    loop {
+        if let Some(found) = done() {
+            return Some(found);
+        }
+        if began.elapsed() >= limit {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+// ---- what a failure may say: kinds and counts, never a path, a pipe, a host or an account
+
+/// What is hidden from every text that a failure says: the scratch folder of the space and the folder it is in (in all
+/// their forms), the name of this computer and of this account, the temporary folders and the profile of the account,
+/// and the value that names a pipe. With no space (it could not be made), the folders of the environment only.
+fn hiding(space: Option<&EngineSpace>) -> Hide {
+    let mut hide = Hide::new()
+        .from_environment(&["COMPUTERNAME", "USERNAME"], "<name>")
+        .from_environment(&["TEMP", "TMP"], "<temp>")
+        .from_environment(&["USERPROFILE"], "<profile>");
+    if let Some(space) = space {
+        hide = hide.path(space.root(), "<space>");
+        if let Some(base) = space.root().parent() {
+            hide = hide.path(base, "<temp>");
+        }
+    }
+    hide
+}
+
+/// `text` without a path, a pipe value, a host or an account (see `tenawa_testkit::scrub`). What an assertion
+/// COMPARES is never passed through this: only what is printed.
+fn scrub(space: &EngineSpace, text: &str) -> String {
+    hiding(Some(space)).text(text)
+}
+
+/// The same when there is no space yet.
+fn scrub_blind(text: &str) -> String {
+    hiding(None).text(text)
+}
+
+fn kind(who: Who) -> &'static str {
+    match who {
+        Who::Me => "me",
+        Who::System => "system",
+        Who::Administrators => "administrators",
+        Who::Other => "other",
+    }
+}
+
+/// The owner and the access list of a descriptor, as kinds and counts: `owner=me list=2 protected [+system:1F01FF,
+/// +me:1F01FF]` (`+` allows, `-` denies or is a kind not read; `i` after the mask: inherited).
+fn shape(read: &Descriptor) -> String {
+    if !read.has_access_list {
+        return format!("owner={} list=none", kind(read.owner));
+    }
+    let entries: Vec<String> = read
+        .entries
+        .iter()
+        .map(|ace| {
+            format!(
+                "{}{}:{:X}{}",
+                if ace.allow { '+' } else { '-' },
+                kind(ace.who),
+                ace.mask,
+                if ace.inherited { "i" } else { "" }
+            )
+        })
+        .collect();
+    format!(
+        "owner={} list={} {} [{}]",
+        kind(read.owner),
+        read.entries.len(),
+        if read.protected { "protected" } else { "inherits" },
+        entries.join(",")
+    )
+}
+
+/// What the folder or file at `path` is, as this process sees it (the way the store looks: `READ_CONTROL`, a link
+/// itself): its owner and list in kinds and counts, `absent`, or the number of the error that stopped the look.
+fn looks_like(path: &Path) -> String {
+    let opened = std::fs::OpenOptions::new()
+        .access_mode(READ_CONTROL)
+        .custom_flags(BACKUP_SEMANTICS | OPEN_REPARSE_POINT)
+        .open(path);
+    let file = match opened {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return "absent".to_string(),
+        Err(error) => {
+            return format!("not-opened os-error={}", error.raw_os_error().unwrap_or(-1));
+        }
+    };
+    let wording =
+        tenawa_win::Wording { what: "the security of a folder or file of the test", first_bytes: false };
+    let Ok((bytes, _)) = tenawa_win::security_descriptor(file.as_raw_handle(), wording) else {
+        return "security-unreadable".to_string();
+    };
+    match read_descriptor(&bytes, tenawa_win::caller().unwrap()) {
+        Ok(read) => shape(&read),
+        Err(_) => "descriptor-unreadable".to_string(),
+    }
+}
+
+/// What the two folders of tenawa hold and what each is, as `looks_like` says it, one fixed name after the other (the
+/// names are the store's: `settings.toml`, `service-pipe`, `.lock` and the like).
+fn store_facts(dirs: &Dirs) -> String {
+    let mut parts = Vec::new();
+    for (word, folder) in [("config", &dirs.config), ("data", &dirs.data)] {
+        parts.push(format!("{word}: {}", looks_like(folder)));
+        let mut names: Vec<String> = std::fs::read_dir(folder)
+            .map(|entries| {
+                entries.flatten().map(|entry| entry.file_name().to_string_lossy().into_owned()).collect()
+            })
+            .unwrap_or_default();
+        names.sort();
+        for name in names {
+            parts.push(format!("{word}/{name}: {}", looks_like(&folder.join(&name))));
+        }
+    }
+    parts.join("; ")
+}
+
+/// A fixed word for why a client could not read the value that names the pipe.
+fn why_not_read(error: &ServicePipeError) -> &'static str {
+    match error {
+        ServicePipeError::NoFolder(_) => "no-data-folder",
+        ServicePipeError::NoValueFile(_) => "no-value-file",
+        ServicePipeError::NotTheAccountsAlone(_) => "not-the-accounts-alone",
+        ServicePipeError::Unreadable(_) => "unreadable",
+    }
+}
+
+/// What the last answer of a command that prints one JSON object was, in the words of the program: its exit code, the
+/// error code and message when it was an error, the count and states of the rows when it was a list of sessions, and
+/// the screen when it was a screen. The text is raw (it may hold a path or a name): whoever says it goes through
+/// `scrub` (`Scene::gave_up_line` and `Scene::stop` do).
+fn describe(code: u32, answer: &Value) -> String {
+    let mut parts = vec![format!("exit={code}")];
+    if let Some(error) = answer["error"].as_str() {
+        parts.push(format!("error={error} message={}", answer["message"].as_str().unwrap_or_default()));
+    }
+    if let Some(rows) = answer["sessions"].as_array() {
+        let states: Vec<&str> = rows.iter().map(|row| row["state"].as_str().unwrap_or("?")).collect();
+        parts.push(format!("rows={} states={}", rows.len(), states.join(",")));
+    }
+    if let Some(screen) = answer["screen"].as_str() {
+        parts.push(format!("screen={screen}"));
+    }
+    if parts.len() == 1 {
+        let keys: Vec<&str> =
+            answer.as_object().map_or_else(Vec::new, |fields| fields.keys().map(String::as_str).collect());
+        parts.push(format!("fields={}", keys.join(",")));
+    }
+    parts.join(" ")
+}
+
+/// The level at which the engine of a scene is started.
+enum EngineAt {
+    /// The ordinary (medium) level, outside the job, as the rig phase did.
+    Ordinary,
+    /// The level of this test process (the high level on the runner).
+    ThisProcess,
+}
+
+/// One test: the space (and its engine, when the test needs one), the folders of tenawa inside it, and the service
+/// when it runs. The service is the first field, so that it is gone (its job is closed) before the space is.
+struct Scene {
+    served: Option<HeldChild>,
+    space: EngineSpace,
+    dirs: Dirs,
+    /// The fixed word of the line of this test (`OVERVIEW-LOOK`): a failure of the scene starts with it, so that the
+    /// summary of the job copies the failure the way it copies the line of a test that ran to `ok`.
+    line: &'static str,
+    /// Whether the test has an engine in its space (the diagnosis of the space is said only then).
+    engine: bool,
+}
+
+impl Scene {
+    fn new(word: &'static str, engine: bool) -> Scene {
+        Scene::start(word, engine.then_some(EngineAt::Ordinary))
+    }
+
+    /// A scene whose engine is started the way the space starts it (through its guard, with the session and the
+    /// folders of the space) by THIS process, so at the level of this process: on the runner the high level, which is
+    /// what an engine started in an administrator window is. Everything else is as in `Scene::new`, in the same
+    /// order (the store makes its own folders after the engine is up).
+    fn with_engine_at_the_level_of_this_process(word: &'static str) -> Scene {
+        Scene::start(word, Some(EngineAt::ThisProcess))
+    }
+
+    fn start(word: &'static str, engine_at: Option<EngineAt>) -> Scene {
+        let space = match EngineSpace::new() {
+            Ok(space) => space,
+            Err(error) => {
+                panic!("{word}=the-space-cannot-be-made {}", one_line(&scrub_blind(&error.to_string()), 400))
+            }
+        };
+        let dirs = Dirs { config: space.config_dir(), data: space.data_dir() };
+        let mut scene = Scene { served: None, space, dirs, line: word, engine: engine_at.is_some() };
+        match engine_at {
+            Some(EngineAt::Ordinary) => {
+                if let Err(error) = scene.space.start_engine_lowered() {
+                    let said = format!("{error}\n{}", scene.space.diagnosis());
+                    scene.stop("the-engine-did-not-come-up-at-the-ordinary-level", &said);
+                }
+            }
+            Some(EngineAt::ThisProcess) => {
+                if let Err(error) = scene.space.start_engine() {
+                    let said = format!("{error}\n{}", scene.space.diagnosis());
+                    scene.stop("the-engine-did-not-come-up-at-the-level-of-this-process", &said);
+                }
+            }
+            None => {}
+        }
+        // This process is elevated; the folders of tenawa are made by the store, which gives them to the account. A
+        // folder that is there already was made by this process, and the store refuses it (the owner is the
+        // Administrators group and the list is inherited).
+        if scene.dirs.config.exists() || scene.dirs.data.exists() {
+            scene.stop("the-space-made-a-folder-of-tenawa-before-the-store-did", &store_facts(&scene.dirs));
+        }
+        if let Err(error) = Store::open(&scene.dirs) {
+            let said = format!("{error}; {}", store_facts(&scene.dirs));
+            scene.stop("the-store-of-the-test-folders-cannot-be-opened-by-this-elevated-process", &said);
+        }
+        std::fs::create_dir_all(scene.space.root().join("rig")).unwrap();
+        scene
+    }
+
+    /// `text` without a path, a host, an account or a pipe value (see `scrub`).
+    fn scrub(&self, text: &str) -> String {
+        scrub(&self.space, text)
+    }
+
+    /// `text` scrubbed, on one line, at most `most` characters long.
+    fn cut(&self, text: &str, most: usize) -> String {
+        one_line(&self.scrub(text), most)
+    }
+
+    /// An answer that a command printed, as a text for a failure: every string in it scrubbed. The answer itself
+    /// (what the assertions compare) is the program's own and is not changed.
+    fn show(&self, value: &Value) -> String {
+        let mut copy = value.clone();
+        self.scrub_in(&mut copy);
+        copy.to_string()
+    }
+
+    fn scrub_in(&self, value: &mut Value) {
+        match value {
+            Value::String(text) => *text = self.scrub(text),
+            Value::Array(items) => items.iter_mut().for_each(|item| self.scrub_in(item)),
+            Value::Object(fields) => fields.values_mut().for_each(|field| self.scrub_in(field)),
+            _ => {}
+        }
+    }
+
+    /// A failure: the fixed word of this test, a fixed word for what failed (`what` is always a literal), and the
+    /// detail, scrubbed and on one line.
+    fn stop(&self, what: &str, detail: &str) -> ! {
+        panic!("{}={what} {}", self.line, self.cut(detail, 2500))
+    }
+
+    /// The failure of a wait that ran out, on ONE line that starts with the fixed word of the test: what was waited
+    /// for (`what` is always a literal), how many tries within how long, what the last answer was and, when the test
+    /// has an engine, what the space says about it. Everything after the fixed words is scrubbed and cut short.
+    fn gave_up_line(&self, what: &str, limit: Duration, tries: usize, last: &str) -> String {
+        let engine = if self.engine {
+            format!(" engine=[{}]", tail(&self.cut(&self.space.diagnosis(), 4000), 800))
+        } else {
+            String::new()
+        };
+        // What the service itself said by then (the end of its error output): a service that logs its reason and
+        // answers with an empty screen would otherwise not show it.
+        let service = match &self.served {
+            Some(held) => format!(" service=[{}]", tail(&self.cut(&held.stderr(), 4000), 600)),
+            None => String::new(),
+        };
+        format!(
+            "{}={what} tries={tries} limit={}s last=[{}]{engine}{service}",
+            self.line,
+            limit.as_secs(),
+            self.cut(last, 1200)
+        )
+    }
+
+    /// Say a line of this test (what it showed), scrubbed.
+    fn say(&self, text: &str) {
+        println!("{}", self.scrub(text));
+    }
+
+    /// The store of the test folders, opened by this (elevated) process; a failure says what the folders are, in kinds.
+    fn store(&self) -> Store {
+        Store::open(&self.dirs).unwrap_or_else(|error| {
+            self.stop(
+                "the-store-cannot-be-opened-by-this-elevated-process",
+                &format!("{error}; {}", store_facts(&self.dirs)),
+            )
+        })
+    }
+
+    /// The value of `result`, or a failure that says `what` failed (a literal) and why, scrubbed (the error of the
+    /// store holds a path).
+    fn must<T>(&self, what: &str, result: Result<T, impl std::fmt::Display>) -> T {
+        result.unwrap_or_else(|error| self.stop(what, &error.to_string()))
+    }
+
+    /// What a command said, scrubbed: its exit code and both of its outputs.
+    fn said(&self, report: &Report) -> String {
+        self.scrub(&report.both())
+    }
+
+    fn rig_dir(&self) -> PathBuf {
+        self.space.root().join("rig")
+    }
+
+    /// Run `tenawa <words>` at the ordinary level, to its end.
+    fn cli(&self, words: &[&str]) -> Report {
+        let program = exe();
+        let args: Vec<String> = words.iter().map(|word| (*word).to_string()).collect();
+        let env = self.space.env();
+        let rig_dir = self.rig_dir();
+        lowered::run(&Spec {
+            program: &program,
+            args: &args,
+            env: &env,
+            cwd: self.space.root(),
+            scratch: &rig_dir,
+            label: words[0],
+            limit: COMMAND_LIMIT,
+        })
+        .unwrap_or_else(|error| {
+            self.stop(
+                "a-command-could-not-be-run-at-the-ordinary-level",
+                &format!("tenawa {words:?}: {error}"),
+            )
+        })
+    }
+
+    /// Run a command that prints one JSON object: its exit code and the object, as the program printed it.
+    fn tool(&self, words: &[&str]) -> (u32, Value) {
+        let report = self.cli(words);
+        let value = serde_json::from_str(report.stdout.trim()).unwrap_or_else(|error| {
+            self.stop(
+                "a-command-printed-no-json",
+                &format!("tenawa {words:?} ({error}): {}", self.said(&report)),
+            )
+        });
+        (report.exit_code, value)
+    }
+
+    /// Start `tenawa serve` as a long-lived child at the ordinary level, held in a job, and wait until it says it is
+    /// ready. `new_group`: it leads a new process group (so that a break can be sent to it alone).
+    fn serve(&mut self, new_group: bool) {
+        let program = exe();
+        let args = vec!["serve".to_string()];
+        let env = self.space.env();
+        let rig_dir = self.rig_dir();
+        let held = lowered::start_held(
+            &Spec {
+                program: &program,
+                args: &args,
+                env: &env,
+                cwd: self.space.root(),
+                scratch: &rig_dir,
+                label: "serve",
+                limit: COMMAND_LIMIT,
+            },
+            new_group,
+        )
+        .unwrap_or_else(|error| {
+            self.stop("the-service-could-not-be-started-at-the-ordinary-level", &error.to_string())
+        });
+        let mut tries = 0;
+        let ready = wait_until(READY_LIMIT, || {
+            tries += 1;
+            if held.stderr().contains("service ready") {
+                return Some(true);
+            }
+            matches!(held.wait_for_exit(Duration::ZERO), Ok(Some(_))).then_some(false)
+        });
+        if ready != Some(true) {
+            let last = format!(
+                "{} ended={:?} stderr=[{}] stdout=[{}] folders=[{}]",
+                if ready.is_none() { "time-was-up" } else { "it-ended-first" },
+                held.wait_for_exit(Duration::ZERO),
+                self.scrub(held.stderr().trim()),
+                self.scrub(held.stdout().trim()),
+                store_facts(&self.dirs)
+            );
+            panic!("{}", self.gave_up_line("the-service-was-not-ready", READY_LIMIT, tries, &last));
+        }
+        self.served = Some(held);
+    }
+
+    fn served(&self) -> &HeldChild {
+        self.served.as_ref().expect("the service of this test was not started")
+    }
+
+    fn serve_pid(&self) -> u32 {
+        self.served().process_id()
+    }
+
+    /// The pipe of the service by its full name, as a client reads it from the data folder of the test (the value is
+    /// never printed).
+    fn pipe_name(&self) -> String {
+        let value = read_service_pipe(&self.dirs.data, u32::MAX).unwrap_or_else(|error| {
+            self.stop(
+                "the-value-that-names-the-pipe-cannot-be-read-by-this-elevated-process",
+                &format!("{}: {}", why_not_read(&error), store_facts(&self.dirs)),
+            )
+        });
+        service_pipe_name(value.expose()).unwrap().expose().to_string()
+    }
+
+    /// A session that prints `42` and stays, made in the engine of the space by this (elevated) process.
+    fn open_session(&self) -> String {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let engine = SocketEngine::new(self.space.socket_path())
+            .with_connect_timeout(Duration::from_secs(10))
+            .with_call_timeout(Duration::from_secs(10));
+        let mut request = RunRequest::new(SESSION);
+        request.no_parent = true;
+        request.name = Some("calc".to_string());
+        let started = runtime.block_on(engine.run(&request)).unwrap_or_else(|error| {
+            self.stop("the-session-could-not-be-opened", &format!("{error}\n{}", self.space.diagnosis()))
+        });
+        started.address.clone()
+    }
+
+    /// `tenawa look` of a session until its screen shows `42`: the answer.
+    fn look_at_42(&self, id: &str) -> Value {
+        let mut tries = 0;
+        let mut last = "no try was made".to_string();
+        let found = wait_until(SCREEN_LIMIT, || {
+            tries += 1;
+            let (code, answer) = self.tool(&["look", "--id", id]);
+            last = describe(code, &answer);
+            (code == 0 && answer["screen"].as_str().is_some_and(|screen| screen.contains("42")))
+                .then_some(answer)
+        });
+        found.unwrap_or_else(|| {
+            panic!("{}", self.gave_up_line("the-screen-never-showed-42", SCREEN_LIMIT, tries, &last))
+        })
+    }
+
+    /// The screen of a session once it shows `42` and two reads of it, one after the other, are the same (a prompt that
+    /// is drawn a moment later does not count as a change that the service made).
+    fn settled_screen(&self, id: &str) -> String {
+        let mut tries = 0;
+        let mut last = "no try was made".to_string();
+        let mut before: Option<String> = None;
+        let found = wait_until(SCREEN_LIMIT, || {
+            tries += 1;
+            let (code, answer) = self.tool(&["look", "--id", id]);
+            last = describe(code, &answer);
+            let screen = answer["screen"].as_str().filter(|screen| code == 0 && screen.contains("42"))?;
+            let screen = screen.trim_end().to_string();
+            if before.as_deref() == Some(screen.as_str()) {
+                return Some(screen);
+            }
+            before = Some(screen);
+            None
+        });
+        found.unwrap_or_else(|| {
+            panic!(
+                "{}",
+                self.gave_up_line("the-screen-never-settled-with-42-on-it", SCREEN_LIMIT, tries, &last)
+            )
+        })
+    }
+
+    /// The row of a session in `tenawa overview --scope all`, if it is there, and what the overview said (for the
+    /// failure of a wait for the row).
+    fn row_and_last(&self, id: &str) -> (Option<Value>, String) {
+        let (code, answer) = self.tool(&["overview", "--scope", "all"]);
+        let last = describe(code, &answer);
+        if code != 0 {
+            self.stop("the-overview-failed", &last);
+        }
+        let row = answer["sessions"]
+            .as_array()
+            .and_then(|rows| rows.iter().find(|row| row["id"] == json!(id)).cloned());
+        (row, last)
+    }
+
+    /// The row of a session in `tenawa overview --scope all`, if it is there.
+    fn row_of(&self, id: &str) -> Option<Value> {
+        self.row_and_last(id).0
+    }
+
+    /// The row of a session once the overview lists it.
+    fn row_when_listed(&self, id: &str) -> Value {
+        let mut tries = 0;
+        let mut last = "no try was made".to_string();
+        let found = wait_until(SCREEN_LIMIT, || {
+            tries += 1;
+            let (row, said) = self.row_and_last(id);
+            last = said;
+            row
+        });
+        found.unwrap_or_else(|| {
+            panic!(
+                "{}",
+                self.gave_up_line("the-session-never-showed-in-the-overview", SCREEN_LIMIT, tries, &last)
+            )
+        })
+    }
+
+    /// What the files under `folder` are: path (relative) and size, in order.
+    fn files_under(folder: &Path) -> Vec<(String, u64)> {
+        fn walk(base: &Path, folder: &Path, into: &mut Vec<(String, u64)>) {
+            let Ok(entries) = std::fs::read_dir(folder) else { return };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    walk(base, &path, into);
+                } else {
+                    let size = entry.metadata().map_or(0, |meta| meta.len());
+                    into.push((path.strip_prefix(base).unwrap().display().to_string(), size));
+                }
+            }
+        }
+        let mut files = Vec::new();
+        walk(folder, folder, &mut files);
+        files.sort();
+        files
+    }
+}
+
+// ---- a process at the high level: this test process is the elevated one on the runner
+
+/// Run `tenawa <words>` as this (elevated) process would, to its end or at most `limit`, with the environment of the
+/// space: what it printed and its exit code. A process that is still running at the limit is ended through the
+/// handle that is held to it, and that is an error.
+fn run_high(scene: &Scene, words: &[&str], limit: Duration) -> Result<(Option<i32>, String, String), String> {
+    let out_path = scene.rig_dir().join(format!("high-{}.out", words[0]));
+    let err_path = scene.rig_dir().join(format!("high-{}.err", words[0]));
+    let mut command = scene.space.command(exe());
+    command
+        .args(words)
+        .current_dir(scene.space.root())
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(File::create(&out_path).map_err(|error| error.to_string())?))
+        .stderr(Stdio::from(File::create(&err_path).map_err(|error| error.to_string())?));
+    let mut child = {
+        let _spawning = rig::spawn_lock();
+        command.spawn().map_err(|error| format!("the program could not be started: {error}"))?
+    };
+    let began = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if began.elapsed() < limit => std::thread::sleep(Duration::from_millis(100)),
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("it did not end within {} s and was ended", limit.as_secs()));
+            }
+            Err(error) => return Err(format!("it cannot be waited for: {error}")),
+        }
+    };
+    let read = |path: &Path| std::fs::read_to_string(path).unwrap_or_default();
+    Ok((status.code(), read(&out_path), read(&err_path)))
+}
+
+// ---- pipes of this test: a pipe made with a descriptor of its own, and a reader that counts what arrives
+
+fn me() -> String {
+    sid_to_string(&tenawa_win::caller().unwrap().sid).unwrap()
+}
+
+/// What the service's own pipe looks like: this account owns it, protected, SYSTEM and this account with full control.
+fn the_service_list() -> String {
+    format!("O:{me}D:P(A;;FA;;;SY)(A;;FA;;;{me})", me = me())
+}
+
+/// A pipe server under `name` with the descriptor `sddl`, in the runtime this is called in.
+fn make_pipe(name: &str, sddl: &str, reject_remote: bool) -> std::io::Result<NamedPipeServer> {
+    let wide: Vec<u16> = sddl.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut descriptor: *mut c_void = std::ptr::null_mut();
+    // SAFETY: `wide` is a null-terminated UTF-16 string and `descriptor` is a place for the pointer that is made.
+    #[allow(unsafe_code)]
+    let converted = unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            wide.as_ptr(),
+            SDDL_REVISION_1,
+            &mut descriptor,
+            std::ptr::null_mut(),
+        )
+    };
+    if converted == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let mut attributes = SECURITY_ATTRIBUTES {
+        nLength: u32::try_from(std::mem::size_of::<SECURITY_ATTRIBUTES>()).unwrap(),
+        lpSecurityDescriptor: descriptor,
+        bInheritHandle: 0,
+    };
+    let mut options = ServerOptions::new();
+    options.pipe_mode(PipeMode::Byte).max_instances(4).reject_remote_clients(reject_remote);
+    // SAFETY: `attributes` is a valid SECURITY_ATTRIBUTES that points at a valid descriptor and outlives the call.
+    #[allow(unsafe_code)]
+    let created = unsafe {
+        options.create_with_security_attributes_raw(name, std::ptr::addr_of_mut!(attributes).cast())
+    };
+    // SAFETY: `descriptor` was allocated by the conversion above and nothing uses it after the pipe is made.
+    #[allow(unsafe_code)]
+    let _ = unsafe { LocalFree(descriptor) };
+    created
+}
+
+/// A pipe made in a thread of its own that waits for one client and counts the bytes that client sends before it
+/// goes away.
+struct Planted {
+    stop: Option<tokio::sync::oneshot::Sender<()>>,
+    thread: Option<std::thread::JoinHandle<(bool, usize)>>,
+}
+
+impl Planted {
+    /// Make the pipe now (the answer says whether it could be made), then wait for a client in the thread.
+    fn make(name: &str, sddl: &str, reject_remote: bool) -> Result<Planted, String> {
+        let (ready, ready_at) = std::sync::mpsc::channel();
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let (name, sddl) = (name.to_string(), sddl.to_string());
+        let thread = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            runtime.block_on(async move {
+                let mut server = match make_pipe(&name, &sddl, reject_remote) {
+                    Ok(server) => server,
+                    Err(error) => {
+                        let _ = ready.send(Err(error.to_string()));
+                        return (false, 0);
+                    }
+                };
+                let _ = ready.send(Ok(()));
+                let connected = tokio::select! {
+                    done = server.connect() => done.is_ok(),
+                    _ = stopped => false,
+                };
+                if !connected {
+                    return (false, 0);
+                }
+                let mut bytes = 0usize;
+                let mut buffer = [0u8; 512];
+                while let Ok(Ok(read)) =
+                    tokio::time::timeout(Duration::from_secs(3), server.read(&mut buffer)).await
+                {
+                    if read == 0 {
+                        break;
+                    }
+                    bytes += read;
+                }
+                (true, bytes)
+            })
+        });
+        match ready_at.recv_timeout(Duration::from_secs(10)) {
+            Ok(Ok(())) => Ok(Planted { stop: Some(stop), thread: Some(thread) }),
+            Ok(Err(error)) => Err(error),
+            Err(error) => Err(format!("the pipe was not made in time: {error}")),
+        }
+    }
+
+    /// Stop waiting and say whether a client connected and how many bytes it sent.
+    fn finish(mut self) -> (bool, usize) {
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(());
+        }
+        self.thread.take().map_or((false, 0), |thread| thread.join().unwrap_or((false, 0)))
+    }
+}
+
+/// Open the pipe to read its security (and no other right), trying again while no instance is free or there.
+fn open_for_security(scene: &Scene, name: &str) -> std::fs::File {
+    let mut tries = 0;
+    let mut last = "no try was made".to_string();
+    let found = wait_until(PIPE_OPEN_LIMIT, || {
+        tries += 1;
+        match std::fs::OpenOptions::new().access_mode(READ_CONTROL).open(name) {
+            Ok(file) => Some(Ok(file)),
+            Err(error) if matches!(error.raw_os_error(), Some(PIPE_BUSY | FILE_NOT_FOUND)) => {
+                last = format!("os-error={}", error.raw_os_error().unwrap_or(-1));
+                None
+            }
+            Err(error) => Some(Err(error)),
+        }
+    });
+    match found {
+        Some(Ok(file)) => file,
+        Some(Err(error)) => {
+            scene.stop("the-pipe-of-the-service-cannot-be-opened-to-read-its-security", &error.to_string())
+        }
+        None => panic!(
+            "{}",
+            scene.gave_up_line(
+                "the-pipe-of-the-service-had-no-instance-to-open",
+                PIPE_OPEN_LIMIT,
+                tries,
+                &last
+            )
+        ),
+    }
+}
+
+// ---- the tests
+
+#[test]
+fn serve_at_medium_answers_status_over_its_pipe() {
+    let mut scene = Scene::new("SERVE-STATUS", false);
+    scene.serve(false);
+    let (code, status) = scene.tool(&["status", "--json"]);
+    assert!(code == 0, "SERVE-STATUS={}", scene.show(&status));
+    assert!(
+        status["service"]["running"] == json!(true),
+        "SERVE-STATUS=the service did not answer: {}",
+        scene.show(&status)
+    );
+    assert!(status["service"]["pid"] == json!(scene.serve_pid()), "SERVE-STATUS={}", scene.show(&status));
+    // This computer is alone: no role, no joined computer (the service only serves this computer).
+    assert!(status["role"].is_null(), "SERVE-STATUS={}", scene.show(&status));
+    assert!(status["computers"] == json!([]), "SERVE-STATUS={}", scene.show(&status));
+    // The service runs at the ordinary level, which it refuses to leave (decision 0102): at any other it ends at once.
+    println!("SERVE-STATUS=running role=alone computers=0 (the service runs only at the ordinary level)");
+}
+
+#[test]
+fn overview_and_look_answer_over_the_cli_at_medium() {
+    let mut scene = Scene::new("OVERVIEW-LOOK", true);
+    let id = scene.open_session();
+    scene.serve(false);
+    let row = scene.row_when_listed(&id);
+    assert!(
+        row["hidden"] == json!(false),
+        "OVERVIEW-LOOK=a session that was never hidden: {}",
+        scene.show(&row)
+    );
+    let looked = scene.look_at_42(&id);
+    assert!(looked["id"] == json!(id), "OVERVIEW-LOOK={}", scene.show(&looked));
+    println!("OVERVIEW-LOOK=listed look-shows-42 session-in-overview=true");
+}
+
+#[test]
+fn a_changing_tool_through_the_service_is_refused_with_unsupported_and_the_screen_does_not_change() {
+    let mut scene = Scene::new("CHANGING-TOOLS", true);
+    let id = scene.open_session();
+    scene.serve(false);
+    let before = scene.settled_screen(&id);
+    // An interactive shell is in the session: text that reached it would be echoed on its screen.
+    let (say_code, said) = scene.tool(&["say", "--id", &id, "--text", "echo TNW-WAS-SENT"]);
+    // `press` needs the token of the screen that was seen, and the input is checked before the gate of Windows
+    // answers: the token comes from a `look`, as a person would take it, so that the answer is the gate's.
+    let (look_code, looked) = scene.tool(&["look", "--id", &id]);
+    let token = match looked["screen_token"].as_str() {
+        Some(token) if look_code == 0 => token.to_string(),
+        _ => scene.stop("the-look-gave-no-screen-token", &scene.show(&looked)),
+    };
+    let (press_code, pressed) =
+        scene.tool(&["press", "--id", &id, "--keys", "enter", "--screen_token", &token]);
+    assert!(
+        (say_code, said["error"].as_str()) == (1, Some("unsupported")),
+        "CHANGING-TOOLS={}",
+        scene.show(&said)
+    );
+    assert!(
+        (press_code, pressed["error"].as_str()) == (1, Some("unsupported")),
+        "CHANGING-TOOLS={}",
+        scene.show(&pressed)
+    );
+    // Time for anything that was sent to show.
+    std::thread::sleep(Duration::from_secs(2));
+    let after = scene.settled_screen(&id);
+    assert!(
+        !after.contains("TNW-WAS-SENT"),
+        "CHANGING-TOOLS=the text reached the session: [{}]",
+        scene.cut(&after, 500)
+    );
+    assert!(
+        before == after,
+        "CHANGING-TOOLS=the screen changed: before=[{}] after=[{}]",
+        scene.cut(&before, 400),
+        scene.cut(&after, 400)
+    );
+    println!("CHANGING-TOOLS=unsupported say press screen-unchanged");
+}
+
+#[test]
+fn hide_marks_the_session_and_the_command_line_shows_it_as_hidden() {
+    // What this test shows, and what it cannot: the command line asks as an INSIDE caller (`cli`), and an inside
+    // caller sees a hidden session with its row marked `hidden: true`; the outside view, in which the session is
+    // not there at all, belongs to the outside callers, and the service of Windows has no outside entrance (the
+    // rule of the outside callers is the one the tests of `tenawa-tools` already run on Windows). So here: the hide
+    // is made by the real command, the row and the screen say hidden, the mark is in the file of the test folder,
+    // and `unhide` takes all of it back.
+    let mut scene = Scene::new("HIDE", true);
+    let id = scene.open_session();
+    scene.serve(false);
+    scene.look_at_42(&id);
+    let marked = |scene: &Scene| {
+        scene
+            .must("the-marks-cannot-be-read", scene.store().marked(Mark::Hidden))
+            .iter()
+            .any(|mark| *mark == id)
+    };
+    assert!(!marked(&scene), "HIDE=the session was marked before it was hidden");
+    let hidden = scene.cli(&["hide", &id]);
+    assert!(hidden.exit_code == 0, "HIDE={}", scene.said(&hidden));
+    assert!(hidden.stdout.contains("hidden now"), "HIDE={}", scene.said(&hidden));
+    let row = scene.row_of(&id).expect("HIDE=an inside caller still sees the hidden session");
+    assert!(row["hidden"] == json!(true), "HIDE={}", scene.show(&row));
+    let (code, looked) = scene.tool(&["look", "--id", &id]);
+    assert!((code, &looked["hidden"]) == (0, &json!(true)), "HIDE={}", scene.show(&looked));
+    assert!(marked(&scene), "HIDE=the mark of the hidden session is not in the file of the test folder");
+    let shown = scene.cli(&["unhide", &id]);
+    assert!(shown.exit_code == 0, "HIDE={}", scene.said(&shown));
+    assert!(shown.stdout.contains("shown again"), "HIDE={}", scene.said(&shown));
+    let row = scene.row_of(&id).expect("HIDE=the session is in the overview again");
+    assert!(row["hidden"] == json!(false), "HIDE={}", scene.show(&row));
+    assert!(!marked(&scene), "HIDE=the mark is still there after `unhide`");
+    println!(
+        "HIDE=marked-and-shown-hidden row-hidden=true look-hidden=true mark-in-file unhidden-takes-all-back"
+    );
+}
+
+#[test]
+fn a_cli_at_high_talks_to_the_service_at_medium() {
+    let reading = lowered::own_integrity();
+    if !matches!(&reading, Ok(rig::Integrity::High)) {
+        println!(
+            "CLI-AT-HIGH=unknown this test process does not run at the high level ({})",
+            scrub_blind(&format!("{reading:?}"))
+        );
+        return;
+    }
+    // With an engine and one session, so that the list of `overview` at the high level can only come from the engine
+    // through the service at the ordinary level: `engine_down` (the answer of a service with no engine) is a failure.
+    let mut scene = Scene::new("CLI-AT-HIGH", true);
+    let id = scene.open_session();
+    scene.serve(false);
+    scene.look_at_42(&id);
+    let (code, out, err) =
+        run_high(&scene, &["status", "--json"], Duration::from_secs(60)).unwrap_or_else(|why| {
+            scene.stop("the-status-could-not-be-run-at-the-high-level", &why);
+        });
+    let status: Value = serde_json::from_str(out.trim()).unwrap_or_else(|error| {
+        scene.stop("the-status-printed-no-json-at-the-high-level", &format!("({error}): {out} / {err}"))
+    });
+    let (overview_exit, overview, overview_err) =
+        run_high(&scene, &["overview", "--scope", "all"], Duration::from_secs(60))
+            .unwrap_or_else(|why| scene.stop("the-overview-could-not-be-run-at-the-high-level", &why));
+    let overview_json = serde_json::from_str::<Value>(overview.trim()).ok();
+    // The judge gets the program's own words; what the judge says is scrubbed when it is printed.
+    let talk = HighTalk {
+        status_exit: code,
+        status_running: status["service"]["running"] == json!(true),
+        status_error: format!("{} {}", status["last_error"].as_str().unwrap_or_default(), err.trim()),
+        overview_exit,
+        overview_answered: overview_json.as_ref().is_some_and(|answer| answer["sessions"].is_array()),
+        overview_lists_the_session: overview_json.as_ref().is_some_and(|answer| {
+            answer["sessions"].as_array().is_some_and(|rows| rows.iter().any(|row| row["id"] == json!(id)))
+        }),
+        overview_said: match &overview_json {
+            Some(answer) => format!(
+                "{} {}",
+                answer["error"].as_str().unwrap_or_default(),
+                answer["message"].as_str().unwrap_or_default()
+            ),
+            None => format!("{} {}", overview.trim(), overview_err.trim()),
+        },
+    };
+    match judge_cli_at_high(&talk) {
+        Ok(line) => scene.say(&line),
+        Err(why) => scene.stop("the-command-line-at-the-high-level-did-not-talk-to-the-service", &why),
+    }
+}
+
+#[test]
+fn the_service_pipe_is_protected_to_system_and_the_account_on_every_instance() {
+    let mut scene = Scene::new("SERVICE-PIPE", false);
+    scene.serve(false);
+    let name = scene.pipe_name();
+    // Three instances in a row: each is opened (to read its security and nothing else) while the one before it is
+    // still held, so each is a different instance that the service made.
+    let handles: Vec<File> = (0..3).map(|_| open_for_security(&scene, &name)).collect();
+    let mut masks = Vec::new();
+    let mut labels = Vec::new();
+    for (number, file) in handles.iter().enumerate() {
+        let wording = tenawa_win::Wording { what: "the security of the service's pipe", first_bytes: false };
+        let (bytes, _) =
+            tenawa_win::security_descriptor(file.as_raw_handle(), wording).unwrap_or_else(|error| {
+                panic!("SERVICE-PIPE=instance {number}: {}", scene.scrub(&error.to_string()))
+            });
+        let caller = scene.must("the-caller-cannot-be-read", tenawa_win::caller());
+        let read = scene.must("the-security-of-the-pipe-cannot-be-read", read_descriptor(&bytes, caller));
+        assert!(
+            read.owner == Who::Me,
+            "SERVICE-PIPE=instance {number}: the owner is not the account ({})",
+            shape(&read)
+        );
+        assert!(
+            judge_service_pipe(&read) == Verdict::Trust,
+            "SERVICE-PIPE=instance {number}: {}",
+            shape(&read)
+        );
+        let mask_of = |who: Who| read.entries.iter().find(|entry| entry.who == who).map(|entry| entry.mask);
+        masks.push((mask_of(Who::System), mask_of(Who::Me)));
+        let label = descriptor_with_label(file).and_then(|bytes| rig::label_of(&bytes)).map_or_else(
+            |why| format!("unreadable({why})"),
+            |label| label.map_or_else(|| "none".to_string(), rig::Integrity::word),
+        );
+        labels.push(label);
+    }
+    assert!(masks.windows(2).all(|pair| pair[0] == pair[1]), "SERVICE-PIPE=the instances differ: {masks:?}");
+    let shown = |mask: Option<u32>| mask.map_or_else(|| "none".to_string(), |mask| format!("0x{mask:08X}"));
+    assert!(
+        labels.iter().all(|label| *label == labels[0]),
+        "SERVICE-PIPE=the labels differ: {}",
+        scene.scrub(&format!("{labels:?}"))
+    );
+    scene.say(&format!(
+        "SERVICE-PIPE=owner-me exact masks={}/{} label={} instances=3",
+        shown(masks[0].0),
+        shown(masks[0].1),
+        labels[0]
+    ));
+    drop(handles);
+}
+
+#[test]
+fn a_name_taken_before_the_service_stops_serve_and_a_planted_pipe_gets_no_byte() {
+    let scene = Scene::new("NAME-TAKEN", false);
+    // The value that names the pipe, as the service would have made it (the store of this account makes it).
+    let value = scene.must("the-value-that-names-the-pipe-cannot-be-made", scene.store().service_pipe());
+    let name = service_pipe_name(value.expose())
+        .expect("NAME-TAKEN=the value of the store does not make a pipe name")
+        .expose()
+        .to_string();
+
+    // (a) Another process makes a pipe under the name first: `serve` does not start, and says so without the name.
+    let planted = Planted::make(&name, &the_service_list(), true)
+        .unwrap_or_else(|why| panic!("NAME-TAKEN=the pipe could not be planted: {}", scene.scrub(&why)));
+    let refused = scene.cli(&["serve"]);
+    let (connected, bytes) = planted.finish();
+    // The leak check comes first and says only a fixed word and lengths: the text may hold what it looks for, and the
+    // log of the job is public.
+    for (which, said) in [("standard output", &refused.stdout), ("standard error", &refused.stderr)] {
+        assert!(
+            !said.contains(value.expose()) && !said.contains("tnw_pipe_") && !said.contains(r"\\.\pipe"),
+            "NAME-TAKEN=the {which} of `serve` holds the value or the name of the pipe ({} bytes of text; it is not printed)",
+            said.len()
+        );
+    }
+    assert!(
+        refused.exit_code == 1,
+        "NAME-TAKEN=serve must end with the refusal code: {}",
+        scene.said(&refused)
+    );
+    assert!(refused.stderr.contains("in use already"), "NAME-TAKEN={}", scene.said(&refused));
+    assert!(!refused.stderr.contains("service ready"), "NAME-TAKEN={}", scene.said(&refused));
+    assert!(!connected && bytes == 0, "NAME-TAKEN=the service connected to the planted pipe ({bytes} bytes)");
+
+    // (b) A pipe that is NOT the account's alone under the name, and no service: the command line sends it nothing and
+    // says the service cannot be reached. It may not be able to open the planted pipe at all (the pipe was made by
+    // the elevated test process), or it may open it, read its descriptor and refuse: both are the claim, and the line
+    // says which way it went (`serve_judge::judge_planted_pipe`).
+    let wide = format!("O:{me}D:P(A;;FA;;;SY)(A;;FA;;;{me})(A;;FA;;;WD)", me = me());
+    let planted = Planted::make(&name, &wide, true).unwrap_or_else(|why| {
+        panic!("NAME-TAKEN=the second pipe could not be planted: {}", scene.scrub(&why))
+    });
+    let (overview_code, overview) = scene.tool(&["overview", "--scope", "all"]);
+    let (_, status) = scene.tool(&["status", "--json"]);
+    let (planted_connected, planted_bytes) = planted.finish();
+    let way = judge_planted_pipe(
+        planted_connected,
+        planted_bytes,
+        overview_code,
+        overview["error"].as_str(),
+        overview["message"].as_str().unwrap_or_default(),
+    )
+    .unwrap_or_else(|why| scene.stop("the-planted-pipe-was-not-met-as-claimed", &why));
+    assert!(status["service"]["running"] == json!(false), "NAME-TAKEN={}", scene.show(&status));
+    scene.say(&format!("NAME-TAKEN=serve-refused-without-the-name planted-pipe-got-0-bytes {way}"));
+}
+
+#[test]
+fn a_second_serve_command_on_the_same_folder_ends_well_and_says_already_running() {
+    let mut scene = Scene::new("SECOND-SERVE", false);
+    scene.serve(false);
+    let second = scene.cli(&["serve"]);
+    assert!(
+        second.exit_code == 0,
+        "SECOND-SERVE=a second serve ends well so that nothing starts it again: {}",
+        scene.said(&second)
+    );
+    assert!(second.stderr.contains("already running"), "SECOND-SERVE={}", scene.said(&second));
+    // The first one goes on.
+    let (_, status) = scene.tool(&["status", "--json"]);
+    assert!(status["service"]["running"] == json!(true), "SECOND-SERVE={}", scene.show(&status));
+    assert!(status["service"]["pid"] == json!(scene.serve_pid()), "SECOND-SERVE={}", scene.show(&status));
+    println!("SECOND-SERVE=already-running exit=0 first-service-goes-on");
+}
+
+#[test]
+fn no_service_is_server_unreachable_and_nothing_is_made() {
+    let scene = Scene::new("NO-SERVICE", false);
+    let before = (Scene::files_under(&scene.dirs.data), Scene::files_under(&scene.dirs.config));
+    assert!(
+        !scene.dirs.data.join("service-pipe").exists(),
+        "NO-SERVICE=the value was there before the test began"
+    );
+    for words in [&["overview", "--scope", "all"][..], &["my_turn"]] {
+        let (code, answer) = scene.tool(words);
+        assert!(
+            (code, answer["error"].as_str()) == (1, Some("server_unreachable")),
+            "NO-SERVICE={words:?}: {}",
+            scene.show(&answer)
+        );
+    }
+    let after = (Scene::files_under(&scene.dirs.data), Scene::files_under(&scene.dirs.config));
+    assert!(
+        before == after,
+        "NO-SERVICE=a command line made or changed a file of the test folders: {} files in the data folder before, {} after; {} in the config folder before, {} after",
+        before.0.len(),
+        after.0.len(),
+        before.1.len(),
+        after.1.len()
+    );
+    assert!(
+        !scene.dirs.data.join("service-pipe").exists(),
+        "NO-SERVICE=the command line made the value file"
+    );
+    println!("NO-SERVICE=server_unreachable nothing-made");
+}
+
+#[test]
+fn the_service_pipe_refuses_a_remote_client() {
+    let mut scene = Scene::new("REMOTE", false);
+    scene.serve(false);
+    let tail =
+        scene.pipe_name().rsplit('\\').next().expect("REMOTE=the pipe name has no last part").to_string();
+    // A control: a pipe of this test that accepts remote clients, opened the same way. If that cannot be opened
+    // from this computer, no remote open can be made here, and nothing is shown.
+    let control_name = format!("tnw_remote_control_{}", std::process::id());
+    let control = Planted::make(&format!(r"\\.\pipe\{control_name}"), "D:(A;;FA;;;WD)", false)
+        .unwrap_or_else(|why| panic!("REMOTE=the control pipe could not be made: {}", scene.scrub(&why)));
+    let host = "127.0.0.1";
+    let remote = |name: &str| {
+        std::fs::OpenOptions::new().read(true).write(true).open(format!(r"\\{host}\pipe\{name}"))
+    };
+    let opened = remote(&control_name);
+    let (control_connected, _) = control.finish();
+    if let Err(error) = &opened {
+        println!(
+            "REMOTE=unknown no remote open could be made, not even to a pipe that accepts remote clients: {}",
+            scene.scrub(&error.to_string())
+        );
+        return;
+    }
+    drop(opened);
+    match remote(&tail) {
+        Ok(_) => panic!("REMOTE=a remote client opened the pipe of the service"),
+        Err(error) if error.raw_os_error() == Some(5) => {
+            println!("REMOTE=refused os-error=5 control-opened=true control-connected={control_connected}");
+        }
+        Err(error) => println!(
+            "REMOTE=unknown the open of the service's pipe failed with {}, which is not the refusal of remote clients (access denied) though the control pipe could be opened",
+            scene.scrub(&error.to_string())
+        ),
+    }
+}
+
+#[test]
+fn serve_ends_on_ctrl_break_and_a_new_serve_starts() {
+    let mut scene = Scene::new("SERVE-SHUTDOWN", false);
+    scene.serve(true);
+    let sender = send_break(&scene, scene.serve_pid());
+    let held = scene.served();
+    let ended = held.wait_for_exit(Duration::from_secs(30));
+    let said = held.stderr();
+    // A service that got the break must end with 0 having said it stopped; only a break that could not be sent is
+    // `unknown`, and every other outcome fails (the judgement is `serve_judge::judge_serve_shutdown`).
+    let line = match judge_serve_shutdown(&ended, &said, &sender) {
+        Shutdown::Seen(line) => line,
+        Shutdown::Unknown(unknown) => {
+            scene.say(&unknown);
+            return;
+        }
+        Shutdown::Failed(why) => {
+            scene.stop("the-service-did-not-end-as-a-service-that-got-the-break-does", &why)
+        }
+    };
+    // The lock is let go and the pipe is gone: a new service starts on the same folder and answers.
+    scene.served = None;
+    scene.serve(false);
+    let (code, status) = scene.tool(&["status", "--json"]);
+    assert!(
+        (code, &status["service"]["running"]) == (0, &json!(true)),
+        "SERVE-SHUTDOWN={}",
+        scene.show(&status)
+    );
+    scene.say(&line);
+}
+
+/// Send `CTRL_BREAK` to the service by the helper of the rig (it attaches to the console of the service from a
+/// process with no console of its own, so the console of this test is never touched).
+fn send_break(scene: &Scene, pid: u32) -> rig::SenderSaid {
+    let helper = find_helper_above(&std::env::current_exe().unwrap())
+        .unwrap_or_else(|error| scene.stop("the-helper-of-the-rig-was-not-found", &error.to_string()));
+    let rig_folder = scene.rig_dir();
+    scene.must(
+        "the-markers-of-the-helper-cannot-be-written",
+        rig::write_markers(&rig_folder, &["tnw-rig-helper-break"]).map_err(|error| format!("{error:?}")),
+    );
+    let mut env = rig::child_env(
+        &scene.space.env(),
+        "tnw-rig-helper-break",
+        &rig_folder,
+        scene.space.root().parent().unwrap(),
+    );
+    let report_file = rig_folder.join("break-report.txt");
+    env.insert("TNW_RIG_BREAK_REPORT".to_string(), report_file.display().to_string());
+    let sender = {
+        let _spawning = rig::spawn_lock();
+        std::process::Command::new(&helper)
+            .arg("break")
+            .arg(pid.to_string())
+            .env_clear()
+            .envs(&env)
+            .current_dir(scene.space.root())
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .creation_flags(0x0000_0008)
+            .spawn()
+    };
+    match sender.and_then(std::process::Child::wait_with_output) {
+        Ok(output) => rig::SenderSaid::from_output(
+            output.status.code(),
+            &std::fs::read_to_string(&report_file).unwrap_or_default(),
+            &String::from_utf8_lossy(&output.stdout),
+            &String::from_utf8_lossy(&output.stderr),
+        ),
+        Err(error) => rig::SenderSaid::did_not_run(&error.to_string()),
+    }
+}
+
+#[test]
+fn engine_start_self_is_answered_with_a_message_and_starts_nothing() {
+    let mut scene = Scene::new("ENGINE-START-SELF", false);
+    scene.must(
+        "the-setting-cannot-be-written",
+        scene.store().update_settings(|settings| settings.engine_start = Some(EngineStart::Own)),
+    );
+    let session = scene.space.session().to_string();
+    assert!(
+        !scene.space.engine_running(),
+        "ENGINE-START-SELF=an engine was running in the space before the test began"
+    );
+    scene.serve(false);
+    let words = "does not start an engine";
+    // Said in the log of the service (it is said before the service is ready), once, however many rounds follow.
+    std::thread::sleep(Duration::from_secs(8));
+    let said = scene.served().stderr();
+    let times = said.matches(words).count();
+    assert!(times == 1, "ENGINE-START-SELF=the sentence is said {times} times: {}", scene.cut(&said, 1200));
+    let (code, status) = scene.tool(&["status", "--json"]);
+    assert!(code == 0, "ENGINE-START-SELF={}", scene.show(&status));
+    assert!(
+        status["service"]["running"] == json!(true),
+        "ENGINE-START-SELF=the service did not serve without an engine: {}",
+        scene.show(&status)
+    );
+    assert!(
+        status["last_error"].as_str().is_some_and(|error| error.contains(words)),
+        "ENGINE-START-SELF={}",
+        scene.show(&status)
+    );
+    assert!(status["engine"]["engine_start"] == json!("self"), "ENGINE-START-SELF={}", scene.show(&status));
+    // Nothing was started: the job of the service holds the service and, at most, console hosts (a child with a
+    // console has one next to it), and no pipe of an engine of the session of the space exists. The images are
+    // read by their file names; no path and no account is printed.
+    let in_job = scene
+        .served()
+        .processes_in_job_with_images()
+        .unwrap_or_else(|error| scene.stop("the-job-of-the-service-cannot-be-read", &error.to_string()));
+    let hosts =
+        judge_job_of_a_service_that_started_nothing(scene.serve_pid(), &in_job).unwrap_or_else(|why| {
+            scene.stop("the-job-of-the-service-holds-more-than-the-service-and-console-hosts", &why)
+        });
+    let engine_pipes: Vec<String> =
+        tenawa_testkit::pipe_names().into_iter().filter(|name| is_engine_pipe_of(name, &session)).collect();
+    assert!(
+        engine_pipes.is_empty(),
+        "ENGINE-START-SELF=an engine of the session of the space is serving: {}",
+        scene.scrub(&format!("{engine_pipes:?}"))
+    );
+    scene.say(&format!(
+        "ENGINE-START-SELF=said-and-started-nothing others={hosts} said-once last-error-shows-it served-without-an-engine engine-pipes=0"
+    ));
+}
+
+#[test]
+fn nothing_listens_on_tcp_or_udp_while_serve_runs() {
+    let mut scene = Scene::new("NO-LISTENER", false);
+    scene.serve(false);
+    // The control: the tables do show a listener, so an empty answer for the service is an answer.
+    let listener =
+        scene.must("the-listener-of-the-control-cannot-be-made", std::net::TcpListener::bind("127.0.0.1:0"));
+    let own = listeners_of(std::process::id())
+        .unwrap_or_else(|why| scene.stop("the-table-of-listeners-cannot-be-read", &why));
+    assert!(
+        own.tcp4 >= 1,
+        "NO-LISTENER=the table of listeners does not show the listener of this test: {}",
+        scene.scrub(&own.line())
+    );
+    drop(listener);
+    // Asked a few times while the service works (the engine round and the jobs run every few seconds).
+    for _ in 0..3 {
+        let rows = listeners_of(scene.serve_pid())
+            .unwrap_or_else(|why| scene.stop("the-table-of-listeners-cannot-be-read", &why));
+        assert!(rows.total() == 0, "NO-LISTENER=the service listens: {}", scene.scrub(&rows.line()));
+        std::thread::sleep(Duration::from_secs(1));
+    }
+    let last = scene.must("the-table-of-listeners-cannot-be-read", listeners_of(scene.serve_pid()));
+    scene.say(&format!("NO-LISTENER=none {} control=seen", last.line()));
+}
+
+#[test]
+fn the_serve_command_refuses_in_an_elevated_window_and_makes_nothing() {
+    let level = lowered::own_integrity();
+    if !matches!(&level, Ok(rig::Integrity::High)) {
+        // At any other level a real service would start here and never end.
+        println!(
+            "SERVE-AT-HIGH=unknown this test process does not run at the high level ({})",
+            scrub_blind(&format!("{level:?}"))
+        );
+        return;
+    }
+    let scene = Scene::new("SERVE-AT-HIGH", false);
+    let before = (Scene::files_under(&scene.dirs.data), Scene::files_under(&scene.dirs.config));
+    let (code, out, err) = run_high(&scene, &["serve"], Duration::from_secs(60))
+        .unwrap_or_else(|why| scene.stop("serve-did-not-end-at-the-high-level", &why));
+    assert!(
+        code == Some(1),
+        "SERVE-AT-HIGH=serve must refuse with the refusal code: {} / {}",
+        scene.scrub(&out),
+        scene.scrub(&err)
+    );
+    assert!(err.contains("tenawa serve"), "SERVE-AT-HIGH={}", scene.scrub(&err));
+    assert!(!err.contains("service ready"), "SERVE-AT-HIGH={}", scene.scrub(&err));
+    let after = (Scene::files_under(&scene.dirs.data), Scene::files_under(&scene.dirs.config));
+    assert!(before == after, "SERVE-AT-HIGH=the refused service made or changed a file");
+    assert!(
+        !scene.dirs.data.join("service-pipe").exists(),
+        "SERVE-AT-HIGH=the refused service made the value file"
+    );
+    println!("SERVE-AT-HIGH=refused exit=1 nothing-made");
+}
+
+// ---- stdio MCP at the ordinary level
+
+/// The writing end of the standard input of a child, a named pipe of this test that the child gets the other end of
+/// from the rig (`lowered::start_held_reading`): what is written here is read by the child, and when this value is
+/// dropped the child reads end of input. The name is made of the number of this test process and a counter: it is no
+/// secret and nothing is decided by it, and it can appear in the text of one failure (the rig says which path it could
+/// not open). The pipe has the default security of the process that makes it, which is acceptable for a pipe that
+/// exists only for the length of one test on a one-time runner: only the end that the child inherits is ever used by
+/// anything but this test, and what is written to it is a few lines of the protocol.
+struct StdinPipe {
+    runtime: tokio::runtime::Runtime,
+    server: Option<NamedPipeServer>,
+    name: PathBuf,
+}
+
+impl StdinPipe {
+    fn make(scene: &Scene) -> StdinPipe {
+        static COUNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let number = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let name = PathBuf::from(format!(r"\\.\pipe\tenawa-test-stdin-{}-{number}", std::process::id()));
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let made = {
+            let _inside = runtime.enter();
+            ServerOptions::new().first_pipe_instance(true).create(&name)
+        };
+        match made {
+            Ok(server) => StdinPipe { runtime, server: Some(server), name },
+            Err(error) => {
+                scene.stop("the-pipe-for-the-standard-input-of-a-child-cannot-be-made", &error.to_string())
+            }
+        }
+    }
+
+    /// The child has the other end: wait for the connection (it is there already, as the rig opened it).
+    fn connected(&mut self, scene: &Scene) {
+        let server = self.server.as_mut().expect("the pipe is open");
+        let outcome = self
+            .runtime
+            .block_on(async { tokio::time::timeout(Duration::from_secs(20), server.connect()).await });
+        match outcome {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                scene.stop("the-standard-input-of-the-child-cannot-be-connected", &error.to_string())
+            }
+            Err(_) => scene.stop("the-child-did-not-take-its-standard-input-within-20-s", "no try failed"),
+        }
+    }
+
+    fn write_line(&mut self, scene: &Scene, value: &Value) {
+        let mut line = value.to_string();
+        line.push('\n');
+        let server = self.server.as_mut().expect("the pipe is open");
+        let outcome = self.runtime.block_on(async {
+            tokio::time::timeout(Duration::from_secs(20), server.write_all(line.as_bytes())).await
+        });
+        match outcome {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                scene.stop("the-standard-input-of-the-child-cannot-be-written", &error.to_string())
+            }
+            Err(_) => scene.stop("the-child-did-not-read-its-standard-input-within-20-s", "no try failed"),
+        }
+    }
+
+    /// Close the writing end: the child reads end of input.
+    ///
+    /// Dropping the server end is not enough: the pipe is the one of `mio`, which writes in the background and keeps
+    /// the handle open until the completion of a write that is still pending is taken from the completion port, and
+    /// that happens only while the runtime runs (`mio` says so in its `Drop` for a named pipe). Nothing drives this
+    /// runtime between two calls, so after the last request the handle would stay open and the child would never
+    /// read end of input. So the runtime runs for a moment (the completion is taken), and the client is disconnected
+    /// (`DisconnectNamedPipe`: its next read ends at once, whatever else still holds the handle); then the end is
+    /// dropped.
+    ///
+    /// All of it happens INSIDE the runtime (one `block_on` of an `async` block): `tokio::time::sleep(..)` reads
+    /// the handle of the runtime when it is MADE, not when it is polled (tokio 1.54.1, `time/sleep.rs:250`,
+    /// `Handle::current()`), so a `sleep` that is built as the argument of `block_on` panics with "there is no
+    /// reactor running" (run 50113806096, `windows_serve.rs:1479:31`, which is the `sleep` and not the disconnect).
+    /// `disconnect` itself asks only `mio` (`tokio/src/net/windows/named_pipe.rs:237`), and the drop of a pipe end
+    /// uses the handle that its registration keeps (`io/poll_evented.rs:312`, `runtime/io/registration.rs:50`), but
+    /// both are inside the context too, so that no later version can need it from outside.
+    ///
+    /// Why the child ends with 0 after a disconnect and not only after a clean close: its read of its standard input
+    /// ends with end of input or with a read error, and the server treats both alike. `rmcp` 3.10.0 returns `None`
+    /// from `receive` for `LineRead::Eof` and for `LineRead::Io` (`transport/async_rw.rs:292-296`), the service loop
+    /// ends with `QuitReason::Closed` on `None` (`service.rs:1446-1451`), `waiting()` hands that back as `Ok`
+    /// (`service.rs:1126`), and `serve` of `tenawa` maps `Ok` to `Ok(())` (`crates/tenawa/src/mcp.rs:253`). (What the
+    /// operating system gives the child for the read after `DisconnectNamedPipe` is not read from a source here: the
+    /// line of the test says what the child did.)
+    ///
+    /// Returns the kind of the error that the disconnect gave, if it gave one (the line of the test says it).
+    fn close(&mut self) -> Option<String> {
+        let server = self.server.take()?;
+        self.runtime.block_on(async move {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let given = server.disconnect().err().map(|error| {
+                format!("{:?} os-error={}", error.kind(), error.raw_os_error().map_or(-1, i64::from))
+            });
+            drop(server);
+            given
+        })
+    }
+}
+
+impl Drop for StdinPipe {
+    /// An end that was not closed (a test that stopped before) is dropped inside the runtime too.
+    fn drop(&mut self) {
+        let _inside = self.runtime.enter();
+        drop(self.server.take());
+    }
+}
+
+/// `tenawa mcp` as a long-lived child at the ordinary level, held in a job, spoken to over its standard input and
+/// read from its standard output (one JSON object a line).
+struct McpAtMedium {
+    held: HeldChild,
+    stdin: StdinPipe,
+    next: u64,
+}
+
+impl McpAtMedium {
+    fn start(scene: &Scene) -> McpAtMedium {
+        let program = exe();
+        let args = vec!["mcp".to_string()];
+        let env = scene.space.env();
+        let rig_dir = scene.rig_dir();
+        let mut stdin = StdinPipe::make(scene);
+        let held = lowered::start_held_reading(
+            &Spec {
+                program: &program,
+                args: &args,
+                env: &env,
+                cwd: scene.space.root(),
+                scratch: &rig_dir,
+                label: "mcp",
+                limit: COMMAND_LIMIT,
+            },
+            false,
+            Some(stdin.name.as_path()),
+        )
+        .unwrap_or_else(|error| {
+            scene.stop("the-mcp-server-could-not-be-started-at-the-ordinary-level", &error.to_string())
+        });
+        stdin.connected(scene);
+        McpAtMedium { held, stdin, next: 1 }
+    }
+
+    fn notify(&mut self, scene: &Scene, method: &str, params: Value) {
+        self.stdin.write_line(scene, &json!({"jsonrpc": "2.0", "method": method, "params": params}));
+    }
+
+    /// Send a request and wait for the line that answers it. A wait that runs out says its tries and what the server
+    /// had said by then (the lines on its output, whether it ended, the end of its error output).
+    fn ask(&mut self, scene: &Scene, method: &str, params: Value) -> Value {
+        let id = self.next;
+        self.next += 1;
+        self.stdin
+            .write_line(scene, &json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}));
+        let mut tries = 0;
+        let mut last = "no try was made".to_string();
+        let held = &self.held;
+        let answer = wait_until(COMMAND_LIMIT, || {
+            tries += 1;
+            let said = held.stdout();
+            last = format!(
+                "request={method} output-lines={} ended={:?} stderr=[{}]",
+                said.lines().count(),
+                held.wait_for_exit(Duration::ZERO),
+                tail(&scene.cut(&held.stderr(), 2000), 400)
+            );
+            said.lines()
+                .filter_map(|line| serde_json::from_str::<Value>(line.trim()).ok())
+                .find(|message| message["id"] == json!(id) && message.get("method").is_none())
+        });
+        answer.unwrap_or_else(|| {
+            panic!("{}", scene.gave_up_line("the-server-did-not-answer", COMMAND_LIMIT, tries, &last))
+        })
+    }
+
+    /// Close its standard input and wait for it to end: what it did, and the kind of the error that closing gave.
+    fn finish(&mut self) -> (StdioEnd, Option<String>) {
+        let disconnect = self.stdin.close();
+        let end = match self.held.wait_for_exit(Duration::from_secs(30)) {
+            Ok(Some(code)) => StdioEnd::Ended(code),
+            Ok(None) => StdioEnd::StillRunning,
+            Err(error) => StdioEnd::WaitFailed(error.to_string()),
+        };
+        (end, disconnect)
+    }
+}
+
+#[test]
+fn stdio_mcp_lists_only_the_reading_tools_and_look_answers() {
+    let mut scene = Scene::new("STDIO-MCP", true);
+    scene.serve(false);
+    let id = scene.open_session();
+    let before = scene.settled_screen(&id);
+    let mut mcp = McpAtMedium::start(&scene);
+    let hello = mcp.ask(
+        &scene,
+        "initialize",
+        json!({"protocolVersion": "2025-11-25", "capabilities": {},
+            "clientInfo": {"name": "tenawa-test", "version": "0"}}),
+    );
+    assert!(
+        hello["result"]["serverInfo"].is_object(),
+        "STDIO-MCP=`initialize` was not answered: {}",
+        scene.show(&hello)
+    );
+    mcp.notify(&scene, "notifications/initialized", json!({}));
+    let listed = mcp.ask(&scene, "tools/list", json!({}));
+    let names: Vec<String> = match listed["result"]["tools"].as_array() {
+        Some(tools) => tools.iter().filter_map(|tool| tool["name"].as_str().map(str::to_string)).collect(),
+        None => scene.stop("tools-list-gave-no-list", &scene.show(&listed)),
+    };
+    let looked = mcp.ask(&scene, "tools/call", json!({"name": "look", "arguments": {"id": id}}));
+    let changed = mcp.ask(
+        &scene,
+        "tools/call",
+        json!({"name": "say", "arguments": {"id": id, "text": "echo changed"}}),
+    );
+    let after = scene.settled_screen(&id);
+    let (ended, disconnect) = mcp.finish();
+    let said = StdioSaid {
+        listed: names,
+        look_screen: looked["result"]["structuredContent"]["screen"].as_str().map(str::to_string),
+        change_error: (changed["result"]["isError"] == json!(true)).then(|| {
+            changed["result"]["structuredContent"]["error"].as_str().unwrap_or_default().to_string()
+        }),
+        change_words: changed["result"]["structuredContent"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string(),
+        screen_before: before,
+        screen_after: after,
+    };
+    let expected: Vec<&str> =
+        tenawa_core::TOOLS.iter().filter(|spec| spec.listed_on_windows()).map(|spec| spec.name).collect();
+    // What the judge quotes of the program is hidden before it is cut to a line.
+    let hide = |text: &str| scene.scrub(text);
+    match judge_stdio_mcp(&said, &expected, &hide) {
+        // How it ended when its input closed is judged in fixed words (`judge_stdio_end`): with 0 (the good line);
+        // with another code, still running after the wait, or a wait that failed (each a failure of its own word).
+        // Strict since run 50120745509, which showed the good line.
+        Ok(line) => match judge_stdio_end(&ended, disconnect.as_deref()) {
+            Ok(end) => scene.say(&format!("{line}; {end}")),
+            Err(why) => {
+                scene.stop("the-server-did-not-end-well-when-its-input-closed", &format!("{line}; {why}"))
+            }
+        },
+        Err(why) => scene.stop("the-server-did-not-show-what-the-table-says", &why),
+    }
+}
+
+#[test]
+fn doctor_at_medium_names_an_engine_started_as_administrator() {
+    let level = lowered::own_integrity();
+    if !matches!(&level, Ok(rig::Integrity::High)) {
+        println!(
+            "DOCTOR-AT-MEDIUM=unknown this test process does not run at the high level, so the engine it starts is not one that an ordinary process is kept out of ({})",
+            scrub_blind(&format!("{level:?}"))
+        );
+        return;
+    }
+    let scene = Scene::with_engine_at_the_level_of_this_process("DOCTOR-AT-MEDIUM");
+    // The ordinary level: the command line as a person in an ordinary window runs it.
+    let ordinary = scene.cli(&["doctor"]);
+    let (high_code, high, high_err) = run_high(&scene, &["doctor"], Duration::from_secs(60))
+        .unwrap_or_else(|why| scene.stop("doctor-did-not-end-at-the-high-level", &why));
+    assert!(
+        high_code.is_some(),
+        "DOCTOR-AT-MEDIUM=`doctor` at the high level ended without a code: {}",
+        scene.scrub(&high_err)
+    );
+    // `status --json` keeps its word for the state.
+    let (_, status) = scene.tool(&["status", "--json"]);
+    assert!(status["engine"]["state"] == json!("down"), "DOCTOR-AT-MEDIUM={}", scene.show(&status));
+    let hide = |text: &str| scene.scrub(text);
+    match judge_doctor_at_medium(Some(ordinary.exit_code), &ordinary.stdout, &high, &hide) {
+        Ok(line) => scene.say(&line),
+        Err(why) => scene.stop(
+            "doctor-at-the-ordinary-level-did-not-say-what-was-expected",
+            &format!("{why}\n{}", scene.said(&ordinary)),
+        ),
+    }
+}
+
+// ---- the building blocks that the tests above stand on, each one thing
+
+/// What a command line at the ordinary level said was wrong, when it said anything (`last_error` of `status`, which
+/// holds what the store or the settings refused), as a text without a path.
+fn last_error_of(status: &Value) -> Option<String> {
+    status["last_error"].as_str().map(str::to_string)
+}
+
+#[test]
+fn the_store_that_the_elevated_test_made_opens_in_the_command_line_at_medium() {
+    // The store is made by this (elevated) process on folders that were not there; the command line at the ordinary
+    // level opens it (`status` opens the store when the data folder is there, and says what it refused as its last
+    // error). No service runs and no file is written by hand.
+    let scene = Scene::new("STORE-AT-MEDIUM", false);
+    let (code, status) = scene.tool(&["status", "--json"]);
+    assert!(
+        code == 0 && last_error_of(&status).is_none() && status["service"]["running"] == json!(false),
+        "STORE-AT-MEDIUM=the command line at the ordinary level could not use the store that the elevated test made: exit {code}, last error {}, service running {}; {}",
+        scene.scrub(&format!("{:?}", last_error_of(&status))),
+        scene.show(&status["service"]["running"]),
+        store_facts(&scene.dirs)
+    );
+    println!(
+        "STORE-AT-MEDIUM=opened last-error=none config={} data={}",
+        looks_like(&scene.dirs.config),
+        looks_like(&scene.dirs.data)
+    );
+}
+
+#[test]
+fn the_value_that_the_service_made_at_medium_is_read_by_the_elevated_test() {
+    // The service at the ordinary level makes the value file in the folder this process made; this process, elevated,
+    // reads it the way a client does (the folder and the file are judged first: the account's alone, or nothing is
+    // read). The value itself is never shown.
+    let mut scene = Scene::new("VALUE-AT-HIGH", false);
+    scene.serve(false);
+    let _ = scene.pipe_name();
+    let value_file = scene.dirs.data.join(tenawa_store::SERVICE_PIPE_FILE);
+    println!(
+        "VALUE-AT-HIGH=read data={} value-file={}",
+        looks_like(&scene.dirs.data),
+        looks_like(&value_file)
+    );
+}
+
+#[test]
+fn a_setting_that_the_elevated_test_wrote_is_read_by_the_command_line_at_medium() {
+    // The way the test of `engine_start = self` writes it: through the store, from this (elevated) process; read by
+    // the command line at the ordinary level, which would say what it refused as its last error.
+    let scene = Scene::new("SETTINGS-AT-MEDIUM", false);
+    scene.must(
+        "the-setting-could-not-be-written-by-this-elevated-process",
+        scene.store().update_settings(|settings| settings.engine_start = Some(EngineStart::Own)),
+    );
+    let (code, status) = scene.tool(&["status", "--json"]);
+    assert!(
+        code == 0 && last_error_of(&status).is_none() && status["engine"]["engine_start"] == json!("self"),
+        "SETTINGS-AT-MEDIUM=the command line at the ordinary level did not read the setting: exit {code}, last error {}, engine_start {}; {}",
+        scene.scrub(&format!("{:?}", last_error_of(&status))),
+        scene.show(&status["engine"]["engine_start"]),
+        store_facts(&scene.dirs)
+    );
+    println!(
+        "SETTINGS-AT-MEDIUM=read engine_start=self last-error=none file={}",
+        looks_like(&scene.dirs.config.join(SETTINGS_FILE))
+    );
+}

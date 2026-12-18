@@ -1,0 +1,64 @@
+# Built-in agent definition: GitHub Copilot CLI (`copilot`).
+# Options were read from `copilot --help` (GitHub Copilot CLI 1.0.127) on
+# 2026-12-16, from the vendor's own release archive unpacked in a scratch
+# folder, with an empty home and no network.
+# On 2026-12-17 it was started through tenawa in an isolated lab, offline: the
+# vendor's release unpacked in a scratch folder and run under a wrapper that
+# denied the network and the launch of a browser, with an empty home, 14 seconds
+# per run, no model call, no sign-in. So only its first screens were seen, once,
+# signed out. Seen (1.0.127):
+# `copilot --interactive=<prompt>` and `copilot --allow-all --interactive=<prompt>`
+# were accepted (`--interactive=version` printed no version). The first screen
+# of a new folder is "Confirm folder trust" (1. Yes, 2. Yes, and remember this
+# folder for future sessions, 3. No), and while it is open the row says `state:
+# idle` (title "GitHub Copilot"), not `unknown`. After it was answered, signed
+# out, the screen said "Please use /login to sign in to use Copilot" and the
+# input box was empty: the prompt was not on the screen (that session's start
+# is not among the stored files, so whether it had been given one is not
+# proved). Signed in: NOT seen.
+# The format is described in `definitions/example.toml`.
+
+name = "copilot"
+
+# The release archive holds a native executable, and the OS reports the name
+# `copilot`. Installed through npm it is started by a node launcher, so the OS
+# would report `node` and the script says `copilot`: `node` is listed as an
+# interpreter, as for `claude`. Neither way was seen running, and a program that
+# restarts itself under another name or path would not be recognised by what is
+# written here. Recognition goes by the program's name and nothing else, so
+# another vendor's program that is also called `copilot` (known to the reviewer
+# from general knowledge, not verified here) would be recognised as this agent.
+programs = ["copilot"]
+interpreters = ["node"]
+
+command = ["copilot"]
+
+# `-i, --interactive <prompt>`: "Start interactive mode and automatically
+# execute this prompt" (`-p, --prompt` is the non-interactive mode and is not
+# used). The help shows no positional prompt, so the prompt is attached to the
+# option with `=`: it stays one argument whatever it starts with, as for `agy`
+# (`agy.toml`). That the program reads the `=` form so was NOT probed: it was
+# not started. Its help shows the `=` form for other options (`--resume=`,
+# `--name=`, `--session-id=`, `--allow-url=`) and shows this one with a separate
+# argument (`copilot -i "Fix the bug in main.js"`), never as `--interactive=`.
+# A prompt that names one of
+# its subcommands (`app`, `login`, `init`, `config`, `update`, `version`,
+# `workflow`, `sessions`, `memories`, `plugin`, `mcp`, `skill`, `instruction`,
+# `lsp`, `sandbox`, `completion`, `help`) is believed to stay the value of the
+# option, which is also not probed.
+# Seen on 2026-12-17 (1.0.127, signed out): the `=` form was accepted and the
+# program started (`prompt_sent: true`); `--interactive=version` showed the same
+# trust question as any prompt and no version. That it takes the `=` form as the
+# first message was not seen: the trust question, then the /login message,
+# came first. Because the row says `idle` at the trust question, a caller
+# cannot tell that question from a session that waits for a prompt by `state`.
+prompt_args = ["--interactive={prompt}"]
+
+# `--allow-all`: "Enable all permissions (equivalent to --allow-all-tools
+# --allow-all-paths --allow-all-urls)". (`--yolo` is its alias in the help.)
+bypass_args = ["--allow-all"]
+
+# No option that would make the program report its status was found in its
+# help. Seen: `idle` at the trust question (see the top of this file); nothing
+# else, because no run got past the sign-in message.
+status_args = []

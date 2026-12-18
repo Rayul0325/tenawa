@@ -1,0 +1,108 @@
+# Built-in agent definition: Mistral Vibe (`vibe`).
+# Options were read from `vibe --help` and from the help of `vibe mcp`, `config`,
+# `logout` and `update` (Mistral Vibe 3.2.4) on 2026-12-17, from the PyPI wheel
+# `mistral_vibe-3.2.4-cp312-abi3-macosx_11_0_arm64.whl` (its SHA-256 equal to the
+# index's) installed with uv into a scratch virtual environment (CPython 3.12),
+# with an empty home and the network denied while it ran. Also run: `vibe config
+# schema` (it prints the JSON schema of its config file without starting a
+# session) and flags followed by `--version`.
+# On 2026-12-17 it was started through tenawa in an isolated lab (3.2.4, one run
+# per start mode, one Mac): the program under a sandbox with the network denied,
+# an empty home, signed out, no model call, and the sandbox also refused to run
+# `/usr/bin/security`. The program ended within about four seconds each time:
+# a manual run printed "Error: setup/status: [internal_error] [Errno 1]
+# Operation not permitted: '/usr/bin/security'" (the macOS keychain tool: at
+# its start it runs it), and a run named "network allowed" printed the same.
+# So the lab never saw a screen of it, and nothing can be said about what it
+# would show on a computer where that tool may run. Seen: argv `vibe <prompt>`
+# and `vibe --auto-approve <prompt>` (`prompt_sent: true`); the OS reported the
+# program name `vibe-rs` (below the `vibe` of `argv[0]`) with
+# `vibe-app-server` children; the row said `agent: vibe`, `program: vibe-rs`,
+# `state: unknown`, title "Vibe" at the first second and the session was gone
+# from the fourth (`ls`, `overview` and `look` agreed, `my_turn` and `whats_new`
+# said nothing: a session that starts and ends by itself is reported nowhere
+# here, see `docs/tracking/findings.md`). The manual run's output holds
+# `]7501;?` (the code of the status sequence the engine reads, with the value
+# `?`): what that means was not seen, and the lab saw no state from it. Not
+# seen: any screen.
+# The format is described in `definitions/example.toml`.
+
+name = "vibe"
+
+# A Python console script that execs a Rust program: the file `vibe` of the
+# environment is a shell stub that runs `<environment>/bin/python` on itself, and
+# that script (`vibe/cli/launcher.py` of the package, read on 2026-12-17) only
+# `os.execvpe`s the bundled native TUI `vibe/_bin/vibe-rs`, with `argv[0]` kept as
+# the user-facing invocation ("Preserve the user-facing invocation as argv[0]
+# across exec": `vibe` when it is found on the PATH, else the path of the script).
+# So after the first moments the process is NOT Python: the OS reports `vibe-rs`
+# and `argv[0]` says `vibe` (rule 2 of the recognition: the name it was started
+# under), which `programs` covers with `vibe` and `vibe-rs`. For the moments
+# before the exec, and as the first reading of this definition expected, the
+# interpreters are the two of `aider`'s (the OS name of the environment's Python is
+# a versioned `python3.12`, and `argv[0]` is `<environment>/bin/python`, as seen
+# for `aider`). Seen on 2026-12-17: the OS name was `vibe-rs` and the engine's
+# row recognised it (by the name it was started under, as read here). The
+# package installs two more programs, `vibe-acp` and `vibe-app-server`: they are
+# servers for editors and apps, not the interactive session, and are not listed.
+# Recognition goes by file names and nothing else, so another program that is
+# also called `vibe` or `vibe-rs` would be recognised as this agent.
+programs = ["vibe", "vibe-rs"]
+interpreters = ["python3", "python"]
+
+# `vibe [OPTIONS] [INITIAL_PROMPT] [COMMAND]`: "Run the Mistral Vibe interactive CLI".
+command = ["vibe"]
+
+# `[INITIAL_PROMPT]`: "Initial prompt for the interactive session, or the prompt
+# in headless mode". The headless mode is `-p, --prompt` (and `--prompt-file`),
+# "send prompt, output response, exit"; it is not used, so the prompt is the
+# positional argument, as in the help's usage line. Not behind `--`: nothing in
+# the help names that form and it was not probed (a probe could start a session
+# or a model call). Its commands are `mcp`, `config`, `logout`, `help` and
+# `update` ("Check for a Vibe update now ... same as --check-upgrade", which also
+# prompts to install it; `vibe update --help` printed the main help instead of
+# its own). What the program does with a prompt that is exactly one of those
+# words was not probed, so only a prompt of several words whose first word is
+# none of them and does not start with `-` is handed over, and any other is sent
+# with `say` once the agent is ready (the rule of `claude` and `devin`). That a
+# prompt of several words reaches the interactive session as its first message
+# was NOT seen (the program ended before any screen, 2026-12-17).
+prompt_args = ["{prompt}"]
+prompt_at_start = "several_words"
+# No hidden command was found: 125 plausible names were tried with `--help` and only
+# the listed ones answered (a hidden command of its Rust program is NOT ruled out).
+subcommands = ["mcp", "config", "logout", "update", "help"]
+
+# `--auto-approve` (alias `--yolo`): "Approves all tool calls without prompting:
+# a new or resumed session runs in, and saves, the auto-approve policy. Ignored
+# when 'enable_auto_approve' is false". Two things follow from that sentence:
+# the policy is SAVED with the session (a later `--resume` of it stays in
+# auto-approve), and an administrator's config can make the option do nothing
+# while tenawa's result still says `bypass: true`. The start mode `ask` adds
+# nothing: the help says the policy defaults to the `default_approval_policy` of
+# the config, and `vibe config schema` (the program's own output) gives that
+# setting's default as `accept-edits` ("Builtin: ask, accept-edits,
+# smart-approve, auto-approve"), which is not "approve everything"; a person's
+# own config may say otherwise, as for every agent, and tenawa does not read it.
+# `--approval-policy ask` is therefore not added either.
+# Seen on 2026-12-17 (3.2.4): `vibe --auto-approve <prompt>` was accepted as an
+# argument; the program ended at start as without it (see the top), so its
+# effect was NOT seen.
+bypass_args = ["--auto-approve"]
+
+# No option that makes the program report its status was found in its help.
+# Seen on 2026-12-17 (3.2.4): `unknown` for the three seconds it lived.
+status_args = []
+
+# `[history]` and `limits` are left out: the program keeps its sessions under
+# `~/.vibe` (its folder and history file appeared in the scratch home), and no
+# format is named in the help.
+#
+# What a person who starts it should know (from the program's own config schema,
+# not seen running): `enable_telemetry` defaults to true ("Send usage telemetry to
+# Mistral"; a project config or an agent profile can only turn it off) and
+# `enable_update_checks` defaults to true; tenawa adds no option for either and
+# does not change the program's settings. It needs an API key or a sign-in
+# (`vibe --setup`, `vibe logout`) before there is a model. A first start in a
+# folder may ask whether to trust it (`--trust` exists, "for this invocation
+# only"; `vibe config schema` created `~/.vibe/trusted_folders.toml`).

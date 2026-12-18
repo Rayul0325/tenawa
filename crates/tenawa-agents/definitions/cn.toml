@@ -1,0 +1,82 @@
+# Built-in agent definition: Continue CLI (`cn`).
+# Options were read from `cn --help` and from the help of `cn ls`, `checks` and
+# `review` (Continue CLI 1.5.47) on 2026-12-17, from the npm package
+# `@continuedev/cli` installed with `--ignore-scripts` into a scratch folder (the
+# package has no install script: its only lifecycle script is `prepare`, a build
+# step of the source repository), with an empty home and the network denied
+# while it ran. Only `--version`, `--help`, `<subcommand> --help` and flags
+# followed by `--version` were run. Its licence (package.json) is Apache-2.0.
+# On 2026-12-17 it was started for real through tenawa in an isolated lab
+# (1.5.47, one run per start mode, one Mac): the program under a sandbox with the
+# network denied, an empty home, signed out, no model call. Seen: argv `cn
+# <prompt>` and `cn --auto <prompt>` (`prompt_sent: true`; a held prompt of one
+# word was not put on the command line); `node <path>/.bin/cn`, recognised as
+# `agent: cn`, `program: node`; the screen was "To get started, enter your
+# Anthropic API key." with a field for it; the state `unknown` throughout. Not
+# seen: the prompt arriving, any state but `unknown`, the effect of `--auto`.
+# The format is described in `definitions/example.toml`.
+
+name = "cn"
+
+# A node script: the package's `bin` is `cn` -> `dist/cn.js`
+# (`#!/usr/bin/env node`), so what runs is `node` and the script says `cn` when
+# it is started through the link npm makes, or `cn.js` when it is started by the
+# file's own name; both are listed. Seen on 2026-12-17: the link form,
+# `node <path>/node_modules/.bin/cn`.
+#
+# A KNOWN LIMIT of the format: recognition compares file names, and a name of two
+# letters is common. The most specific rule would be "a `cn` script run by
+# `node`", but a name listed in `programs` also matches a program that is itself
+# called `cn` (any native program, or any script started under that name by
+# anything), and a definition cannot ask for the interpreter. The usual launch,
+# `node <path>/cn`, shows the script name `cn` and no longer name, so a narrower
+# list such as `cn.js` alone would lose that launch. So this definition lists
+# `cn` and `cn.js`, and a running program that is called `cn` will be taken for
+# this agent whoever made it. What it still tells apart: a script of another
+# interpreter (a Python or shell script called `cn`) is not taken, and neither
+# is `node` running some other script (`tests/recognize.rs` pins both, and pins
+# that a bare `cn` is taken: the known limit).
+programs = ["cn", "cn.js"]
+interpreters = ["node"]
+
+# `cn [options] [command] [prompt]`: "Starts an interactive session by default,
+# use -p/--print for non-interactive output".
+command = ["cn"]
+
+# The list holds every command the program registers: `ls`, `checks` and `review`
+# are in its help, `serve [prompt]` ("Start an HTTP server with /state and
+# /message endpoints") is registered with `hidden: true` and is NOT in the help:
+# that name comes from the package's `dist/index.js`, read on 2026-12-17, not from
+# the help.
+# `[prompt]`: "Optional prompt to send to the assistant", the positional
+# argument, last. (`--prompt <prompt>` also exists: "Add to the initial user
+# message (can be a file path, hub slug, or string content)"; a value read as a
+# file path or a hub slug would be fetched, so it is not used.) The program reads
+# a first word that names one of its commands as that command (assumed, not
+# probed), so only a prompt of several words whose first word is neither one of
+# them nor starts with `-` is handed over, and any other is sent with `say` once
+# the agent is ready (the rule of `claude` and `devin`). Not behind `--`: it was
+# not probed. That a prompt of several words reaches the session as its first
+# message was NOT seen.
+prompt_args = ["{prompt}"]
+prompt_at_start = "several_words"
+subcommands = ["ls", "checks", "review", "serve", "help"]
+
+# `--auto`: "Start in auto mode (all tools allowed)". It is an option of the
+# interactive start (`--readonly` is "Start in plan mode (read-only tools)").
+# The start mode `ask` adds nothing: the help says nothing of a default beyond
+# those two modes, and `--allow`, `--ask` and `--exclude` ("<tool>", "overriding
+# default policies") are per-tool and are not used.
+bypass_args = ["--auto"]
+
+# No option that makes the program report its status was found in its help.
+# Seen on 2026-12-17 (1.5.47, signed out): `unknown` and nothing else.
+status_args = []
+
+# `[history]` and `limits` are left out: `cn ls` lists its own sessions ("List
+# recent chat sessions and select one to resume") and the help names no format.
+#
+# What a person who starts it should know (from the help, not seen): it needs a
+# sign-in or a config before there is a model (`--config`, `--org`, the hub
+# slugs); even `--version` writes `~/.continue/logs/cn.log`; and `--mcp`,
+# `--model` and `--rule` fetch things from the hub by slug.

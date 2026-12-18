@@ -1,0 +1,62 @@
+# Built-in agent definition: Claude Code.
+# Options were read from `claude --help` (Claude Code 2.1.326).
+# The format is described in `definitions/example.toml`.
+
+name = "claude"
+
+# Claude Code is usually installed as a link named `claude` that points at a
+# file named after its version, so the OS may report the version number as the
+# program name; the name it was started under still says `claude`.
+# Installed through npm it runs under node.
+programs = ["claude"]
+interpreters = ["node"]
+
+command = ["claude"]
+
+# `claude [options] [command] [prompt]`: by its help, after `--` nothing is
+# read as an option. But the program runs
+# its first argument as a subcommand when it is the name of one, also after
+# `--`: `claude -- mcp` prints the help of `claude mcp`, and a prompt that is
+# `update`, `install` or `purge` would be run, not read (seen with Claude Code
+# 2.1.331, signed out and without a network). The program has no option that
+# carries the first prompt and no subcommand that only starts a session, so
+# there is no form in which every prompt stays a prompt.
+prompt_args = ["--", "{prompt}"]
+
+# So only a prompt that cannot be read as a command name is handed over at the
+# start: one of several words. A prompt of one word is held back: the session
+# starts without it (`prompt_sent: false`), and the caller sends it with `say`
+# once the agent is ready. A prompt whose first word starts with `-` is held
+# back as well, also behind the `--` above: that nothing behind `--` is read
+# as an option is what the help says and was not seen, and the same program
+# was seen not to stop at `--` for subcommands.
+# Believed, not proven: a subcommand is found by comparing one whole argument
+# with the names, and an argument that holds whitespace is none of them. Seen
+# on 2026-11-25 (signed out, shut in): `claude -- mcp` ran the subcommand,
+# `claude -- hello-not-a-command` went the way of a prompt. Until that day the
+# definition had this same form for every prompt, and a prompt was seen to
+# reach a real Claude Code through it (`docs/tracking/status.md`; which prompts
+# is not written down). With this rule the real program has not been started.
+prompt_at_start = "several_words"
+
+# A caution on top of that, not something that was seen to be needed: a prompt
+# of several words whose first word is one of these is held back too
+# (`mcp list` was never tried). The names are the program's subcommands and
+# their aliases as its help listed them (Claude Code 2.1.331); a later version
+# may have more, which is why the rule above does not rest on this list.
+subcommands = [
+    "agents", "attach", "auth", "auto-mode", "doctor", "gateway", "import", "install", "logs", "mcp",
+    "plugin", "plugins", "purge", "respawn", "rm", "setup-token", "stop", "kill", "ultrareview", "update",
+    "upgrade", "help",
+]
+
+bypass_args = ["--dangerously-skip-permissions"]
+
+# Claude Code asks the terminal by itself and reports its status: nothing to add.
+status_args = []
+
+limits = "claude"
+
+[history]
+path = "~/.claude/projects"
+format = "claude"

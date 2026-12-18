@@ -1,0 +1,94 @@
+# tenawa
+
+**See and steer your coding agents from the chat app you already use.**
+
+Coding agents such as Claude Code and Codex stop and wait inside a terminal window when they need you. Only that window shows that they stopped, and only there can you answer. With tenawa, a chat app such as ChatGPT, Claude or Grok sees those terminals and types the answer you tell it to, in the chat. Nothing connects until you approve it on your own computer, and you choose whether it may only read or do everything.
+
+![In ChatGPT the person asks "How are my agents doing?", a table of six agents and their state comes back, and the question of the waiting agent is answered in the chat](guide/media/ask-in-chat.gif)
+
+For macOS and Linux · version 0.1.0 · built from source for now · open source, Apache 2.0 · 한국어: [README.ko.md](README.ko.md)
+
+## What you say in the chat
+
+| You say to the chat app | What tenawa does |
+|---|---|
+| "How are my agents doing?" | Shows the state of every terminal (working, waiting for an answer, error, done). With several computers, it shows them all together |
+| "Approve that edit." | Reads the waiting agent's screen and picks the choice you named |
+| "Start one more agent. Have it check the site for broken links." | Starts a new agent in the folder you named and hands it the instruction |
+| "Keep an eye on them and tell me when one needs me." | In a conversation you leave open, the app waits and tells you when an agent starts waiting for an answer |
+
+**A bot can ask first.** A scene that shows a bot which receives the alerts by webhook asking before you do (Grok Bot).
+
+![The bot asks first, "The landing-page agent is asking: what should the new headline of the page lead with?", Speed is chosen, and the agent in the terminal carries on](guide/media/bot-asks-first.gif)
+
+**The same from a voice conversation.** The answers "Speed." and "Yes." go through tenawa into the terminal.
+
+![In a voice conversation the answers "Speed." and "Yes." are given, and the agent in the terminal finishes its edit](guide/media/by-voice.gif)
+
+The three scenes come from the launch film. The text in the terminals is a recording of real Claude Code sessions, the chat screens are redrawn after the real apps, and the waiting is shortened. In the voice scene the sentences were typed during the shoot; a spoken sentence has not been verified yet.
+
+Looking works with a `view` connection; typing an answer or starting an agent works only with a `full` connection. tenawa cannot wake a chat app: a chat app looks only when you ask and while it waits in a conversation you left open. To be told with the conversation closed, have the alerts sent to a webhook (a web address you set to receive them).
+
+Another agent on the same computer can do the same, and so can a command in the terminal (`tenawa <tool name>`). The list is in [guide/tools.md](guide/tools.md).
+
+## You decide what connects
+
+- **Nothing from outside connects before you approve it.** When a chat app asks to connect, the page it opens shows a confirmation number, and the connection exists only after you approve that number on your computer. Anyone who knows the address can ask, but a request without a connection you approved is refused.
+- **You choose how far it may go.** `view` only reads; `full` does everything. There is no default, and you can change it or cut the connection later.
+- **It runs on your computers.** tenawa runs no server of its own and stores nothing but files on that computer.
+
+Three things to know before you start. A `full` connection can run any command on your computer, and tenawa does not look at what a command says. A connected chat app receives the text on your terminal screens (text shaped like a secret is masked, and some is missed). The address you give a chat app is one that a Tailscale or Cloudflare tunnel leads to your computer, and it is on the public internet. The whole list is under [limits](guide/overview.md#limits-to-know-before-you-open-an-outside-address).
+
+## Start
+
+You need the Rust toolchain ([rustup](https://www.rust-lang.org/tools/install)) first. To connect a chat app you also need an account and the program of Tailscale or Cloudflare ([Get an outside address](guide/connect.md#get-an-outside-address)): both are tunnel services that give your computer an `https://` address.
+
+```sh
+git clone https://github.com/Rayul0325/tenawa.git && cd tenawa
+cargo build --release --locked -p tenawa
+cp target/release/tenawa ~/.local/bin/   # any folder on your PATH
+
+tenawa setup     # 1. prepare: asks four things, then lists what it did and how to undo it
+tenawa doctor    # 2. check: says what works and what to fix
+tenawa connect   # 3. connect: shows the address for the chat app, then asks for the number the app shows and how far it may go
+```
+
+1. The four things `tenawa setup` asks: whether this is your first computer, whether to make the address for chat apps, whether to open new terminal windows so that tenawa can see them, and whether an agent a chat app starts should ask for permissions.
+2. Put the address `tenawa connect` shows into the chat app as a custom connector (MCP server). The app opens a page with a number; type that number in the terminal and choose `view` or `full`. Where each app keeps that menu is in [guide/connect.md](guide/connect.md).
+3. Ask the chat app: "How are my agents doing?"
+
+If you only want an agent on the same computer to use it, you need no address and no approval: a program running under your account can reach your terminals anyway. For Claude Code it is one line, `claude mcp add tenawa -- tenawa mcp`.
+
+To let a coding agent install it, give it this sentence as it is.
+
+> Install tenawa on this computer: get the source from `https://github.com/Rayul0325/tenawa`, follow `guide/install.md` in it step by step, and ask me before going on at every point where the guide says the owner decides (the owner is me).
+
+`tenawa uninstall` removes what `tenawa setup` made. Every step is explained in [guide/setup.md](guide/setup.md).
+
+## Where it stands
+
+- It runs on macOS and Linux. On Windows it is built, and part of it has been run on a Windows runner of the check job (not on a person's computer). Built: `tenawa serve` in a window that stays open, and from the command line the tools that only read (`overview`, `look`, `my_turn`, `whats_new`, `history`, `find_conversations`, `engine_functions`) and `hide` and `unhide`, against an engine that a person started in an ordinary window (nothing starts it for them: there is no installer). Over stdio (`tenawa mcp`) it lists only those reading tools, and a tool that is not listed is refused with `unsupported` when it is called by name. When Windows refuses to open the engine's pipe (access denied), `tenawa doctor` says so, and at the ordinary integrity level names the likely cause: an engine that was started in an administrator window. The way out is to stop it and start the engine again from an ordinary window. Run on a Windows runner of the check job (run 50100158028, 2026-12-18), against an engine that the test kit started at the ordinary level and not by a person: `serve` at the ordinary integrity level, `status`, `overview`, `look`, `hide` and `unhide`, the refusal of a changing tool over stdio, the stdio list of seven tools and its `look`, and `doctor` (that one against an engine that the test kit started at the high level). In detail: the real service answered `status` over its pipe, and `overview` and `look` showed a session's `42`; `hide` and `unhide` worked; the pipe was the account's alone; a second `serve` ended well (exit 0), said that a service already runs, and the first went on; a remote client was refused; CTRL+BREAK ended the service; nothing listened on TCP or UDP; `serve` in an elevated window was refused; `tenawa mcp` listed the seven reading tools, `look` showed `42`, and a changing tool called by name was refused with `unsupported` while the screen stayed the same; `doctor` at the ordinary level named an engine started in an administrator window. Not run there: `whats_new`, `history`, `find_conversations`, `engine_functions`, and `my_turn` beyond its answer when no service runs. A second run (run 50113806096, 2026-12-18; the same kind of runner, the engine started by the test kit) also showed: a command line at the high integrity level talked to the service at the ordinary level (`status` said it runs and `overview` listed the session), and `say` and `press` through the command line were refused with `unsupported` while the screen stayed the same (`press` was given the screen token of a `look`). In a third run (run 50120745509, 2026-12-18) the stdio server also ended with 0 when its input closed (in run 50100158028 it had been seen still running 30 s after, which was the fault of the way the test closed its end of the pipe). Everything else answers "not supported on Windows yet" or says it belongs to the outside entrance, which the service of Windows does not have: nothing that changes a session, no setup, removal or auto-start, no outside address, no alerts, no capture, no joining of computers, and tenawa does not start the engine there. A service is refused in an administrator window, and an engine started in one cannot be opened. There is no release, package or install script: a person builds it. The Linux build ran once inside WSL2 on a Windows 11 computer (see [guide/setup.md](guide/setup.md#on-windows-inside-wsl)).
+- It has been used for real on macOS only (three Macs). The real Claude, ChatGPT and Grok Bot apps were connected through a Tailscale address. No app has connected through a Cloudflare address: Claude could not attach through a temporary tunnel, and a tunnel on a domain of one's own has not been tried.
+- On Linux only the automatic tests have run, an install, setup and removal on the one-time test computers GitHub lends, and, once, install, setup, a first session and removal inside WSL2 on one Windows 11 computer.
+- Claude Code, Codex, Antigravity CLI and Grok Build report their own state (working, waiting, done). OpenCode and Cursor's terminal agent can be started and instructed but report no state (OpenCode does with a plugin). Devin CLI, Gemini CLI, Qwen Code, Kiro CLI, GitHub Copilot CLI, Goose, Amp and Aider are started and instructed from options read in their help, and each was started once on 2026-12-17 in a test lab. Cline CLI, Crush, Droid, Kilo Code CLI, Mistral Vibe, Augment CLI, Continue CLI and pi are added the same way from their help and were not started for real. Devin CLI reported its own state there, and so did Qwen Code 0.30.3 (its 0.22.0 and Gemini CLI did not). The others were seen only up to a first question (trust, sign-in or consent) because they were signed out, so nothing is claimed about their state or about what they do with a prompt. Several of these programs ask such a question before they take the first prompt.
+
+What has been tried and what has not, by date, is in [guide/tried.md](guide/tried.md).
+
+## Documents
+
+| Document | What is in it |
+|---|---|
+| [guide/overview.md](guide/overview.md) | What it can do, its parts, its limits |
+| [guide/setup.md](guide/setup.md) | Installing, what `tenawa setup` asks, checking, removing |
+| [guide/connect.md](guide/connect.md) | Connecting chat apps, agents, keys, alert targets and a second computer |
+| [guide/security.md](guide/security.md) | What is protected and what is not |
+| [guide/tried.md](guide/tried.md) | What has been tried for real, and what has not |
+| [guide/tools.md](guide/tools.md) | Reference: tools, error codes, commands, settings, files |
+| [guide/install.md](guide/install.md) · [guide/agent-guide.md](guide/agent-guide.md) | Pages written for agents: when asked to install tenawa, and when using it |
+| [CHANGELOG.md](CHANGELOG.md) | What changed in each version |
+
+## Contributing and license
+
+How to build, check and propose a change is in [CONTRIBUTING.md](CONTRIBUTING.md); how to report a vulnerability in private is in [SECURITY.md](SECURITY.md).
+
+Apache 2.0 ([LICENSE](LICENSE)). The licenses of the packages tenawa uses are in [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).

@@ -1,0 +1,87 @@
+# Built-in agent definition: Devin CLI (`devin`).
+# Options were read from `devin --help` (devin 3000.16.16 (37875ab7ce1e)) on
+# 2026-12-16. On 2026-12-17 the program was started for real, once, through
+# tenawa in an isolated lab, signed in with a copy of one credential file, with
+# short prompts on a model its own list calls "Free" (3 model turns): first as
+# 3000.16.16, then as 3000.17.20, which the program had installed into the lab
+# copy by itself between the first and the second start. What that showed is
+# written next to each key below. Each statement is one run on one Mac and no
+# more than that.
+# The format is described in `definitions/example.toml`.
+
+name = "devin"
+
+# A native program (a Mach-O executable): the OS reports the name `devin`.
+# Seen on 2026-12-17 (3000.16.16): the row said `agent: devin`, `program:
+# devin` from the first second, and a second process, `devin acp
+# --process-model=in-process`, ran below it.
+programs = ["devin"]
+
+command = ["devin"]
+
+# `devin [OPTIONS] [PATH]... [-- <PROMPT>...] [COMMAND]`: a positional
+# argument WITHOUT `--` is a PATH ("Open Devin Desktop on the given path(s)"),
+# and the help says "use -- before the prompt". So the marker is required.
+# Whether a first argument after `--` that is the name of a subcommand is run
+# as that subcommand was NOT probed: a probe could start a paid session on a
+# computer where the program is signed in.
+# Seen on 2026-12-17 (3000.16.16): `devin -- <prompt of several words>` handed
+# the prompt over (`prompt_sent: true`): it showed as the first message and the
+# work began once the trust question below was answered.
+prompt_args = ["--", "{prompt}"]
+
+# Which is why only a prompt that cannot be read as a command name is handed
+# over at the start: one of several words (the rule of `claude`, see
+# `claude.toml`). A prompt of one word is held back: the session starts
+# without it (`prompt_sent: false`), and the caller sends it with `say` once
+# the agent is ready. A prompt whose first word starts with `-` is held back
+# as well. That a prompt of several words is read as a prompt is believed (an
+# argument that holds whitespace is the name of no command), not seen.
+prompt_at_start = "several_words"
+
+# A caution on top of that: a prompt of several words whose first word is one
+# of these is held back too. The names are every command and alias of
+# `devin --help` (3000.16.16); a later version may have more, which is why
+# the rule above does not rest on this list.
+subcommands = [
+    "auth", "mcp", "models", "doctor", "rules", "skills", "plugins", "cloud", "desktop", "list", "ls", "rm",
+    "ssh", "forward", "update", "version", "completion", "migrate", "sandbox", "setup", "uninstall", "acp",
+    "daemon", "help",
+]
+
+# `--permission-mode <PERMISSION_MODE>`: "dangerous" auto-approves all tools,
+# by the help. "autonomous" requires `--sandbox` and is not used. The help also
+# shows `[env: DEVIN_PERMISSION_MODE=...]`: the program reads its permission
+# mode from that environment variable (and from `permission_mode` of its config
+# file) as well. So in the start mode `ask` tenawa adds no option and the
+# agent's own settings and environment decide, this variable among them, as for
+# every agent; what it holds is not written here. (The value that the saved
+# help text shows for it is the value of the environment that text was read in,
+# not a default of the program.)
+# Seen on 2026-12-17 (3000.17.20): with this option the status bar said
+# "bypass", the file was written with no permission question, and the row never
+# said `blocked`. Without it (3000.16.16, start mode `ask`) the same prompt made
+# the program ask "Allow Write(<folder>)" with the choices "Accept edits mode",
+# "Bypass mode" and "Deny"; the row said `blocked` with `wait_kind: permission`.
+bypass_args = ["--permission-mode", "dangerous"]
+
+# The program reports its own status; no option is needed and none was found
+# in its help. Seen on 2026-12-17 (3000.16.16, start mode `ask`, one prompt
+# that needed one permission): `unknown` at the start, `idle`, `working`
+# (`msg: "Thinking"`), `blocked` with `wait_kind: permission` (`msg` named the
+# write), `working`, `done` (`msg: "Devin finished"`). Its executable holds the
+# string `]7501;` (the sequence the engine reads); the behaviour above is what
+# was seen. In 3000.17.20 `unknown`, `idle`, `working`, `done` were seen
+# (bypass). `error` was not seen.
+#
+# Every first start in a new folder stops at a question before anything else:
+# "Do you trust the authors of this directory?" (1 Yes, trust / 2 No, exit),
+# also with `--permission-mode dangerous`. The row stays `unknown` while it is
+# open: it is in no `my_turn` answer and makes no alert, and a prompt handed
+# over at the start waits behind it. In these runs it was answered from
+# outside with `press` and the row then went `idle`. A new home also printed a
+# one-time "You're all set" banner above it.
+#
+# The program updates itself: the lab copy went from 3000.16.16 to 3000.17.20
+# between two starts. What is written here holds for the versions named.
+status_args = []

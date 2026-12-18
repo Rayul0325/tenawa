@@ -1,0 +1,66 @@
+# Built-in agent definition: Aider (`aider`).
+# Options were read from `aider --help` (aider 0.86.2) on 2026-12-16, from the
+# PyPI package `aider-chat` installed into a scratch virtual environment, with
+# an empty home and no network.
+# On 2026-12-17 it was started through tenawa in an isolated lab, offline: the
+# vendor's release unpacked in a scratch folder and run under a wrapper that
+# denied the network and the launch of a browser, with an empty home, 14 seconds
+# per run, no model call, no sign-in. So only its first screens were seen, once,
+# signed out. Seen (0.86.2):
+# argv `<environment>/bin/python <environment>/bin/aider` (`prompt_sent:
+# false`, as defined), the row said `agent: aider`, `program: python3.12`,
+# `state: unknown`, and the screen was a failed version check (no network) and
+# then "No git repo found, create one to track aider's changes (recommended)?
+# (Y)es/(N)o [Yes]:". Nothing past that, and no state but `unknown`, was seen.
+# The format is described in `definitions/example.toml`.
+
+name = "aider"
+
+# A Python console script: the file `aider` of the environment is started by
+# the environment's Python, so the OS reports the interpreter (`python3`,
+# `python`, or what the platform calls it) and the script it runs says `aider`.
+# The interpreters are the two of `definitions/example.toml`.
+# Seen on 2026-12-17 (0.86.2, a virtual environment made with Python 3.12): the
+# OS reported the program name `python3.12`, which is in no list here, and the
+# row still said `agent: aider`. It works by the second way of the rule, not
+# by chance: the engine's `argv[0]` was `<environment>/bin/python` (the name the
+# script's first line starts the Python under), and its file name `python` is
+# listed (`AgentSet::agent_for`, rule 3: the interpreter is known by the name
+# the OS reports or by the name it was started under). A Python started
+# under a versioned name in `argv[0]` as well (`python3.12 <path>/aider`) is
+# still not recognized (not seen, read from the rule); `tests/recognize.rs` pins
+# the shape that was seen.
+programs = ["aider"]
+interpreters = ["python3", "python"]
+
+command = ["aider"]
+
+# No prompt is put on the command line. The only option its help shows that
+# carries a first message is `-m, --message COMMAND` ("Specify a single message
+# to send the LLM, process reply then exit (disables chat mode)"), and
+# `--message-file` is the same from a file. Both end the program after one
+# reply, so no option starts the interactive chat with a prompt. (The one
+# positional argument is `FILE`, "files to edit with an LLM", not a prompt.) So
+# the agent is started as plain `aider`, without the prompt
+# (`prompt_sent: false`), and the caller sends the prompt afterwards with
+# `say`, once the session is ready.
+prompt_args = []
+
+# `--yes-always`: "Always say yes to every confirmation".
+# Seen on 2026-12-17 (0.86.2, signed out, with no model and no key): this is NOT
+# a quiet bypass. Started by tenawa with it (start mode `bypass`), the session
+# was gone within seconds in the lab (no row, no screen). Run by hand under a
+# terminal with the same option it answered "Yes" to the git question and
+# created a git repository in the folder (and a `.gitignore` line), then said
+# "No LLM model was specified and no API keys were provided", looked for a free
+# port for an OpenRouter browser sign-in, tried to open a browser four times
+# (the lab denied it) and ended. Without the option it stayed at the git
+# question, alive and `unknown`. With a model and a key, or with the folder
+# already a git repository, the run would differ; that was not seen. So where
+# the program is signed out, `bypass` is not a way to get a quiet run and
+# makes a git repository: look at the screen.
+bypass_args = ["--yes-always"]
+
+# No option that would make the program report its status was found in its
+# help; the one run showed `unknown` (at the git question).
+status_args = []

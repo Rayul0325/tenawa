@@ -1,0 +1,103 @@
+# Built-in agent definition: Augment CLI (`auggie`).
+# Options were read from `auggie --help` and from the help of `auggie auth`,
+# `session`, `mcp` and `command` (Augment CLI 1.3.0) on 2026-12-17, from the npm
+# package `@augmentcode/auggie` installed with `--ignore-scripts` into a scratch
+# folder (the package has no install script), with an empty home and the
+# network denied while it ran. Only `--version`, `--help`, `<subcommand> --help`
+# and flags followed by `--version` were run.
+# On 2026-12-17 it was started for real through tenawa in an isolated lab
+# (1.3.0, one run per start mode, one Mac): the program under a sandbox with the
+# network denied, an empty home, signed out, no model call. Seen: argv `auggie
+# <prompt>` (`prompt_sent: true`; a held prompt of one word was not put on the
+# command line); `node <path>/.bin/auggie`, recognised as `agent: auggie`,
+# `program: node`; the first screen of a new folder is a trust question ("Do you
+# trust this folder?": MCP servers, extensions and hooks can run code), whose
+# selection marker STANDS ON "Cancel" (the other row is "Trust and continue";
+# the hint reads "enter select"), so a bare Enter is expected to cancel (not
+# pressed); then "Login to continue" (Enter opens the browser;
+# it was not pressed); the state was `unknown` throughout. Not seen: the prompt
+# arriving, any state but `unknown`.
+# The format is described in `definitions/example.toml`.
+#
+# Its licence (the package's `LICENSE.md`) is proprietary: it permits using the
+# CLI to reach Augment's subscription services, forbids redistributing it and
+# embedding it in commercially sold software, and says that "internal scripting
+# and automation are permitted". tenawa starts the program a person installed
+# from Augment's own npm package and ships none of it; this is a description of
+# what the file says, not legal advice.
+
+name = "auggie"
+
+# A node script: the package's `bin` is `auggie` -> `auggie-v2.mjs`
+# (`#!/usr/bin/env node`), so what runs is `node` and the script says `auggie`
+# when it is started through the link npm makes, or `auggie-v2.mjs` when it is
+# started by the file's own name; both are listed. Seen on 2026-12-17: the
+# link form, `node <path>/node_modules/.bin/auggie`. Recognition goes by file names and nothing else, so another
+# program that is also called `auggie` would be recognised as this agent.
+programs = ["auggie", "auggie-v2.mjs"]
+interpreters = ["node"]
+
+# `auggie [options] [@files...] [messages...]`; "Interactive mode".
+command = ["auggie"]
+
+# The help's own example: `auggie "List all .ts files in src/"` is "Interactive
+# mode with initial prompt"; `-p, --print` is the non-interactive one and is not
+# used. The prompt is the last argument. Not behind `--`: the help names that
+# form only for `auggie command`, not for this command, and it was not probed.
+# The program reads a first word that names one of its commands as that command
+# (assumed, not probed: `update`, `upgrade` and `install` change what is
+# installed), so only a prompt of several words whose first word is no command
+# name and does not start with `-` is handed over, and any other is sent with
+# `say` once the agent is ready (the rule of `claude` and `devin`). `login` and
+# `logout` are not in the help (it lists `auth login`; the program answers them with
+# "Use `auggie auth login`" and exits), and `cosmos` (an alias of `cloud`), `plugin`
+# ("plugin marketplace add"), `models` (an alias of `model`) and
+# `git-credential-helper` (an internal word, found anywhere among the arguments) are
+# commands of the program that its help does not list: those names come from the
+# dispatch code in the bundled `auggie-v2.mjs`, read on 2026-12-17, not from the
+# help. That code was read as far as its calls could be followed; HIDDEN COMMANDS
+# ARE NOT RULED OUT.
+#
+# A KNOWN GAP the format cannot close: by its help a message may be preceded by
+# `@files`, "Include files in initial message: auggie @prompt.md @image.png ...".
+# A prompt whose first character is `@` could therefore be read as a file
+# reference; `prompt_at_start` holds back only a first word that starts with `-`
+# or names a command, not one that starts with `@`. What the program does with
+# such a prompt was not probed.
+prompt_args = ["{prompt}"]
+prompt_at_start = "several_words"
+subcommands = [
+    "install", "remove", "uninstall", "update", "upgrade", "list", "config", "command", "commands", "cloud", "daemon",
+    "session", "mcp", "auth", "token", "tokens", "model", "login", "help", "logout", "cosmos", "plugin", "models",
+    "git-credential-helper",
+]
+
+# No option for the start mode `bypass`: the help names no option that approves
+# all tool calls. It has `--permission <rule>` ("Tool-permission rule in
+# 'tool-name:policy' format ... e.g. git:deny ...; most-restrictive-wins with
+# settings.json toolPermissions"), per-tool rules that cannot say "everything",
+# and `--no-tools`/`--tools`, which change which tools exist. So the start mode
+# `bypass` starts the agent as `ask` does and the result says `bypass: false`
+# (seen on 2026-12-17: it did).
+# The start mode `ask` adds nothing either: the help does not say what the
+# program's default is, and nothing here makes it approve everything.
+bypass_args = []
+
+# No option that makes the program report its status was found in its help.
+# Seen on 2026-12-17 (1.3.0, signed out): `unknown` from the second second on, at
+# the trust question and at the login screen; nothing else.
+status_args = []
+
+# `[history]` and `limits` are left out: the program keeps sessions of its own
+# (`auggie session list`, `--session-dir`, files under `~/.augment/sessions-v2`
+# by its own example), and no format is named in the help.
+#
+# What a person who starts it should know (from the help, not seen): it needs
+# `auggie auth login` before there is a model, and a subscription; the first
+# start in a workspace is expected to ask whether it may index it
+# (`--allow-indexing` "skip[s] the confirmation prompt"), a question that holds
+# a prompt handed over at the start; its OpenTelemetry export is off unless
+# `--enable-otel` is given ("telemetry is off by default"); `--cloud` streams a
+# session to Augment's web UI, and `auggie upgrade`/`update` change what is
+# installed; even `--version` creates `~/.augment/auth.json` (an empty object in
+# a new home).

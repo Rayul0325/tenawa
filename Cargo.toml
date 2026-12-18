@@ -1,0 +1,41 @@
+[workspace]
+resolver = "3"
+members = ["crates/*", "xtask"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.90"
+license = "Apache-2.0"
+repository = "https://github.com/Rayul0325/tenawa"
+authors = ["Rayul"]
+readme = "README.md"
+keywords = ["mcp", "terminal", "agent", "cli", "session"]
+categories = ["development-tools"]
+# The instructions for working agents are not part of a package (they are not in the public repository either).
+exclude = ["AGENTS.md"]
+
+# The shipped program: built once per release, started many times. Size and
+# startup come before build time.
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+strip = "symbols"
+debug = false
+# Panics must keep unwinding: the tool dispatcher catches a tool's panic and
+# answers with an `internal` error instead of taking the service down.
+panic = "unwind"
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+dbg_macro = "deny"
+print_stdout = "deny"
+print_stderr = "deny"

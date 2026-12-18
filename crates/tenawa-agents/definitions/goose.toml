@@ -1,0 +1,48 @@
+# Built-in agent definition: Goose (`goose`).
+# Options were read from `goose --help`, `goose run --help` and
+# `goose session --help` (goose 1.63.0) on 2026-12-16, from the vendor's own
+# release archive unpacked in a scratch folder, with an empty home and no
+# network.
+# On 2026-12-17 it was started through tenawa in an isolated lab, offline: the
+# vendor's release unpacked in a scratch folder and run under a wrapper that
+# denied the network and the launch of a browser, with an empty home, 14 seconds
+# per run, no model call, no sign-in. So only its first screens were seen, once,
+# signed out. Seen (1.63.0):
+# argv `goose session` (`prompt_sent: false`, as defined), the row said `agent:
+# goose`, `program: goose`, `state: unknown`, and the screen was a question
+# before anything else: "Share anonymous usage data to help improve goose?"
+# (Yes / No). Nothing past it, and no state but `unknown`, was seen.
+# The format is described in `definitions/example.toml`.
+
+name = "goose"
+
+# A native executable: the OS reports the name `goose`. Recognition goes by that
+# name and nothing else, so another program that is also called `goose` (the
+# reviewer knew one, a database-migration tool, from general knowledge; not
+# verified here) would be recognised as this agent.
+programs = ["goose"]
+
+# `goose session`: "Start or resume interactive chat sessions" (alias `s`).
+command = ["goose", "session"]
+
+# No prompt is put on the command line. The help of `goose session` has no
+# option and no argument that carries a first prompt. The only way it shows to
+# hand over a text is `goose run --interactive --text <TEXT>` ("Continue in
+# interactive mode after processing initial input"), a different command that
+# NEEDS a text (or a recipe or an instruction file) to start at all. One
+# `command` cannot be `goose session` for a start without a prompt and
+# `goose run ...` for a start with one, so the agent is always started as
+# `goose session`, without the prompt (`prompt_sent: false`), and the caller
+# sends the prompt afterwards with `say`, once the session is ready.
+prompt_args = []
+
+# The help shows no option that turns permission questions off. By the
+# program's documentation the permission mode is a setting of the program, and
+# tenawa does not read or change the settings of an agent. So the list is
+# empty: in the start mode `bypass` tenawa adds nothing, the session starts as
+# in `ask`, and the result says `bypass: false`.
+bypass_args = []
+
+# No option that would make the program report its status was found in its
+# help, and the one run showed `unknown` (at the consent question).
+status_args = []

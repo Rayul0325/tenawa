@@ -1,0 +1,65 @@
+# Built-in agent definition: Cursor's terminal agent (`cursor-agent`).
+# Options were read from `cursor-agent --help` (2026.10.19-6bbf2c4).
+# The format is described in `definitions/example.toml`.
+
+name = "cursor-agent"
+
+# The installed `cursor-agent` is a launcher script that runs the agent under
+# its own `node` and keeps the name it was started under, so the OS reports
+# `node` and the name it was started under says `cursor-agent`.
+programs = ["cursor-agent"]
+
+command = ["cursor-agent"]
+
+# `agent [options] [command] [prompt...]` runs its first argument as a
+# subcommand when it is the name of one, also after `--` (`cursor-agent --
+# status` answered "Not logged in", `cursor-agent -- help` printed the help).
+# Its subcommand `agent [prompt...]` starts the same agent, takes the options
+# given before it, and has no subcommands of its own: behind `agent --` every
+# word stayed a prompt, also one that names a subcommand or starts with `-`
+# (seen with 2026.10.19, signed out and without a network).
+# One condition where that did not hold, seen by an independent review on
+# 2026-11-25 (2026.10.19, signed out, no network, an empty scratch home):
+# with `CURSOR_CLI=1` in the environment `cursor-agent agent -- status`
+# answered "Not logged in" and `cursor-agent agent -- help` printed the help,
+# so both ran as subcommands; without the variable the same `status` line
+# answered "Error: Authentication required…" (the path of a prompt). Read in
+# the program's code, not probed: it then drops an `agent` that stands right
+# after its own name, which is where this definition puts it when there is
+# no bypass option and no extra argument. Who sets the variable is not known.
+prompt_args = ["agent", "--", "{prompt}"]
+
+# So the rule of `claude` is used here, and it does not depend on the
+# environment: only a prompt of several words is put on the command line. A
+# prompt of one word is never on it, with or without that variable (the
+# program then has nothing to run as a subcommand), and the caller sends it
+# with `say` once the agent is ready (a typed line was seen to start a turn
+# of this agent, 2026-11-25). A prompt whose first word starts with `-` is
+# held back as well.
+# Believed, not proven for this program: a subcommand is found by comparing
+# one whole argument with the names, and an argument that holds whitespace is
+# none of them. Seen only for one word and for the first-argument position
+# (above); an argument of several words was never given to this program, with
+# or without the variable. With this rule the real program has not been
+# started.
+prompt_at_start = "several_words"
+
+# A caution on top of that, not something that was seen to be needed: a prompt
+# of several words whose first word is one of these is held back too. The
+# names are the program's subcommands and aliases as its help and its script
+# listed them (2026.10.19, with the hidden ones its script registers); `agent`
+# is not among them, because behind `agent --` it is a prompt word like any
+# other. A later version may have more names, which is why the rule above does
+# not rest on this list.
+subcommands = [
+    "persist", "install-shell-integration", "uninstall-shell-integration", "login", "logout", "mcp", "plugin",
+    "worker", "status", "whoami", "models", "team", "bedrock", "about", "update", "upgrade", "install", "acp",
+    "create-chat", "generate-rule", "rule", "ls", "resume", "opus", "sonnet", "gpt5", "gpt-5", "help",
+]
+
+# "Force allow commands unless explicitly denied".
+bypass_args = ["--force"]
+
+# The agent has no option that makes it report its status to the terminal, and
+# it reports none by itself.
+status_args = []

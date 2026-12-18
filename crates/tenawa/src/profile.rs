@@ -1,0 +1,55 @@
+//! The shape of a service (decision 0102): what it brings up.
+//!
+//! The body of the service ([`crate::service_body`]) is the same on every operating system and
+//! takes a [`Profile`]. [`Profile::Full`] is what Unix serves: every tool, the alerts, the
+//! meeting of the bridges, the line between computers, the outside entrance. [`Profile::LocalReadOnly`]
+//! is the service of a computer that serves only itself and only reads:
+//!
+//! - it brings up the store, the lock, the signals, the three jobs of the upkeep (`sessions`,
+//!   `retention`, `engine`) and the four operations `call`, `hide`, `unhide` and `status`;
+//! - the dispatcher lets only the reading tools through (the Windows table of `tenawa-core`);
+//! - it does not bring up real senders (alerts), the meeting and its operations, the line to
+//!   other computers (the hub is empty: it opens, starts and writes nothing), the outside
+//!   entrance and its operations, `leave`;
+//! - the one engine handle sits behind a fence of six methods ([`tenawa_engine::ReadOnlyEngine`],
+//!   put on by [`crate::assemble::assemble_local`]);
+//! - no holder of a captured window is ever judged gone, so no session is ended on that account;
+//! - the engine is never started by it.
+//!
+//! `tenawa serve` on Windows chooses [`Profile::LocalReadOnly`] (`service_windows.rs`); Unix passes
+//! [`Profile::Full`]. Tests construct both.
+
+use tenawa_capture::Holder;
+
+/// What a service brings up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Profile {
+    /// Everything: what Unix serves.
+    Full,
+    /// This computer, read only.
+    LocalReadOnly,
+}
+
+impl Profile {
+    /// Whether a computer that is joined to a main computer is served. (Not by a service
+    /// that serves only itself: it would serve it as another computer than it is.)
+    pub fn serves_a_joined_computer(self) -> bool {
+        matches!(self, Profile::Full)
+    }
+
+    /// Whether the service may start a stopped engine (when the settings say it is its part).
+    pub fn may_start_the_engine(self) -> bool {
+        matches!(self, Profile::Full)
+    }
+
+    /// Whether the holder of a captured window is still there. The full shape asks the
+    /// operating system; the read-only shape never says a holder is gone, so that the session
+    /// rounds end no session and remove no record on that account (and the check that is a
+    /// placeholder on Windows is never asked).
+    pub fn holder_alive(self, holder: &Holder) -> bool {
+        match self {
+            Profile::Full => holder.is_alive(),
+            Profile::LocalReadOnly => true,
+        }
+    }
+}

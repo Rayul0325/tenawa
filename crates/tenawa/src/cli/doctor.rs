@@ -1,0 +1,943 @@
+//! `tenawa doctor`: what works, what has to be fixed and how, and what is
+//! undecided or cannot be known from this computer.
+//!
+//! It measures nothing of its own. It reads what `tenawa status` gathers
+//! ([`status::collect`]: the engine, the service, the role, the outside
+//! address, the start mode, the joined computers, the main computer, the
+//! last error), the list of connections, and from the call history the
+//! most recent `start_session` line (how it ended and when). It starts no
+//! program, opens no terminal and asks nobody outside this computer; with
+//! the service down it answers as `status` does.
+//!
+//! # The three states
+//!
+//! Every check is in one of three states, and one rule says which:
+//!
+//! - `ok`: what the check is about works.
+//! - `fix`: only when the code itself knows that something is broken: the
+//!   engine is not running or too old, the service is not running, a joined
+//!   computer is not connected, the main computer is not reached from a
+//!   joined one. A `fix` check carries one line that says how to fix it.
+//! - `unknown`: what is undecided (no outside address yet, no start mode
+//!   chosen) or what this computer cannot know (whether an agent can be
+//!   started: the history says only that the last `start_session` call
+//!   failed, with its error code, not which agent or why; an outside
+//!   address on a port some chat apps do not take; a last error the
+//!   service recorded). It never makes the exit code 1.
+//!
+//! The exit code is `1` when at least one check is `fix`, else `0`. The
+//! last line, `Next:`, says how many things there are to fix or, when
+//! there is none, the one step that follows from the state.
+//!
+//! The outside address line may carry one more sentence: when a request
+//! last came in by the address's host name since the service started (the
+//! service remembers that time, in memory, and nothing else of the
+//! request), or that none has. It is only text: the line's state and the
+//! exit code are the same without it, and it is absent when there is no
+//! usable outside address or no service to say it.
+//!
+//! It shows no session: no names, no folders, no screen text. A
+//! `start_session` line that is about a hidden session, or one that ended
+//! hidden, is not counted at all, so what it says cannot be told from
+//! outside what hides it. Of a secret nothing is shown.
+//!
+//! `--json` prints one object: `{checks: [{check, state, text, fix?}],
+//! connections: [{name, kind, level, last_used_at}], to_fix, next}`. The
+//! words in it are in the language of the settings, and a time in a
+//! sentence is in UTC (RFC 3339), as every time in JSON is.
+
+use super::local_time::local_time;
+use super::setup::how_to;
+use super::status::{self, EngineState, OutsideRequest, Status, collect, service_start_hint};
+use super::{App, CommandSpec, EXIT_FAILED, EXIT_OK, Out};
+use crate::lang::{Lang, Words, display_width, padded};
+use crate::process::LocalZone;
+use crate::remote::address::outside_parts;
+use crate::upkeep::UPGRADE_HINT;
+use clap::{Arg, ArgAction, ArgMatches};
+use serde_json::{Value, json};
+use tenawa_core::ErrorCode;
+use tenawa_engine::EngineStart;
+use tenawa_store::chrono::{DateTime, SecondsFormat, Utc};
+use tenawa_store::{Connection, ConnectionKind, HistoryEntry, HistoryQuery, Settings, Store};
+use tenawa_tools::HiddenSessions;
+
+pub fn command() -> CommandSpec {
+    CommandSpec {
+        name: "doctor",
+        about: Words::new(
+            "Check what works here, what has to be fixed and how, and what is not decided",
+            "무엇이 되는지, 무엇을 어떻게 고쳐야 하는지, 무엇이 정해지지 않았는지 점검합니다",
+        ),
+        hidden: false,
+        args: |command, lang: Lang| {
+            command.arg(
+                Arg::new("json").long("json").action(ArgAction::SetTrue).help(
+                    lang.pick("Print JSON instead of text", "글 대신 JSON 으로 출력합니다").to_string(),
+                ),
+            )
+        },
+        run,
+    }
+}
+
+fn run(app: &App<'_>, matches: &ArgMatches, out: &mut Out<'_>) -> u8 {
+    let facts = Facts { status: collect(app), start: last_start(app) };
+    let port = app
+        .settings
+        .as_ref()
+        .map_or_else(|_| Settings::default().remote.port, |settings| settings.remote.port);
+    if matches.get_flag("json") {
+        let report = report(&facts, port, app.lang, None);
+        out.json(&report.as_json());
+        report.exit_code()
+    } else {
+        let report = report(&facts, port, app.lang, Some(app.process.local_zone));
+        out.write(&report.as_text(app.lang));
+        report.exit_code()
+    }
+}
+
+/// What was last done to start an agent, as the call history says.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Start {
+    /// No `start_session` call that may be counted is in the history: it
+    /// holds none, or only calls aimed at other computers, or only calls
+    /// about hidden sessions (one sentence for the three, so that it is true
+    /// in each and says nothing about what is hidden).
+    Never,
+    /// The most recent `start_session` call that may be counted: whether
+    /// it succeeded, its error code if it has one, and when.
+    Seen { ok: bool, error: Option<ErrorCode>, at: DateTime<Utc> },
+    /// The history, or what hides lines of it, could not be read.
+    Unreadable(String),
+}
+
+/// What the checks are made from.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Facts {
+    pub status: Status,
+    pub start: Start,
+}
+
+/// The most recent `start_session` line of the call history that doctor
+/// may count: aimed at this computer, and not about a hidden session. Nothing
+/// is created for a look, and what cannot be read is not guessed. A line of
+/// the history that is not a valid line is skipped, as everywhere the
+/// history is read.
+fn last_start(app: &App<'_>) -> Start {
+    if !app.dirs.data.is_dir() {
+        return Start::Never;
+    }
+    let unreadable = |error: &dyn std::fmt::Display| Start::Unreadable(error.to_string());
+    let store = match Store::open(&app.dirs) {
+        Ok(store) => store,
+        Err(error) => return unreadable(&error),
+    };
+    let query = HistoryQuery {
+        since: None,
+        limit: usize::MAX,
+        tool: Some("start_session".to_string()),
+        caller: None,
+    };
+    let lines = match store.history(&query) {
+        Ok(lines) => lines,
+        Err(error) => return unreadable(&error),
+    };
+    // Without the marks nobody can tell which line is about a hidden session.
+    let hidden = match store.hidden_now() {
+        Ok(hidden) => hidden,
+        Err(error) => return unreadable(&error),
+    };
+    let host = app
+        .settings
+        .as_ref()
+        .ok()
+        .and_then(|settings| settings.host.clone())
+        .unwrap_or_else(|| app.process.short_host());
+    let mut sight = HiddenSessions::new();
+    sight.add_now(&host, hidden);
+    // One rule: the check is about starts on this computer. A line aimed at
+    // another computer is not counted, with a session name or without
+    // (whether a session of another computer is hidden is that computer's to
+    // say, and nobody here can read it). A line about a hidden session of
+    // this computer, or one that ended hidden, is not counted either.
+    let here =
+        |line: &HistoryEntry| line.host.as_deref().is_none_or(|aimed| aimed.eq_ignore_ascii_case(&host));
+    match lines.into_iter().filter(here).find(|line| !sight.hides_line(line)) {
+        Some(HistoryEntry { at, error, ok, .. }) => Start::Seen { ok, error, at },
+        None => Start::Never,
+    }
+}
+
+/// How sure a check is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum State {
+    Ok,
+    Fix,
+    Unknown,
+}
+
+impl State {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            State::Ok => "ok",
+            State::Fix => "fix",
+            State::Unknown => "unknown",
+        }
+    }
+
+    /// The mark in front of a line of text.
+    fn mark(self) -> &'static str {
+        match self {
+            State::Ok => "✔",
+            State::Fix => "✘",
+            State::Unknown => "?",
+        }
+    }
+}
+
+/// One check: its id, its state, what it found, and, for a `fix`, how to
+/// fix it (for the others, what to know or do about it, when there is
+/// something).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Check {
+    pub id: &'static str,
+    label: &'static str,
+    pub state: State,
+    pub text: String,
+    /// How to fix it: only a `fix` check has one.
+    pub fix: Option<String>,
+    /// More to know or do about an `ok` or `unknown` check.
+    note: Option<String>,
+}
+
+impl Check {
+    fn ok(id: &'static str, label: &'static str, text: impl Into<String>) -> Check {
+        Check { id, label, state: State::Ok, text: text.into(), fix: None, note: None }
+    }
+
+    fn fix(id: &'static str, label: &'static str, text: impl Into<String>, fix: impl Into<String>) -> Check {
+        Check { id, label, state: State::Fix, text: text.into(), fix: Some(fix.into()), note: None }
+    }
+
+    fn unknown(id: &'static str, label: &'static str, text: impl Into<String>) -> Check {
+        Check { id, label, state: State::Unknown, text: text.into(), fix: None, note: None }
+    }
+
+    fn noted(mut self, note: impl Into<String>) -> Check {
+        self.note = Some(note.into());
+        self
+    }
+
+    /// One more sentence after the note this check has, or as its note.
+    fn also_noted(mut self, sentence: impl Into<String>) -> Check {
+        let sentence = sentence.into();
+        self.note = Some(match self.note.take() {
+            Some(note) => format!("{note} {sentence}"),
+            None => sentence,
+        });
+        self
+    }
+
+    /// What `--json` says: the sentence, with its note when it has one.
+    fn as_json(&self) -> Value {
+        let text = match &self.note {
+            Some(note) => format!("{} {note}", self.text),
+            None => self.text.clone(),
+        };
+        let mut check = json!({"check": self.id, "state": self.state.as_str(), "text": text});
+        if let Some(fix) = &self.fix {
+            check["fix"] = json!(fix);
+        }
+        check
+    }
+}
+
+/// One connection of the list `doctor` shows: who, how it came to be, what
+/// it may do and when it was last used. No id, no key, no token.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Row {
+    name: String,
+    kind: ConnectionKind,
+    level: Option<&'static str>,
+    last_used_at: Option<DateTime<Utc>>,
+}
+
+impl Row {
+    fn of(connection: &Connection) -> Row {
+        Row {
+            name: connection.name.clone(),
+            kind: connection.kind,
+            level: connection.level.map(tenawa_core::Level::as_str),
+            last_used_at: connection.last_used_at,
+        }
+    }
+}
+
+/// Everything `tenawa doctor` says.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Report {
+    pub checks: Vec<Check>,
+    pub connections: Vec<Row>,
+    pub to_fix: usize,
+    pub next: String,
+    /// The time the sentences were made with: local, or UTC for JSON.
+    zone: Option<LocalZone>,
+}
+
+impl Report {
+    /// `1` when at least one check has to be fixed, else `0`.
+    pub fn exit_code(&self) -> u8 {
+        if self.to_fix > 0 { EXIT_FAILED } else { EXIT_OK }
+    }
+
+    pub fn as_json(&self) -> Value {
+        let kind = |kind: ConnectionKind| json!(kind);
+        json!({
+            "checks": self.checks.iter().map(Check::as_json).collect::<Vec<Value>>(),
+            "connections": self.connections.iter().map(|row| json!({
+                "name": row.name,
+                "kind": kind(row.kind),
+                "level": row.level,
+                "last_used_at": row.last_used_at.map(|at| at.to_rfc3339_opts(SecondsFormat::Secs, true)),
+            })).collect::<Vec<Value>>(),
+            "to_fix": self.to_fix,
+            "next": self.next,
+        })
+    }
+
+    pub fn as_text(&self, lang: Lang) -> String {
+        let zone = self.zone.unwrap_or(LocalZone::Fixed(0));
+        let width = self.checks.iter().map(|check| display_width(check.label)).max().unwrap_or(0) + 2;
+        let mut text = String::new();
+        for check in &self.checks {
+            text.push_str(&format!(
+                "  {} {}{}\n",
+                check.state.mark(),
+                padded(check.label, width),
+                clean(&check.text)
+            ));
+            let below = " ".repeat(width + 4);
+            if let Some(fix) = &check.fix {
+                text.push_str(&format!("{below}{}: {}\n", lang.pick("How to fix", "고치는 법"), clean(fix)));
+            }
+            if let Some(note) = &check.note {
+                text.push_str(&format!("{below}{}\n", clean(note)));
+            }
+        }
+        let label = lang.pick("Connections", "연결");
+        if self.connections.is_empty() {
+            text.push_str(&format!("  {label}: {}\n", lang.none()));
+        } else {
+            text.push_str(&format!("  {label}:\n"));
+            for row in &self.connections {
+                let used = match row.last_used_at {
+                    Some(at) => format!(
+                        "{} {}",
+                        lang.pick("last used", "마지막 사용"),
+                        local_time(&at.to_rfc3339(), zone)
+                    ),
+                    None => lang.pick("never used", "쓴 적 없음").to_string(),
+                };
+                let level = row.level.map(|level| level_word(level, lang)).unwrap_or_default();
+                let level = if level.is_empty() { String::new() } else { format!(", {level}") };
+                text.push_str(&format!(
+                    "    {} ({}{level}, {used})\n",
+                    clean(&row.name),
+                    kind_word(row.kind, lang)
+                ));
+            }
+        }
+        text.push_str(&format!("{} {}\n", lang.pick("Next:", "다음:"), self.next));
+        text
+    }
+}
+
+/// A name or a word that came from a file or from another program, as one
+/// line of the text a person reads: a control character (an escape, a bell,
+/// a line break) is replaced, so that it cannot move the cursor, ring or
+/// rewrite the screen. (`--json` is escaped by the serializer.)
+pub(super) fn clean(text: &str) -> String {
+    text.chars().map(|c| if c.is_control() { '?' } else { c }).collect()
+}
+
+fn kind_word(kind: ConnectionKind, lang: Lang) -> &'static str {
+    match kind {
+        ConnectionKind::Login => lang.pick("login", "로그인"),
+        ConnectionKind::Key => lang.pick("key", "열쇠"),
+        ConnectionKind::Member => lang.pick("joined computer", "합류한 컴퓨터"),
+    }
+}
+
+fn level_word(level: &str, lang: Lang) -> &'static str {
+    match level {
+        "view" => lang.pick("view", "보기만"),
+        "full" => lang.pick("full", "전부"),
+        _ => "",
+    }
+}
+
+/// Make the report from what was found. `zone` is the local time the
+/// sentences show their times in; `None` shows them in UTC, as JSON does.
+/// `remote_port` is the port of the entrance on this computer (for the way
+/// to get an outside address).
+pub fn report(facts: &Facts, remote_port: u16, lang: Lang, zone: Option<LocalZone>) -> Report {
+    let status = &facts.status;
+    let member = status.role.as_deref() == Some("member");
+    let mut checks = vec![engine_check(status, lang), service_check(status, lang)];
+    if !member {
+        checks.push(address_check(status, lang, zone));
+    }
+    checks.push(start_session_check(&facts.start, lang, zone));
+    if !status.joined.is_empty() {
+        checks.push(joined_check(status, lang));
+    }
+    if status.main_address.is_some() {
+        checks.push(main_check(status, lang));
+    }
+    checks.push(start_mode_check(status, lang));
+    checks.push(last_error_check(status, lang));
+    let to_fix = checks.iter().filter(|check| check.state == State::Fix).count();
+    let next = next_step(facts, to_fix, remote_port, lang);
+    Report { checks, connections: status.connection_list.iter().map(Row::of).collect(), to_fix, next, zone }
+}
+
+fn engine_check(status: &Status, lang: Lang) -> Check {
+    let label = lang.pick("Engine", "엔진");
+    match &status.engine {
+        EngineState::Running(version) => Check::ok(
+            "engine",
+            label,
+            format!("{}, {} {version}", lang.pick("running", "실행 중"), lang.pick("version", "버전")),
+        ),
+        EngineState::Down => {
+            Check::fix("engine", label, lang.pick("not running", "꺼져 있음"), engine_down_fix(status, lang))
+        }
+        EngineState::Denied { at_medium } => Check::fix(
+            "engine",
+            label,
+            lang.pick("cannot be opened (access denied)", "열 수 없음 (접근 거부)"),
+            engine_denied_fix(*at_medium, lang),
+        ),
+        EngineState::TooOld(version) => Check::fix(
+            "engine",
+            label,
+            format!("{} ({} {version})", lang.pick("too old", "버전이 낮음"), lang.pick("version", "버전")),
+            lang.pick(UPGRADE_HINT, "`hc update` 로 엔진을 올려 주세요."),
+        ),
+        EngineState::Unknown(reason) => {
+            Check::unknown("engine", label, format!("{} ({reason})", lang.pick("unknown", "알 수 없음")))
+        }
+    }
+}
+
+/// What to say when Windows refused to open the engine's pipe. The code knows that access was denied and at which
+/// integrity level this process runs, not who started the engine: at the ordinary (medium) level the likely cause
+/// is an engine that was started in an administrator window (a process that is not elevated is kept out of the
+/// pipe of one that is), and the way out is to start the engine again from an ordinary window. At any other level
+/// (or when it could not be read) the likely cause is not named.
+pub(crate) fn engine_denied_fix(at_medium: bool, lang: Lang) -> &'static str {
+    if at_medium {
+        lang.pick(
+            "Windows refused to open the engine's pipe (access denied). This process runs at the ordinary integrity level, so the likely cause is an engine that was started in an administrator window (a process that is not elevated cannot open its pipe). Stop that engine and start it again from an ordinary window (not \"Run as administrator\").",
+            "Windows 가 엔진의 파이프를 열어 주지 않았습니다(접근 거부). 이 프로세스는 보통 권한으로 돌고 있으므로, 관리자 창에서 켠 엔진일 가능성이 큽니다(권한을 올리지 않은 프로세스는 그 파이프를 열 수 없습니다). 그 엔진을 끄고 보통 창(「관리자 권한으로 실행」이 아닌 창)에서 다시 켜 주세요.",
+        )
+    } else {
+        lang.pick(
+            "Windows refused to open the engine's pipe (access denied). The engine may have been started by another account or at a higher integrity level than this process runs at. Start the engine again from the same kind of window that you run tenawa in.",
+            "Windows 가 엔진의 파이프를 열어 주지 않았습니다(접근 거부). 다른 계정이 켰거나 이 프로세스보다 높은 권한으로 켠 엔진일 수 있습니다. tenawa 를 실행하는 창과 같은 종류의 창에서 엔진을 다시 켜 주세요.",
+        )
+    }
+}
+
+/// How to fix an engine that does not answer: only what the code knows at
+/// this point (who starts the engine, and whether the service runs).
+fn engine_down_fix(status: &Status, lang: Lang) -> &'static str {
+    match (status.engine_start, status.service.is_some()) {
+        (Some(EngineStart::Own), true) => lang.pick(
+            "`engine_start` is `self`: the service starts the engine, and tries again after a wait that doubles from 5 seconds up to 5 minutes. It looks for `hc` on the PATH of your login shell, and then in ~/.local/bin. If it stays down, `Last error` of `tenawa status` may say why.",
+            "`engine_start` 가 `self` 라서 서비스가 엔진을 켭니다. 켜지 못하면 5 초부터 두 배씩, 최대 5 분까지 기다렸다가 다시 켭니다. `hc` 는 로그인 셸의 PATH 에서 찾고, 없으면 ~/.local/bin 에서 찾습니다. 계속 꺼져 있으면 `tenawa status` 의 `마지막 오류` 가 이유를 말해 줄 수 있습니다.",
+        ),
+        (Some(EngineStart::Own), false) => lang.pick(
+            "`engine_start` is `self`: the service starts the engine once it runs, and the service is not running (see the line for it).",
+            "`engine_start` 가 `self` 라서 서비스가 돌면 엔진을 켭니다. 지금 서비스가 꺼져 있습니다(서비스 줄을 보세요).",
+        ),
+        (Some(EngineStart::External) | None, _) => lang.pick(
+            "tenawa does not start the engine here (`engine_start` is `external` or not chosen): start it the way you started it before, or run `tenawa setup --engine-start self` so that the service starts it.",
+            "여기서는 tenawa 가 엔진을 켜지 않습니다(`engine_start` 가 `external` 이거나 정하지 않음). 전에 켜던 방법으로 켜거나, `tenawa setup --engine-start self` 로 서비스가 켜게 하세요.",
+        ),
+    }
+}
+
+fn service_check(status: &Status, lang: Lang) -> Check {
+    let label = lang.pick("Service", "서비스");
+    match &status.service {
+        Some(service) => Check::ok(
+            "service",
+            label,
+            format!("{} (pid {})", lang.pick("running", "실행 중"), service["pid"]),
+        ),
+        None => Check::fix("service", label, lang.pick("not running", "꺼져 있음"), service_start_hint(lang)),
+    }
+}
+
+/// The outside address line: its state is the address's own (see
+/// [`address_state`]); when the running service says so, one sentence is
+/// added about the last request that came in by the address's name. The
+/// sentence never changes the state.
+fn address_check(status: &Status, lang: Lang, zone: Option<LocalZone>) -> Check {
+    let check = address_state(status, lang);
+    let usable = status.usable_outside_address().is_some();
+    let sentence = match status.last_outside_request() {
+        OutsideRequest::At(at) if usable => {
+            let when = zone.map_or_else(|| at.to_string(), |zone| local_time(at, zone));
+            format!(
+                "{}: {when}",
+                lang.pick(
+                    "The last request under this address's name since the service started",
+                    "서비스가 켜진 뒤 이 주소의 이름으로 온 마지막 요청"
+                )
+            )
+        }
+        OutsideRequest::None if usable => lang
+            .pick(
+                "No request has come in under this address's name since the service started. If an app has already tried to connect, see the steps in guide/connect.md, \"When no request has come in by the address's name\".",
+                "서비스가 켜진 뒤 이 주소의 이름으로 온 요청이 아직 없습니다. 앱에서 이미 연결을 시도했다면 guide/connect.ko.md 의 \"주소의 이름으로 온 요청이 없을 때\" 의 순서를 보세요.",
+            )
+            .to_string(),
+        _ => return check,
+    };
+    check.also_noted(sentence)
+}
+
+fn address_state(status: &Status, lang: Lang) -> Check {
+    let label = lang.pick("Outside address", "바깥 주소");
+    let Some(address) = &status.outside_address else {
+        return Check::unknown("outside_address", label, lang.pick("none yet", "아직 없음"));
+    };
+    // Only a plain address is ever shown: one with a user part, a query or
+    // a fragment may carry a secret, and the entrance does not use it.
+    let Some((authority, _)) = outside_parts(address) else {
+        return Check::unknown("outside_address", label, status::not_usable_address(lang))
+            .noted(not_usable_note(lang));
+    };
+    match port_of(&authority) {
+        Some(443) => {
+            Check::ok("outside_address", label, format!("{address} ({} 443)", lang.pick("port", "포트")))
+        }
+        Some(port) => Check::unknown(
+            "outside_address",
+            label,
+            format!("{address} ({} {port})", lang.pick("port", "포트")),
+        )
+        .noted(not_443(lang)),
+        None => Check::unknown(
+            "outside_address",
+            label,
+            format!("{address} ({})", lang.pick("its port could not be read", "포트를 읽을 수 없음")),
+        )
+        .noted(not_443(lang)),
+    }
+}
+
+/// What to do about an outside address in the settings that tenawa cannot use.
+pub(super) fn not_usable_note(lang: Lang) -> &'static str {
+    lang.pick(
+        "It has to be a plain `https://host[:port][/path]` address; `tenawa address set https://<its address>` writes one.",
+        "`https://호스트[:포트][/경로]` 꼴의 평범한 주소여야 합니다. `tenawa address set https://<그 주소>` 로 적습니다.",
+    )
+}
+
+/// What to know about an outside address that is not on port 443.
+fn not_443(lang: Lang) -> &'static str {
+    lang.pick(
+        "Some chat apps do not take an address on a port other than 443; see guide/connect.md, \"Get an outside address\".",
+        "채팅 앱 중에는 443 이 아닌 포트의 주소를 받지 않는 것이 있습니다. guide/connect.ko.md 의 \"바깥 주소 마련하기\" 를 보세요.",
+    )
+}
+
+/// The port the authority of a plain outside address names (what
+/// [`outside_parts`] gives): `443` when it names none (`https` has that
+/// one), `None` when what stands where the port is cannot be read.
+fn port_of(authority: &str) -> Option<u16> {
+    match authority.rsplit_once(':') {
+        None => Some(443),
+        Some((_, port)) => port.parse().ok(),
+    }
+}
+
+fn start_session_check(start: &Start, lang: Lang, zone: Option<LocalZone>) -> Check {
+    let label = lang.pick("Starting agents", "에이전트 띄우기");
+    let when = |at: &DateTime<Utc>| {
+        let utc = at.to_rfc3339_opts(SecondsFormat::Secs, true);
+        zone.map_or(utc.clone(), |zone| local_time(&utc, zone))
+    };
+    match start {
+        Start::Seen { ok: true, at, .. } => Check::ok(
+            "start_session",
+            label,
+            format!(
+                "{} ({})",
+                lang.pick(
+                    "the last `start_session` call counted succeeded",
+                    "센 `start_session` 호출 가운데 마지막 것이 성공했습니다"
+                ),
+                when(at)
+            ),
+        ),
+        Start::Seen { ok: false, error, at } => Check::unknown(
+            "start_session",
+            label,
+            format!(
+                "{}: {} ({})",
+                lang.pick(
+                    "the last `start_session` call counted failed",
+                    "센 `start_session` 호출 가운데 마지막 것이 실패했습니다"
+                ),
+                error.map_or_else(|| lang.pick("no error code", "오류 코드 없음").to_string(), |code| code.to_string()),
+                when(at)
+            ),
+        )
+        .noted(lang.pick(
+            "The history does not say which agent or why. If the engine did not find the agent's program, a definition file that names its full path helps (guide/tools.md, \"Agent definition files\").",
+            "기록에는 어느 에이전트인지, 왜 실패했는지가 없습니다. 엔진이 에이전트 프로그램을 찾지 못한 것이면, 전체 경로를 적은 정의 파일을 더합니다 (guide/tools.md 의 \"Agent definition files\").",
+        )),
+        Start::Never => Check::unknown(
+            "start_session",
+            label,
+            lang.pick(
+                "no `start_session` call for this computer that doctor counts (calls for other computers and for hidden sessions are not counted)",
+                "이 컴퓨터에 대해 doctor 가 세는 `start_session` 호출이 없습니다 (다른 컴퓨터에 대한 호출과 숨긴 세션에 대한 호출은 세지 않습니다)",
+            ),
+        ),
+        Start::Unreadable(reason) => Check::unknown(
+            "start_session",
+            label,
+            format!("{}: {reason}", lang.pick("the call history could not be read", "호출 기록을 읽을 수 없습니다")),
+        ),
+    }
+}
+
+fn joined_check(status: &Status, lang: Lang) -> Check {
+    let label = lang.pick("Joined computers", "합류한 컴퓨터");
+    let computers = status.computers_json();
+    let state = |computer: &Value| computer["connected"].as_bool();
+    let shown: Vec<String> = computers
+        .iter()
+        .map(|computer| {
+            let said = match state(computer) {
+                Some(true) => lang.pick("connected", "연결됨"),
+                Some(false) => lang.pick("not connected", "연결 안 됨"),
+                None => cannot_tell(status, lang),
+            };
+            format!("{} ({said})", computer["host"].as_str().unwrap_or_default())
+        })
+        .collect();
+    let text = shown.join(", ");
+    if computers.iter().any(|computer| state(computer) == Some(false)) {
+        Check::fix(
+            "joined_computers",
+            label,
+            text,
+            lang.pick(
+                "On the computer that is not connected, run `tenawa doctor` and follow what it says there.",
+                "연결 안 된 컴퓨터에서 `tenawa doctor` 를 실행하고 거기서 알려 주는 대로 하세요.",
+            ),
+        )
+    } else if computers.iter().any(|computer| state(computer).is_none()) {
+        Check::unknown("joined_computers", label, text)
+    } else {
+        Check::ok("joined_computers", label, text)
+    }
+}
+
+fn main_check(status: &Status, lang: Lang) -> Check {
+    let label = lang.pick("Main computer", "대표 컴퓨터");
+    let main = status.main_json();
+    // Only an address `tenawa join` takes is shown (a hand-edited settings
+    // file may hold one with a user part or a query, which may be a secret).
+    let address = status
+        .main_address
+        .as_deref()
+        .and_then(status::shown_main_address)
+        .map_or_else(|| status::not_usable_main_address(lang).to_string(), str::to_string);
+    match (main["reached"].as_bool(), main["refused"] == true) {
+        (Some(true), _) => Check::ok("main_computer", label, format!("{address} ({})", lang.pick("reached", "닿음"))),
+        (Some(false), true) => Check::fix(
+            "main_computer",
+            label,
+            format!(
+                "{address} ({})",
+                lang.pick(
+                    "not reached: this computer was removed there",
+                    "안 닿음: 대표에서 이 컴퓨터를 떼어 냈습니다"
+                )
+            ),
+            lang.pick(
+                "Run `tenawa leave` here, then join again with `tenawa join <main address>`.",
+                "여기서 `tenawa leave` 를 실행한 뒤 `tenawa join <대표 주소>` 로 다시 합류하세요.",
+            ),
+        ),
+        (Some(false), false) => Check::fix(
+            "main_computer",
+            label,
+            format!("{address} ({})", lang.pick("not reached", "안 닿음")),
+            lang.pick(
+                "On the main computer run `tenawa doctor`; if its outside address changed, run `tenawa leave` here, revoke this computer's row there (`tenawa connections revoke <id>`), then `tenawa join <new main address>`.",
+                "대표 컴퓨터에서 `tenawa doctor` 를 실행하세요. 바깥 주소가 바뀐 것이면 여기서 `tenawa leave` 를 실행하고, 대표에서 이 컴퓨터의 연결을 끊은 뒤(`tenawa connections revoke <id>`) `tenawa join <새 대표 주소>` 를 실행하세요.",
+            ),
+        ),
+        (None, _) => Check::unknown(
+            "main_computer",
+            label,
+            format!("{address} ({})", cannot_tell(status, lang)),
+        ),
+    }
+}
+
+/// Why nobody can tell whether a computer is connected: the service is not
+/// running, or it runs and does not say (its answer has no line to the
+/// computer in question).
+fn cannot_tell(status: &Status, lang: Lang) -> &'static str {
+    if status.service.is_some() {
+        lang.pick("unknown: the service does not say", "알 수 없음: 서비스가 알려 주지 않음")
+    } else {
+        lang.pick("unknown: the service is not running", "알 수 없음: 서비스가 꺼져 있음")
+    }
+}
+
+fn start_mode_check(status: &Status, lang: Lang) -> Check {
+    let label = lang.pick("Start mode", "시작 모드");
+    match &status.start_mode {
+        Some(mode) => Check::ok("start_mode", label, mode.clone()),
+        None => Check::unknown("start_mode", label, lang.pick("not chosen yet", "아직 정하지 않음")).noted(
+            lang.pick(
+                "To choose it: `tenawa setup --start-mode ask|bypass`.",
+                "정하려면 `tenawa setup --start-mode ask|bypass` 를 실행하세요.",
+            ),
+        ),
+    }
+}
+
+fn last_error_check(status: &Status, lang: Lang) -> Check {
+    let label = lang.pick("Last error", "마지막 오류");
+    match &status.last_error {
+        Some(message) => Check::unknown("last_error", label, message.clone()),
+        None => Check::ok("last_error", label, lang.none()),
+    }
+}
+
+/// What the last line says: how many things there are to fix or, when
+/// there is none, the one step that follows from the state.
+fn next_step(facts: &Facts, to_fix: usize, remote_port: u16, lang: Lang) -> String {
+    let status = &facts.status;
+    if to_fix > 0 {
+        return match lang {
+            Lang::En if to_fix == 1 => "1 thing to fix (the lines marked ✘).".to_string(),
+            Lang::En => format!("{to_fix} things to fix (the lines marked ✘)."),
+            Lang::Ko => format!("고칠 것이 {to_fix}개 있습니다 (✘ 줄)."),
+        };
+    }
+    if status.role.as_deref() == Some("member") {
+        return nothing_to_fix(lang);
+    }
+    if status.outside_address.as_deref().is_some_and(|address| outside_parts(address).is_none()) {
+        return format!(
+            "{} {}",
+            lang.pick(
+                "the outside address in the settings is not one tenawa can use.",
+                "설정에 적힌 바깥 주소는 tenawa 가 쓸 수 없는 주소입니다."
+            ),
+            not_usable_note(lang)
+        );
+    }
+    if status.outside_address.is_none() {
+        return format!(
+            "{} {}",
+            lang.pick(
+                "this computer has no outside address yet.",
+                "이 컴퓨터에는 아직 바깥 주소가 없습니다."
+            ),
+            how_to(lang, remote_port)
+        );
+    }
+    if !status.connection_list.iter().any(|connection| connection.kind == ConnectionKind::Login) {
+        return chat_app_hint(lang).to_string();
+    }
+    nothing_to_fix(lang)
+}
+
+fn nothing_to_fix(lang: Lang) -> String {
+    lang.pick("nothing is left to fix.", "고칠 것이 더는 없습니다.").to_string()
+}
+
+/// How a chat app is connected: the command that does it. The one place
+/// that says so.
+fn chat_app_hint(lang: Lang) -> &'static str {
+    lang.pick(
+        "to connect a chat app to this computer, run `tenawa connect`.",
+        "이 컴퓨터에 채팅 앱을 연결하려면 `tenawa connect` 를 실행하세요.",
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tenawa_core::Level;
+
+    /// The last line of a computer with nothing to fix, as `tenawa doctor`
+    /// gives it (`to_fix` is a number the checks make; here it is 0).
+    fn next(status: Status, lang: Lang) -> String {
+        next_step(&Facts { status, start: Start::Never }, 0, 8362, lang)
+    }
+
+    fn connection(kind: ConnectionKind) -> Connection {
+        let at = DateTime::parse_from_rfc3339("2026-03-01T10:00:00Z").unwrap().with_timezone(&Utc);
+        Connection {
+            id: "c_1".to_string(),
+            name: "x".to_string(),
+            kind,
+            level: Some(Level::View),
+            created_at: at,
+            last_used_at: None,
+        }
+    }
+
+    fn main_with(address: Option<&str>, connections: Vec<Connection>) -> Status {
+        Status {
+            role: Some("main".to_string()),
+            outside_address: address.map(str::to_string),
+            connection_list: connections,
+            ..Status::default()
+        }
+    }
+
+    #[test]
+    fn an_engine_the_service_cannot_start_is_told_where_the_service_looks_for_it_in_both_languages() {
+        let status = Status {
+            engine_start: Some(EngineStart::Own),
+            service: Some(serde_json::json!({"pid": 1})),
+            ..Status::default()
+        };
+        let en = engine_down_fix(&status, Lang::En);
+        assert!(
+            en.contains("It looks for `hc` on the PATH of your login shell, and then in ~/.local/bin."),
+            "{en}"
+        );
+        let ko = engine_down_fix(&status, Lang::Ko);
+        assert!(
+            ko.contains("`hc` 는 로그인 셸의 PATH 에서 찾고, 없으면 ~/.local/bin 에서 찾습니다."),
+            "{ko}"
+        );
+    }
+
+    #[test]
+    fn an_engine_that_refuses_to_be_opened_names_the_likely_cause_only_at_the_medium_level() {
+        let said = |at_medium: bool, lang: Lang| {
+            let status = Status { engine: EngineState::Denied { at_medium }, ..Status::default() };
+            report(&Facts { status, start: Start::Never }, 8362, lang, None).as_text(lang)
+        };
+        let medium_en = "Windows refused to open the engine's pipe (access denied). This process runs at the ordinary integrity level, so the likely cause is an engine that was started in an administrator window (a process that is not elevated cannot open its pipe). Stop that engine and start it again from an ordinary window (not \"Run as administrator\").";
+        let medium_ko = "Windows 가 엔진의 파이프를 열어 주지 않았습니다(접근 거부). 이 프로세스는 보통 권한으로 돌고 있으므로, 관리자 창에서 켠 엔진일 가능성이 큽니다(권한을 올리지 않은 프로세스는 그 파이프를 열 수 없습니다). 그 엔진을 끄고 보통 창(「관리자 권한으로 실행」이 아닌 창)에서 다시 켜 주세요.";
+        let other_en = "Windows refused to open the engine's pipe (access denied). The engine may have been started by another account or at a higher integrity level than this process runs at. Start the engine again from the same kind of window that you run tenawa in.";
+        let other_ko = "Windows 가 엔진의 파이프를 열어 주지 않았습니다(접근 거부). 다른 계정이 켰거나 이 프로세스보다 높은 권한으로 켠 엔진일 수 있습니다. tenawa 를 실행하는 창과 같은 종류의 창에서 엔진을 다시 켜 주세요.";
+        assert_eq!(engine_denied_fix(true, Lang::En), medium_en);
+        assert_eq!(engine_denied_fix(true, Lang::Ko), medium_ko);
+        assert_eq!(engine_denied_fix(false, Lang::En), other_en);
+        assert_eq!(engine_denied_fix(false, Lang::Ko), other_ko);
+        // The report carries the line and the sentence, in the language of the settings, and the state is a thing to fix.
+        let text = said(true, Lang::En);
+        assert!(text.contains("cannot be opened (access denied)") && text.contains(medium_en), "{text}");
+        assert!(!text.contains("Engine           not running"), "{text}");
+        let text = said(true, Lang::Ko);
+        assert!(text.contains("열 수 없음 (접근 거부)") && text.contains(medium_ko), "{text}");
+        let text = said(false, Lang::En);
+        assert!(text.contains(other_en) && !text.contains("administrator window"), "{text}");
+        let text = said(false, Lang::Ko);
+        assert!(text.contains(other_ko) && !text.contains("관리자 창"), "{text}");
+        // The judge of the test kit (the runner test of `doctor` at the ordinary level) looks for these words: they are
+        // pinned here, where both are visible, so that rewording fails on the Mac.
+        {
+            use tenawa_testkit::serve_judge::{
+                DOCTOR_LIKELY, DOCTOR_STATE, DOCTOR_WAY_OUT, judge_doctor_at_medium,
+            };
+            let at_medium = said(true, Lang::En);
+            assert!(at_medium.contains(DOCTOR_STATE) && at_medium.contains(DOCTOR_LIKELY), "{at_medium}");
+            assert!(at_medium.contains(DOCTOR_WAY_OUT), "{at_medium}");
+            let running = Status { engine: EngineState::Running("0.1.21".to_string()), ..Status::default() };
+            let at_high = report(&Facts { status: running, start: Start::Never }, 8362, Lang::En, None)
+                .as_text(Lang::En);
+            assert!(
+                judge_doctor_at_medium(Some(1), &at_medium, &at_high, &str::to_string).is_ok(),
+                "{at_medium}\n{at_high}"
+            );
+            // The sentence for another level does not pass for the likely cause.
+            assert!(
+                judge_doctor_at_medium(Some(1), &said(false, Lang::En), &at_high, &str::to_string).is_err()
+            );
+        }
+        // What the code does not know is not said: who started the engine.
+        for sentence in [medium_en, other_en] {
+            assert!(!sentence.contains("was started by an administrator"), "{sentence}");
+            assert!(sentence.contains("likely") || sentence.contains("may have"), "{sentence}");
+        }
+    }
+
+    #[test]
+    fn a_main_computer_without_an_outside_address_is_told_how_to_get_one() {
+        let said = next(main_with(None, Vec::new()), Lang::En);
+        assert!(
+            said.starts_with("this computer has no outside address yet. To get one: install Tailscale"),
+            "{said}"
+        );
+        assert!(
+            said.contains("tenawa setup --address tailscale") && said.contains("http://127.0.0.1:8362"),
+            "{said}"
+        );
+        let said = next(main_with(None, Vec::new()), Lang::Ko);
+        assert!(said.starts_with("이 컴퓨터에는 아직 바깥 주소가 없습니다. 바깥 주소를 만들려면"), "{said}");
+        assert!(said.contains("tenawa setup --address tailscale"), "{said}");
+    }
+
+    #[test]
+    fn a_connection_name_with_control_characters_is_cleaned_in_the_text_and_kept_in_json() {
+        let name = "k\u{1b}[2Jx\u{7}y\nz";
+        let status = Status {
+            connection_list: vec![Connection { name: name.to_string(), ..connection(ConnectionKind::Key) }],
+            ..main_with(Some("https://h.example"), Vec::new())
+        };
+        let report = report(&Facts { status, start: Start::Never }, 8362, Lang::En, None);
+        let text = report.as_text(Lang::En);
+        assert!(text.contains("    k?[2Jx?y?z (key, view, never used)\n"), "{text:?}");
+        assert!(!text.chars().any(|c| c.is_control() && c != '\n') && !text.contains("\nz"), "{text:?}");
+        // The serializer escapes it, and the name is as it was.
+        let out = report.as_json().to_string();
+        assert!(!out.contains('\u{1b}') && !out.contains('\u{7}'), "{out:?}");
+        assert_eq!(report.as_json()["connections"][0]["name"], name);
+    }
+
+    #[test]
+    fn an_address_tenawa_cannot_use_is_not_the_way_to_a_chat_app() {
+        let said = next(main_with(Some("https://user:pw@h.example/x"), Vec::new()), Lang::En);
+        assert!(said.starts_with("the outside address in the settings is not one tenawa can use."), "{said}");
+        assert!(!said.contains("pw") && !said.contains("h.example"), "{said}");
+        let said = next(main_with(Some("https://user:pw@h.example/x"), Vec::new()), Lang::Ko);
+        assert!(said.starts_with("설정에 적힌 바깥 주소는 tenawa 가 쓸 수 없는 주소입니다."), "{said}");
+    }
+
+    #[test]
+    fn with_an_address_and_no_login_the_next_step_is_the_command_that_connects_a_chat_app() {
+        let chat = "to connect a chat app to this computer, run `tenawa connect`.";
+        assert_eq!(next(main_with(Some("https://h.example"), Vec::new()), Lang::En), chat);
+        // A key is no chat app's login, and neither is a joined computer.
+        let others = vec![connection(ConnectionKind::Key), connection(ConnectionKind::Member)];
+        assert_eq!(next(main_with(Some("https://h.example"), others), Lang::En), chat);
+    }
+
+    #[test]
+    fn with_an_address_and_a_login_nothing_is_left_to_fix() {
+        let login = vec![connection(ConnectionKind::Login)];
+        assert_eq!(next(main_with(Some("https://h.example"), login), Lang::En), "nothing is left to fix.");
+    }
+}

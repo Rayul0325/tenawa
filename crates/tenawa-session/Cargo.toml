@@ -1,0 +1,23 @@
+[package]
+name = "tenawa-session"
+description = "tenawa session rules: pure computation of session rows, lookup, hiding and screen tokens"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+exclude.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+sha2 = "0.11.1"
+tenawa-core = { version = "0.1.0", path = "../tenawa-core" }
+unicode-normalization = "0.1.26"

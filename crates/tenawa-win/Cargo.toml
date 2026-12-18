@@ -1,0 +1,24 @@
+[package]
+name = "tenawa-win"
+description = "tenawa facts of the process on Windows: the account, the elevation and the integrity level of its access token"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+exclude.workspace = true
+
+[lints]
+workspace = true
+
+# Windows only, all of it: on every other system the crate is empty, and a dependency that nothing
+# uses there would be reported as unused by `cargo package`. `windows-sys` opens the access token of
+# this process and reads three things from it (the version the other crates use, so nothing new
+# enters Cargo.lock but these edges); `tenawa-core` turns the bytes into values.
+[target.'cfg(windows)'.dependencies]
+tenawa-core = { version = "0.1.0", path = "../tenawa-core" }
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Threading"] }

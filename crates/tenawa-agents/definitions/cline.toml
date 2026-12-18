@@ -1,0 +1,130 @@
+# Built-in agent definition: Cline CLI (`cline`).
+# Options were read from `cline --help` and from the help of `cline history`,
+# `hub`, `update`, `doctor`, `config` and `version` (Cline CLI 3.0.77) on
+# 2026-12-17, from the vendor's npm package `cline` installed with
+# `--ignore-scripts` into a scratch folder, with an empty home, a minimal PATH
+# and the network denied. Only `--version`, `--help` and `<subcommand> --help`
+# were run.
+# On 2026-12-17 it was started for real through tenawa in an isolated lab
+# (3.0.77, one run per start mode, one Mac): the program under a sandbox with
+# the network denied, an empty home, signed out, no model call. Seen: the argv
+# as this file builds it; the first screen of a new folder is a trust question
+# ("Do you trust the files in this folder?": Yes, I trust this folder / No, exit),
+# then "Connect a model provider" (a sign-in list); the state was `unknown`
+# throughout and the session was in no `my_turn` answer. Not seen: whether the
+# prompt arrives as the first message (the trust question and the sign-in list
+# came first), tool approvals, any state but `unknown`.
+# The format is described in `definitions/example.toml`.
+
+name = "cline"
+
+# Two files, for the one program. The npm package `cline` is a node script (a
+# resolver: `#!/usr/bin/env node`) that runs the real program, a native
+# executable of the platform package `@cline/cli-<os>-<cpu>`, with
+# `spawnSync` and the inherited terminal. So a terminal shows two processes:
+#   - `node .../cline/bin/cline ...`: the OS name is `node`, the script says
+#     `cline`: `node` is an interpreter below;
+#   - the native child, whose file is `cline` in the platform package, or `.cline`
+#     (a leading dot) when the package's postinstall step has run (the normal
+#     install: it hard-links the platform binary to `bin/.cline`, read in
+#     `postinstall.mjs`, and the resolver prefers that file). The OS reports the
+#     name of the file it runs, so `.cline` is listed as well. Without it the
+#     child of a normal install would not be recognised by name (the lesson of
+#     `claude`, whose OS name differs from what it was started as).
+# Seen on 2026-12-17 (3.0.77): the lab's two processes were `node
+# <path>/cline/bin/cline ...` and, below it, the native child
+# `<path>/cline/bin/.cline ...` (the leading-dot file), and the row said
+# `agent: cline`, `program: node`: the engine reported the launcher. Both names
+# stay covered. Recognition goes by file names and nothing else, so another program
+# that is also called `cline` would be recognised as this agent.
+programs = ["cline", ".cline"]
+interpreters = ["node"]
+
+# `cline [options] [command] [prompt]`. `-i, --tui`: "Open the terminal user
+# interface (TUI) for interactive sessions". Without it a prompt on the command
+# line is a ONE-SHOT run: by the help "Runs in yolo mode by default", by the
+# package's README "runs a single turn in yolo mode and exits", so `-i` is a
+# must for every start here, with and without a prompt (the README's example
+# `cline -i "<prompt>"`: "Interactive mode with a starting prompt"). The
+# interactive mode needs a terminal: `cline -i --version` is answered by the
+# version, and `cline -i -- --version` by "interactive mode requires a TTY
+# (stdin/stdout must both be terminals)" (nothing was started by it).
+#
+# `--auto-approve <boolean>`: "Set tool auto-approval for all tools (default:
+# true)". The default is to approve everything, so the start mode `ask` would
+# not ask anything if tenawa added nothing. That is why `=false` is part of
+# every start (the help's value form: the value is `true` or `false`, checked by
+# the program, and the `=` form is read, seen in the error it printed for a bad
+# value). Whether the interactive mode then asks before each tool call is NOT
+# seen (the README says the TUI has "live tool approvals" and that with `false`
+# "a prompt is asked [on a TTY]: Approve tool ...? [y/N]").
+command = ["cline", "-i", "--auto-approve=false"]
+
+# The prompt is the positional argument `[prompt]` of the program. Not behind
+# `--`: the README's own example has none, and a prompt whose first word starts
+# with `-` is held back below anyway (so it never needs the marker).
+# What the program does with a prompt that is exactly the name of a subcommand
+# is NOT probed (a probe would start a task or a command such as `update`,
+# which installs a new version): it is a commander-style program, which runs a
+# first operand that names a command, also after `--`. So only a prompt of
+# several words is handed over at the start (the rule of `claude` and
+# `devin`), and one of a single word is sent with `say` once the agent is
+# ready. With `-i` and a prompt of several words the README says the TUI opens
+# with that prompt as its first message: NOT seen.
+# Seen on 2026-12-17 (3.0.77): a prompt of several words was put on the command
+# line (`prompt_sent: true`); a held prompt of one word was not (`prompt_sent:
+# false`, argv `cline -i --auto-approve=false`).
+prompt_args = ["{prompt}"]
+prompt_at_start = "several_words"
+
+# Every command and alias of `cline --help` (3.0.77), and `help`, which a
+# program of this kind adds by itself, and `dashboard` ("Start the Cline Hub
+# dashboard and open it in a browser"), which the program registers hidden
+# (`addCommand(..., {hidden: true})`) and its help does not list: that name comes
+# from strings in the native program, read on 2026-12-17, not from the help. A later version may have more, which is
+# why the rule above does not rest on this list.
+subcommands = [
+    "auth", "config", "plugin", "skill", "connect", "mcp", "doctor", "history", "h", "local", "hook", "schedule",
+    "hub", "update", "version", "kanban", "dashboard", "help",
+]
+
+# No bypass option, on purpose. The only way to turn the approvals off in the
+# interactive mode is `--auto-approve=true`, but the `=false` of `command`
+# has to stay in every start (the default is `true`, and the start mode `ask`
+# must not approve everything), and the definition format only appends: bypass
+# arguments come after `command`, they cannot replace a flag of it. So a bypass
+# start would put BOTH `--auto-approve=false` and `--auto-approve=true` into
+# one command line. The program's help says nothing about which value of a
+# repeated option it takes, and that was not seen either (on 2026-12-17, 3.0.77,
+# a start with both was accepted and showed its trust question and its sign-in
+# list; no model, no tool call). tenawa does not claim a mode that such a
+# command line may not deliver, so the list is empty: in the start mode `bypass`
+# the argv is that of `ask` and the result says `bypass: false`. A caller that
+# wants the program's own `--auto-approve=true` has no way to get it through
+# `args` either, for the same reason (it would be a second value). Not `--yolo`:
+# by the README it "exits when the turn finishes" and disables the spawn and
+# team tools, so it is the one-shot mode, not an interactive one. Giving cline a
+# bypass would need a key that is added only in the start mode `ask`: a possible
+# change of the format, see `docs/tracking/findings.md`.
+bypass_args = []
+
+# No option that makes the program report its status was found in its help.
+# Seen on 2026-12-17 (3.0.77, signed out): `unknown` from the second second on,
+# at the trust question and at the sign-in list; nothing else was seen.
+status_args = []
+
+# `[history]` and `limits` are left out: the help names no format of the
+# conversations (`cline history` lists sessions of its own store under
+# `~/.cline/data`; its format is not known here) and no way to read limits.
+#
+# What a person who starts it should know (from the help and the README, not
+# seen unless said so): a folder that is not trusted is refused by the
+# subcommands ("is not a trusted folder. Run `cline` there in a terminal to
+# trust it"), and the interactive start asks the trust question first in a new
+# folder (seen on 2026-12-17: "Yes, I trust this folder" stood selected first),
+# as `devin` does; `cline auth` must have been run before there is a
+# model; the program updates itself in the background (the README's
+# postinstall comment speaks of a "background auto-update"; `cline update` and
+# `--update` exist), so the version may change between two starts; and the
+# `hub` (a background daemon, `cline hub`, `--zen`) is started by the program
+# itself, `cline doctor fix` "Kill[s] all running processes".

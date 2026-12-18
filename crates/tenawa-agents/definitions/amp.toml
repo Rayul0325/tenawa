@@ -1,0 +1,46 @@
+# Built-in agent definition: Amp (`amp`).
+# Options were read from `amp --help` (0.0.1797408042-g74cf27, released
+# 2026-12-16) on 2026-12-16, from the vendor's own binary in a scratch folder,
+# with an empty home and no network.
+# On 2026-12-17 it was started through tenawa in an isolated lab, offline: the
+# vendor's release unpacked in a scratch folder and run under a wrapper that
+# denied the network and the launch of a browser, with an empty home, 14 seconds
+# per run, no model call, no sign-in. So only its first screens were seen, once,
+# signed out. Seen (0.0.1797408042-g74cf27):
+# argv `amp` (`prompt_sent: false`, as defined), the row said `agent: amp`,
+# `program: amp`, `state: unknown`, and the screen said "No API key found.
+# Starting login flow... Would you like to log in to Amp? [(y)es, (n)o]:".
+# Nothing was answered; no state but `unknown` was seen.
+# The format is described in `definitions/example.toml`.
+
+name = "amp"
+
+# A native executable: the OS reports the name `amp`. Recognition goes by that
+# name and nothing else, so another program that is also called `amp` (the
+# reviewer knew a text editor of that name, from general knowledge; not
+# verified here) would be recognised as this agent.
+programs = ["amp"]
+
+command = ["amp"]
+
+# No prompt is put on the command line. The only option its help shows that
+# carries a message is `-x, --execute [message]`, which is the non-interactive
+# mode (by the help it runs the given prompt, prints only the agent's last
+# message, and exits), and the only other way
+# shown to give the interactive session a first message is a pipe on standard
+# input, which a terminal started by tenawa does not have. No option opens the
+# interactive session with a prompt. So the agent is started as plain `amp`,
+# without the prompt (`prompt_sent: false`), and the caller sends the prompt
+# afterwards with `say`, once the session is ready.
+prompt_args = []
+
+# The help shows no option that turns permission questions off. It names a
+# setting for that (`amp.dangerouslyAllowAll` in the settings file), and tenawa
+# does not read or change the settings of an agent. So the list is empty: in
+# the start mode `bypass` tenawa adds nothing, the session starts as in `ask`,
+# and the result says `bypass: false`.
+bypass_args = []
+
+# No option that would make the program report its status was found in its
+# help, and the one run showed `unknown` (at the login question).
+status_args = []

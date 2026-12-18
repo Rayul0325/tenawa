@@ -1,0 +1,37 @@
+[package]
+name = "tenawa-store"
+description = "tenawa file store: settings, connections, alert targets, ledgers and marks on local disk"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+exclude.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+chrono = { version = "0.4.45", default-features = false, features = ["std", "clock", "serde"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+sha2 = "0.11.1"
+tenawa-core = { version = "0.1.0", path = "../tenawa-core" }
+thiserror = "2.0.21"
+toml = "1.2.1"
+
+# Windows only: reading and writing the owner and the access list of the store's folders and files
+# and making them with a descriptor of their own (decision 0101), and the system's random
+# generator. The version tenawa-engine uses, so nothing new enters Cargo.lock but this edge.
+[target.'cfg(windows)'.dependencies]
+tenawa-win = { version = "0.1.0", path = "../tenawa-win" }
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Security_Cryptography", "Win32_Storage_FileSystem", "Win32_System_Threading"] }
+
+# The tests that run a child at the medium integrity level (`tests/windows_medium.rs`) use the rig of
+# the testkit. The testkit depends on no tenawa crate, so this makes no cycle.
+[dev-dependencies]
+tenawa-testkit = { path = "../tenawa-testkit" }

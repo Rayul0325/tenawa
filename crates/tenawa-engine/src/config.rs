@@ -1,0 +1,432 @@
+//! Where the engine is and how it may be started. Everything is an explicit
+//! value; [`EngineConfig::from_env`] derives the defaults from an environment
+//! lookup the entry point passes in.
+
+use std::collections::BTreeMap;
+#[cfg(unix)]
+use std::fs;
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+pub use tenawa_core::EngineStart;
+
+/// The engine's directory name under the runtime and state folders.
+const ENGINE_DIR: &str = "herdr-core";
+/// The engine session used when `HC_SESSION` is not set.
+const DEFAULT_SESSION: &str = "default";
+/// The login shell used when `SHELL` is not set.
+const FALLBACK_SHELL: &str = "/bin/sh";
+/// The variable that names the user's runtime folder.
+const RUNTIME_DIR_KEY: &str = "XDG_RUNTIME_DIR";
+
+/// The variables [`EngineConfig::from_env`] hands to the login shell that
+/// starts the engine: who and where the person is, and where the engine keeps
+/// its socket and state. Everything else comes from the login shell itself.
+/// The identity of a terminal the caller may be running in is never among
+/// them.
+pub const START_ENV_KEYS: [&str; 20] = [
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "SHELL",
+    "PATH",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "TZ",
+    "TMPDIR",
+    "SSH_AUTH_SOCK",
+    "DISPLAY",
+    "WAYLAND_DISPLAY",
+    "XDG_RUNTIME_DIR",
+    "XDG_STATE_HOME",
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+    "XDG_CACHE_HOME",
+    "HC_SESSION",
+    "HC_SOCKET",
+];
+
+/// Everything needed to reach this computer's engine and, when allowed, to
+/// start it. No field is read from the process behind the caller's back.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EngineConfig {
+    /// The engine's Unix socket.
+    pub socket: PathBuf,
+    /// The engine program. A bare name (`hc`) is found by the login shell.
+    pub program: PathBuf,
+    /// The person's login shell; it starts the engine so that the engine gets
+    /// the login environment.
+    pub login_shell: PathBuf,
+    /// The complete environment handed to that login shell.
+    pub env: BTreeMap<String, String>,
+    /// Who may start a stopped engine.
+    pub start: EngineStart,
+}
+
+impl EngineConfig {
+    /// The defaults for this computer, from an environment lookup: the socket
+    /// by the engine's own rule ([`socket_path_from`]), the program `hc`, the
+    /// login shell from `SHELL` (else `/bin/sh`) and the variables named in
+    /// [`START_ENV_KEYS`]. `None` when the socket location cannot be known.
+    /// Empty values count as unset.
+    ///
+    /// Entry points pass a lookup wrapped with [`with_runtime_dir`], so that
+    /// the socket is where the engine listens when `XDG_RUNTIME_DIR` is not
+    /// set on Linux.
+    pub fn from_env(env: impl Fn(&str) -> Option<String>, start: EngineStart) -> Option<EngineConfig> {
+        let get = |key: &str| env(key).filter(|value| !value.is_empty());
+        let socket = socket_path_from(get)?;
+        let login_shell = get("SHELL").map_or_else(|| PathBuf::from(FALLBACK_SHELL), PathBuf::from);
+        let env = START_ENV_KEYS
+            .iter()
+            .filter_map(|key| get(key).map(|value| ((*key).to_string(), value)))
+            .collect();
+        Some(EngineConfig {
+            socket,
+            program: PathBuf::from(tenawa_core::engine::PROGRAM),
+            login_shell,
+            env,
+            start,
+        })
+    }
+}
+
+/// The engine socket, by the engine's own rule: `$HC_SOCKET`, else
+/// `$XDG_RUNTIME_DIR/herdr-core/<session>.sock`, else
+/// `${XDG_STATE_HOME:-$HOME/.local/state}/herdr-core/<session>/<session>.sock`,
+/// where `<session>` is `$HC_SESSION` or `default`. Empty values count as
+/// unset. `None` when none of these is known.
+///
+/// On Linux the engine also uses `/run/user/<uid>` when `XDG_RUNTIME_DIR` is
+/// not set. This function stays a pure function of the lookup: wrap the
+/// lookup with [`with_runtime_dir`] to take that into account.
+pub fn socket_path_from(env: impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
+    if cfg!(windows) {
+        return Some(windows_socket_path_from(env));
+    }
+    let get = |key: &str| env(key).filter(|value| !value.is_empty());
+    if let Some(socket) = get("HC_SOCKET") {
+        return Some(PathBuf::from(socket));
+    }
+    let session = get("HC_SESSION").unwrap_or_else(|| DEFAULT_SESSION.to_string());
+    let file = format!("{session}.sock");
+    if let Some(runtime) = get(RUNTIME_DIR_KEY) {
+        return Some(PathBuf::from(runtime).join(ENGINE_DIR).join(file));
+    }
+    let state = get("XDG_STATE_HOME")
+        .map(PathBuf::from)
+        .or_else(|| get("HOME").map(|home| PathBuf::from(home).join(".local").join("state")))?;
+    Some(state.join(ENGINE_DIR).join(&session).join(file))
+}
+
+/// What stands for the engine's socket on Windows (decision 0100): `HC_SOCKET`
+/// when it is set (a pipe name, seen honoured by the engine), otherwise the
+/// path that means "look for the pipe `herdr-core-<anything>-<session>.sock`
+/// of this session" (`HC_SESSION` or `default`). The pipe's name is never
+/// computed (the engine drops characters of the account's name), and nothing
+/// of the environment but these two variables matters. Used by
+/// [`socket_path_from`] on Windows; a pure function, so it is tested everywhere.
+pub fn windows_socket_path_from(env: impl Fn(&str) -> Option<String>) -> PathBuf {
+    let get = |key: &str| env(key).filter(|value| !value.is_empty());
+    if let Some(socket) = get("HC_SOCKET") {
+        return PathBuf::from(socket);
+    }
+    let session = get("HC_SESSION").unwrap_or_else(|| DEFAULT_SESSION.to_string());
+    PathBuf::from(crate::pipe_trust::session_pipe_path(&session))
+}
+
+/// The runtime folder the engine uses when `XDG_RUNTIME_DIR` is not set, or
+/// `None` where it would use its state folder instead.
+///
+/// The engine's documented rule: "On Unix, sockets live under
+/// `$XDG_RUNTIME_DIR/herdr-core/` when set. Otherwise core uses
+/// `/run/user/<uid>/herdr-core/` if that runtime directory exists, then falls
+/// back to the session's state directory." So this answers `/run/user/<uid>`
+/// when that folder exists, and nothing otherwise (always nothing on macOS,
+/// which has no such folder).
+///
+/// This is the one function here that looks at the computer itself. `root`
+/// is the filesystem root, `/` outside tests: the user id is the owner of
+/// `<root>/proc/self` (this process, as Linux shows it), and the folder
+/// probed is `<root>/run/user/<uid>`. An entry point calls it once and hands
+/// the answer to [`with_runtime_dir`].
+#[cfg(unix)]
+pub fn assumed_runtime_dir(root: &Path) -> Option<PathBuf> {
+    // `metadata` follows the `/proc/self` link to the process's own folder,
+    // which belongs to the process's user (the link itself belongs to root).
+    let uid = fs::metadata(root.join("proc").join("self")).ok()?.uid();
+    let runtime = root.join("run").join("user").join(uid.to_string());
+    runtime.is_dir().then_some(runtime)
+}
+
+/// On Windows there is no such folder: the engine's rule there is not known,
+/// so nothing is assumed.
+#[cfg(windows)]
+pub fn assumed_runtime_dir(_root: &Path) -> Option<PathBuf> {
+    None
+}
+
+/// An environment lookup that answers `XDG_RUNTIME_DIR` with `runtime_dir`
+/// when the variable is unset or empty, and is `env` in every other respect.
+///
+/// Entry points use it so that [`EngineConfig::from_env`] and
+/// [`socket_path_from`] find the engine where it really listens:
+/// `EngineConfig::from_env(with_runtime_dir(env, assumed_runtime_dir(Path::new("/"))), start)`.
+/// With `None` the lookup is unchanged.
+pub fn with_runtime_dir<F>(env: F, runtime_dir: Option<PathBuf>) -> impl Fn(&str) -> Option<String>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let assumed = runtime_dir.and_then(|folder| folder.to_str().map(str::to_string));
+    move |key| {
+        let value = env(key);
+        if key == RUNTIME_DIR_KEY && value.as_deref().is_none_or(str::is_empty) {
+            return assumed.clone().or(value);
+        }
+        value
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    fn lookup(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
+        let map: HashMap<String, String> =
+            pairs.iter().map(|(key, value)| ((*key).to_string(), (*value).to_string())).collect();
+        move |key| map.get(key).cloned()
+    }
+
+    #[cfg(unix)]
+    fn socket(pairs: &[(&str, &str)]) -> Option<PathBuf> {
+        socket_path_from(lookup(pairs))
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn socket_rule_in_order() {
+        let all = [
+            ("HC_SOCKET", "/x/explicit.sock"),
+            ("XDG_RUNTIME_DIR", "/run/u"),
+            ("XDG_STATE_HOME", "/state"),
+            ("HOME", "/h"),
+            ("HC_SESSION", "work"),
+        ];
+        assert_eq!(socket(&all), Some(PathBuf::from("/x/explicit.sock")));
+        assert_eq!(socket(&all[1..]), Some(PathBuf::from("/run/u/herdr-core/work.sock")));
+        assert_eq!(socket(&all[2..]), Some(PathBuf::from("/state/herdr-core/work/work.sock")));
+        assert_eq!(socket(&all[3..]), Some(PathBuf::from("/h/.local/state/herdr-core/work/work.sock")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn session_defaults_and_empty_counts_as_unset() {
+        assert_eq!(
+            socket(&[("HOME", "/h")]),
+            Some(PathBuf::from("/h/.local/state/herdr-core/default/default.sock"))
+        );
+        assert_eq!(
+            socket(&[("HC_SOCKET", ""), ("XDG_RUNTIME_DIR", ""), ("HC_SESSION", ""), ("HOME", "/h")]),
+            Some(PathBuf::from("/h/.local/state/herdr-core/default/default.sock"))
+        );
+        assert_eq!(socket(&[]), None);
+        assert_eq!(socket(&[("HOME", "")]), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn defaults_from_an_environment_lookup() {
+        let config = EngineConfig::from_env(
+            lookup(&[
+                ("HOME", "/h"),
+                ("SHELL", "/bin/zsh"),
+                ("PATH", "/usr/bin"),
+                ("HC_SESSION", "work"),
+                ("HC_TERMINAL_ID", "t7"),
+                ("HC_TERMINAL_SOCKET", "/real/engine.sock"),
+                ("SOME_SECRET", "s3cret"),
+            ]),
+            EngineStart::Own,
+        )
+        .unwrap();
+        assert_eq!(config.socket, PathBuf::from("/h/.local/state/herdr-core/work/work.sock"));
+        assert_eq!(config.program, PathBuf::from("hc"));
+        assert_eq!(config.login_shell, PathBuf::from("/bin/zsh"));
+        assert_eq!(config.start, EngineStart::Own);
+        let keys: Vec<&str> = config.env.keys().map(String::as_str).collect();
+        // Only the named variables travel: never a terminal identity or anything else.
+        assert_eq!(keys, ["HC_SESSION", "HOME", "PATH", "SHELL"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn login_shell_falls_back_and_unknown_socket_is_none() {
+        let config = EngineConfig::from_env(lookup(&[("HOME", "/h")]), EngineStart::External).unwrap();
+        assert_eq!(config.login_shell, PathBuf::from("/bin/sh"));
+        // An empty value counts as unset here too.
+        let config =
+            EngineConfig::from_env(lookup(&[("HOME", "/h"), ("SHELL", ""), ("LANG", "")]), EngineStart::Own)
+                .unwrap();
+        assert_eq!(config.login_shell, PathBuf::from("/bin/sh"));
+        assert_eq!(config.env.keys().map(String::as_str).collect::<Vec<_>>(), ["HOME"]);
+        assert_eq!(EngineConfig::from_env(lookup(&[("SHELL", "/bin/zsh")]), EngineStart::Own), None);
+    }
+
+    /// A scratch folder standing in for the filesystem root; removed on drop.
+    #[cfg(unix)]
+    struct Root(PathBuf);
+
+    #[cfg(unix)]
+    impl Root {
+        fn new(name: &str) -> Root {
+            let root = std::env::temp_dir().join(format!("tenawa-rt-{}-{name}", std::process::id()));
+            fs::create_dir_all(&root).unwrap();
+            Root(root)
+        }
+
+        /// This process as `/proc/self` shows it: a folder owned by its user.
+        fn with_process(self) -> Root {
+            fs::create_dir_all(self.0.join("proc").join("self")).unwrap();
+            self
+        }
+
+        fn uid(&self) -> u32 {
+            fs::metadata(&self.0).unwrap().uid()
+        }
+
+        fn runtime_dir(&self, uid: u32) -> PathBuf {
+            self.0.join("run").join("user").join(uid.to_string())
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for Root {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_runtime_folder_is_assumed_only_where_the_engine_would_use_it() {
+        // The user's runtime folder exists: the engine puts its sockets there.
+        let root = Root::new("exists").with_process();
+        let uid = root.uid();
+        fs::create_dir_all(root.runtime_dir(uid)).unwrap();
+        assert_eq!(assumed_runtime_dir(&root.0), Some(root.runtime_dir(uid)));
+
+        // It does not exist: the engine falls back to the state folder.
+        let root = Root::new("absent").with_process();
+        fs::create_dir_all(root.0.join("run").join("user")).unwrap();
+        assert_eq!(assumed_runtime_dir(&root.0), None);
+
+        // Only this user's folder counts, not a neighbour's.
+        let root = Root::new("neighbour").with_process();
+        fs::create_dir_all(root.runtime_dir(root.uid() + 1)).unwrap();
+        assert_eq!(assumed_runtime_dir(&root.0), None);
+
+        // Something of that name that is not a folder is not a runtime folder.
+        let root = Root::new("file").with_process();
+        fs::create_dir_all(root.0.join("run").join("user")).unwrap();
+        fs::write(root.runtime_dir(root.uid()), "").unwrap();
+        assert_eq!(assumed_runtime_dir(&root.0), None);
+
+        // The user cannot be told (no /proc/self, as on macOS): nothing is assumed.
+        let root = Root::new("nobody");
+        fs::create_dir_all(root.runtime_dir(root.uid())).unwrap();
+        assert_eq!(assumed_runtime_dir(&root.0), None);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn nothing_is_assumed_on_macos() {
+        assert_eq!(assumed_runtime_dir(Path::new("/")), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_adapter_fills_only_a_missing_runtime_dir() {
+        let assumed = || Some(PathBuf::from("/run/user/1000"));
+        let base = [("HOME", "/h"), ("HC_SESSION", "work"), ("LANG", "")];
+        let get = |pairs: &[(&str, &str)], key: &str| with_runtime_dir(lookup(pairs), assumed())(key);
+
+        // Unset or empty: answered with the assumed folder.
+        assert_eq!(get(&base, "XDG_RUNTIME_DIR").as_deref(), Some("/run/user/1000"));
+        let empty = [("XDG_RUNTIME_DIR", ""), ("HOME", "/h")];
+        assert_eq!(get(&empty, "XDG_RUNTIME_DIR").as_deref(), Some("/run/user/1000"));
+        // Set: left alone.
+        let set = [("XDG_RUNTIME_DIR", "/custom/run"), ("HOME", "/h")];
+        assert_eq!(get(&set, "XDG_RUNTIME_DIR").as_deref(), Some("/custom/run"));
+        // Every other variable is answered exactly as before.
+        assert_eq!(get(&base, "HOME").as_deref(), Some("/h"));
+        assert_eq!(get(&base, "LANG").as_deref(), Some(""));
+        assert_eq!(get(&base, "XDG_STATE_HOME"), None);
+        // Nothing to assume: the lookup is unchanged.
+        assert_eq!(with_runtime_dir(lookup(&base), None)("XDG_RUNTIME_DIR"), None);
+        assert_eq!(with_runtime_dir(lookup(&empty), None)("XDG_RUNTIME_DIR").as_deref(), Some(""));
+        // A folder that cannot be written as text is not offered.
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let odd = PathBuf::from(std::ffi::OsStr::from_bytes(b"/run/user/\xff"));
+            assert_eq!(with_runtime_dir(lookup(&base), Some(odd))("XDG_RUNTIME_DIR"), None);
+        }
+
+        // The socket then is where the engine listens, and HC_SOCKET still wins.
+        assert_eq!(
+            socket_path_from(with_runtime_dir(lookup(&base), assumed())),
+            Some(PathBuf::from("/run/user/1000/herdr-core/work.sock"))
+        );
+        assert_eq!(
+            socket_path_from(with_runtime_dir(lookup(&set), assumed())),
+            Some(PathBuf::from("/custom/run/herdr-core/default.sock"))
+        );
+        let explicit = [("HC_SOCKET", "/x/explicit.sock"), ("HOME", "/h")];
+        assert_eq!(
+            socket_path_from(with_runtime_dir(lookup(&explicit), assumed())),
+            Some(PathBuf::from("/x/explicit.sock"))
+        );
+        // The same lookup gives the whole configuration, start environment included.
+        let config =
+            EngineConfig::from_env(with_runtime_dir(lookup(&base), assumed()), EngineStart::Own).unwrap();
+        assert_eq!(config.socket, PathBuf::from("/run/user/1000/herdr-core/work.sock"));
+        assert_eq!(config.env.get("XDG_RUNTIME_DIR").map(String::as_str), Some("/run/user/1000"));
+    }
+
+    #[test]
+    fn on_windows_the_socket_is_a_pipe_name_or_a_look_for_the_session() {
+        let path = |pairs: &[(&str, &str)]| windows_socket_path_from(lookup(pairs));
+        assert_eq!(
+            path(&[("HC_SOCKET", r"\\.\pipe\tnw-probe-hcsock"), ("HC_SESSION", "work")]),
+            PathBuf::from(r"\\.\pipe\tnw-probe-hcsock")
+        );
+        assert_eq!(path(&[("HC_SESSION", "work")]), PathBuf::from(r"\\.\pipe\herdr-core-*-work.sock"));
+        assert_eq!(path(&[]), PathBuf::from(r"\\.\pipe\herdr-core-*-default.sock"));
+        // Empty counts as unset, and HOME, the runtime folder and the state folder do not matter.
+        assert_eq!(
+            path(&[("HC_SOCKET", ""), ("HC_SESSION", ""), ("HOME", "/h"), ("XDG_RUNTIME_DIR", "/run/u")]),
+            PathBuf::from(r"\\.\pipe\herdr-core-*-default.sock")
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn on_windows_the_configuration_needs_no_home() {
+        let config =
+            EngineConfig::from_env(lookup(&[("HC_SESSION", "tw1a2b3c4d")]), EngineStart::External).unwrap();
+        assert_eq!(config.socket, PathBuf::from(r"\\.\pipe\herdr-core-*-tw1a2b3c4d.sock"));
+    }
+
+    #[test]
+    fn setting_words() {
+        assert_eq!(EngineStart::parse("self"), Some(EngineStart::Own));
+        assert_eq!(EngineStart::parse("external"), Some(EngineStart::External));
+        assert_eq!(EngineStart::parse("auto"), None);
+        for start in [EngineStart::Own, EngineStart::External] {
+            assert_eq!(EngineStart::parse(start.as_str()), Some(start));
+            assert_eq!(serde_json::to_value(start).unwrap(), serde_json::json!(start.as_str()));
+        }
+    }
+}

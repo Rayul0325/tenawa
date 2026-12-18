@@ -1,0 +1,9 @@
+# Line endings are fixed in the repository: every text file is checked out
+# with LF, also on Windows, so that what is read from the working tree
+# (shape checks, tests that compare text, the installer scripts) is the same
+# on every computer.
+* text=auto eol=lf
+
+# Binary files, never touched by line-end conversion.
+*.gif binary
+*.png binary

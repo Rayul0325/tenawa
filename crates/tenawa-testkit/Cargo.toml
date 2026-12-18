@@ -1,0 +1,39 @@
+[package]
+name = "tenawa-testkit"
+description = "tenawa test helper: isolated engine space for tests (not published)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+publish = false
+
+[lints]
+workspace = true
+
+# Unix only: the agent stand-in, the encrypted front and the shell shim (see `src/lib.rs`).
+[target.'cfg(unix)'.dependencies]
+portable-pty = "0.9.0"
+rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
+tokio = { version = "1.54.1", features = ["io-util", "macros", "net", "rt", "sync", "time"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12"] }
+
+# Windows only: the rig that runs a child at the Medium integrity level (`src/rig/lowered.rs`). The
+# version tenawa-engine uses; only more of its features are switched on.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_NetworkManagement_IpHelper", "Win32_Networking_WinSock", "Win32_Security", "Win32_System_Console", "Win32_System_JobObjects", "Win32_System_Pipes", "Win32_System_Threading"] }
+
+# The guard of the Windows engine space (decision 0100). It is built for every platform, so that its
+# decision is tested everywhere; only Windows runs it.
+[[bin]]
+name = "tnw-engine-guard"
+path = "src/bin/tnw-engine-guard.rs"
+
+# The stand-ins and helpers of the rig that keeps a child running (a stand-in service that exits on a console
+# break, the program that sends the break, a program that says its token): one program with a word for each, built
+# for every platform and run only on Windows. It is not the product.
+[[bin]]
+name = "tnw-rig-helper"
+path = "src/bin/tnw-rig-helper.rs"

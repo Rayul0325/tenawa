@@ -1,0 +1,93 @@
+# Built-in agent definition: Kilo Code CLI (`kilo`).
+# Options were read from `kilo --help` and from the help of `kilo run`, `daemon`,
+# `session`, `remote` and `config` (Kilo 7.9.0) on 2026-12-17, from the vendor's
+# own release archive (GitHub release v7.9.0, `kilo-darwin-arm64.zip`, its
+# SHA-256 equal to the line of the release's `kilo-cli-SHA256SUMS`) unpacked in a
+# scratch folder, with an empty home and the network denied. Only `--version`,
+# `--help`, `<subcommand> --help` and flags followed by `--help` or `--version`
+# were run.
+# On 2026-12-17 it was started for real through tenawa in an isolated lab
+# (7.9.0, one run per start mode, one Mac): the program under a sandbox with the
+# network denied but a local loopback listener allowed, an empty home, signed
+# out, no model call; a third run (named "online" in the lab's files) is said to
+# have had the outside network on (the sandbox profile of that run is not
+# stored). Seen: argv `kilo --prompt=<prompt>` (and `kilo --auto
+# --prompt=<prompt>` for bypass), `prompt_sent: true`; recognised as `agent:
+# kilo`, `program: kilo`; a "Connect a provider" list covering the screen, with
+# the first word of the prompt ("Say") visible in the input box behind it
+# (whether the prompt was submitted was not seen); the state `unknown`
+# throughout (title "Kilo CLI" from the second second on); the "online" run
+# showed the same list. Without a loopback listener the program printed "Kilo
+# sign-in could not start its local listener. Retry the command." in a manual
+# run (so a sandbox or a computer that does not let it listen on loopback stops
+# it; the lab's files do not hold how fast a tenawa session ended then).
+# The format is described in `definitions/example.toml`.
+#
+# Kilo is a fork of OpenCode (its log line names `opencode`), and `opencode` is
+# built in. The help of the two is alike in the parts a definition uses (the
+# default command `kilo [project]`, `--prompt`, `--auto`), and this file says only
+# what kilo's own help and files showed; nothing is copied from `opencode.toml`
+# by resemblance. What differs here: the program name (`kilo`, `kilocode`), and
+# that nothing is claimed about status or logs (see the end).
+
+name = "kilo"
+
+# The release archive holds a native executable: the OS reports the name
+# `kilo`. The npm package `@kilocode/cli` (read with the install scripts
+# switched off, not run) has two bin names, `kilo` and `kilocode`, one node
+# launcher script that runs the native program as a child with the terminal
+# inherited; the package's install step hard-links the platform binary to
+# `bin/.kilo` (a leading dot) and the launcher prefers that file. So four names
+# can show: the launcher script (`node`, script `kilo` or `kilocode`, by the
+# name it was started under) and the child (`kilo`, or `.kilo`). All four are
+# covered below. Seen on 2026-12-17: the native program ran as one process,
+# `kilo`, with no launcher above it. `opencode` and `kilo` are told
+# apart by these names and nothing else: `tests/recognize.rs` runs both in one
+# table. Another program that is also called `kilo` would be recognised as
+# this agent.
+programs = ["kilo", "kilocode", ".kilo"]
+interpreters = ["node"]
+
+# `kilo [project]` starts the terminal interface ("start kilo tui", `[default]`);
+# its one positional argument is a folder (`path to start kilo in`), not a prompt.
+command = ["kilo"]
+
+# `--prompt`: "prompt to use". `kilo run [message..]` is "run kilo with a message",
+# one-shot per its help (its `-i, --interactive` is "direct interactive
+# split-footer mode", a different interface that is not used here). The value is
+# attached with `=`, so a prompt that starts with `-` or names a subcommand stays
+# the value of the option (so no list of its commands is needed here; `generate` and
+# `account`, which its help does not list, answer `kilo generate --help` and
+# `kilo account --help` with their own usage, found on 2026-12-17 by trying 196
+# plausible names (in a second pass that compared each output with the main help), so other hidden commands are NOT ruled
+# out): seen once, as for OpenCode, `kilo --prompt=upgrade
+# --help` printed the help of `kilo` and not of `kilo upgrade`. That the program
+# takes the prompt as its first message in the terminal interface was NOT seen:
+# the provider list covered the screen (2026-12-17, 7.9.0; see the top).
+prompt_args = ["--prompt={prompt}"]
+
+# `--auto`: "auto-approve permissions that are not explicitly denied
+# (dangerous!)", `[boolean] [default: false]`. Its default is not to approve, so
+# the start mode `ask` adds nothing and bypass adds the bare option. (`--auto`,
+# `--auto=false` and `--mini` followed by `--version` printed the version, which
+# proves little: `--version` is answered first.)
+# Seen on 2026-12-17 (7.9.0): `kilo --auto --prompt=<prompt>` was accepted and
+# the program started as without it; the effect on a permission question was
+# NOT seen (no model).
+bypass_args = ["--auto"]
+
+# No option that makes the program report its status was found in its help.
+# Seen on 2026-12-17 (7.9.0, signed out): `unknown` and nothing else (the
+# plug-in that gives OpenCode a status is OpenCode's: nothing here says it works
+# for Kilo). `[history]` and `limits` are left out for the same reason: its
+# `session`, `export` and `db` commands read a store of its own, and no format is
+# named in the help.
+status_args = []
+
+# What a person who starts it should know (from the help, not seen): it needs a
+# provider or a Kilo account (`kilo auth`) before there is a model; `kilo
+# upgrade` and `kilo uninstall` change the installation, and whether it updates
+# itself was not seen; it has `daemon`, `serve` and `remote` commands for
+# background servers and a relay; even `--help` writes cache, state and data
+# folders into the home (`~/.cache/kilo`, `~/.local/state/kilo`,
+# `~/.local/share/kilo`); and `kilo console` is marked deprecated.

@@ -1,0 +1,36 @@
+[package]
+name = "tenawa-setup"
+description = "tenawa setup: preparation, outside address, auto-start and removal"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+exclude.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls-no-provider"] }
+rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-platform-verifier = "0.7.1"
+serde_json = "1.0.154"
+sha2 = "0.11.1"
+tenawa-capture = { version = "0.1.0", path = "../tenawa-capture" }
+tenawa-core = { version = "0.1.0", path = "../tenawa-core" }
+tenawa-engine = { version = "0.1.0", path = "../tenawa-engine" }
+tenawa-store = { version = "0.1.0", path = "../tenawa-store" }
+thiserror = "2.0.21"
+tokio = { version = "1.54.1", features = ["rt", "time"] }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1.6", features = ["process"] }
+
+[dev-dependencies]
+portable-pty = "0.9.0"
+tenawa-testkit = { path = "../tenawa-testkit" }

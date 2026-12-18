@@ -1,0 +1,4368 @@
+#![cfg(unix)]
+//! The ways to install, run for real against scratch folders: the packing
+//! scripts the release workflow uses, the install script, the Homebrew formula
+//! command and the npm packages.
+//!
+//! Nothing here reaches the network, a registry or the home folder of the
+//! person running the tests: archives are served from `127.0.0.1` on a port
+//! the system picks (or from a `file://` folder), and every script runs with a
+//! clean environment whose `HOME` and `TMPDIR` are scratch folders.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use serde_json::Value;
+use std::fs;
+use std::io::{Read, Write};
+use std::net::TcpListener;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::thread;
+
+// The lists of what is published and what is left out of the public tree are the program's own.
+#[path = "../src/public.rs"]
+#[allow(dead_code)]
+mod public;
+
+/// The builds tenawa ships. Every install path must know exactly these.
+const TARGETS: [&str; 4] = [
+    "aarch64-apple-darwin",
+    "x86_64-apple-darwin",
+    "aarch64-unknown-linux-musl",
+    "x86_64-unknown-linux-musl",
+];
+
+/// The workspace version: the one the built program reports.
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// A stand-in for a build this computer cannot run: says what tenawa says.
+const FAKE_PROGRAM: &str = "#!/bin/sh\necho \"tenawa 0.0.0-fake\"\n";
+
+fn root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().to_path_buf()
+}
+
+fn archive(target: &str) -> String {
+    format!("tenawa-{target}.tar.gz")
+}
+
+/// The build for the computer running the tests.
+fn host_target() -> &'static str {
+    match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("macos", "aarch64") => "aarch64-apple-darwin",
+        ("macos", "x86_64") => "x86_64-apple-darwin",
+        ("linux", "aarch64") => "aarch64-unknown-linux-musl",
+        ("linux", "x86_64") => "x86_64-unknown-linux-musl",
+        other => panic!("tenawa has no build for {other:?}"),
+    }
+}
+
+fn find_program(name: &str) -> Option<PathBuf> {
+    let paths = std::env::var_os("PATH")?;
+    std::env::split_paths(&paths).map(|folder| folder.join(name)).find(|candidate| candidate.is_file())
+}
+
+/// The optional program `name`, or a visible line saying the check is skipped.
+fn optional_program(name: &str) -> Option<PathBuf> {
+    let found = find_program(name);
+    if found.is_none() {
+        let _ = writeln!(std::io::stderr(), "SKIPPED: {name} is not installed");
+    }
+    found
+}
+
+fn text(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+/// The `tenawa` program this test run built. `cargo test --workspace` (what
+/// `just check` runs) builds it before any test starts, into the folder where
+/// cargo puts the programs of the workspace: next to `xtask`. No second cargo
+/// is started for it: a cargo started from inside a test sees a different
+/// environment and would rebuild half the workspace, every run.
+fn program() -> &'static Path {
+    static PROGRAM: OnceLock<PathBuf> = OnceLock::new();
+    PROGRAM.get_or_init(|| {
+        let built = Path::new(env!("CARGO_BIN_EXE_xtask")).with_file_name("tenawa");
+        assert!(
+            built.is_file(),
+            "{} is not built. Run `just dist-test` or `cargo test --workspace`, which build it first.",
+            built.display()
+        );
+        built
+    })
+}
+
+/// A scratch folder inside cargo's own temporary folder, deleted when dropped.
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new() -> Scratch {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let name = format!("dist-{}-{}", std::process::id(), COUNTER.fetch_add(1, Ordering::Relaxed));
+        let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
+        let _ = fs::remove_dir_all(&folder);
+        for inside in ["home", "tmp", "cwd", "fakebin"] {
+            fs::create_dir_all(folder.join(inside)).unwrap();
+        }
+        Scratch(folder)
+    }
+
+    fn path(&self, inside: &str) -> PathBuf {
+        self.0.join(inside)
+    }
+
+    /// A command with a clean environment: scratch home, scratch temporary
+    /// folder, and only the system folders (after `fakebin`) on `PATH`.
+    fn command(&self, program: impl AsRef<std::ffi::OsStr>) -> Command {
+        let mut command = Command::new(program);
+        command
+            .env_clear()
+            .env("PATH", format!("{}:/usr/bin:/bin", self.path("fakebin").display()))
+            .env("HOME", self.path("home"))
+            .env("TMPDIR", self.path("tmp"))
+            .current_dir(self.path("cwd"))
+            .stdin(Stdio::null());
+        command
+    }
+
+    /// Runs a script of `dist/` with `sh`.
+    fn script(&self, name: &str, args: &[&str]) -> Output {
+        self.command("/bin/sh").arg(root().join("dist").join(name)).args(args).output().unwrap()
+    }
+
+    /// Packs `program` as the build `target` into `<scratch>/<into>`, through
+    /// the script the release workflow uses.
+    fn pack(&self, target: &str, program: &Path, into: &str) -> Output {
+        let out = self.path(into);
+        self.script("pack.sh", &[target, program.to_str().unwrap(), out.to_str().unwrap()])
+    }
+
+    /// Writes an executable file and returns its path.
+    fn executable(&self, inside: &str, content: &str) -> PathBuf {
+        let path = self.path(inside);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, content).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    /// Makes `uname` say this computer is something else.
+    fn pretend_to_be(&self, system: &str, processor: &str) {
+        let script = format!(
+            "#!/bin/sh\ncase \"$1\" in\n  -s) echo '{system}' ;;\n  -m) echo '{processor}' ;;\n  *) exit 1 ;;\nesac\n"
+        );
+        self.executable("fakebin/uname", &script);
+    }
+
+    /// A release folder laid out like the releases address: the real program
+    /// packed for this computer, under `download/v<VERSION>/` and
+    /// `latest/download/`.
+    fn release(&self) -> PathBuf {
+        let (name, serve) = (archive(host_target()), self.path("serve"));
+        for folder in [format!("download/v{VERSION}"), "latest/download".to_string()] {
+            fs::create_dir_all(serve.join(&folder)).unwrap();
+            for file in [name.clone(), format!("{name}.sha256")] {
+                fs::copy(packed_program().join(&file), serve.join(&folder).join(&file)).unwrap();
+            }
+        }
+        serve
+    }
+
+    /// Runs the install script with `shell`.
+    fn install(&self, shell: &str, args: &[&str], env: &[(&str, &str)]) -> Output {
+        self.command(shell)
+            .arg(root().join("dist/install.sh"))
+            .args(args)
+            .envs(env.iter().copied())
+            .output()
+            .unwrap()
+    }
+
+    /// Nothing is left behind in the scratch temporary folder or next to the
+    /// installed program.
+    fn assert_no_leftovers(&self, install_dir: &Path) {
+        assert_eq!(fs::read_dir(self.path("tmp")).unwrap().count(), 0, "the temporary folder is empty again");
+        if install_dir.exists() {
+            for entry in fs::read_dir(install_dir).unwrap() {
+                let name = entry.unwrap().file_name();
+                assert_eq!(name, "tenawa", "only the program is in the install folder");
+            }
+        }
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// The real program packed once for this computer; every test copies from it.
+fn packed_program() -> &'static Path {
+    static PACKED: OnceLock<PathBuf> = OnceLock::new();
+    PACKED.get_or_init(|| {
+        let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join("dist-packed");
+        let _ = fs::remove_dir_all(&folder);
+        let scratch = Scratch::new();
+        let output = scratch.pack(host_target(), program(), "out");
+        assert!(output.status.success(), "{}", text(&output.stderr));
+        fs::rename(scratch.path("out"), &folder).unwrap();
+        folder
+    })
+}
+
+/// A small file server on `127.0.0.1`, on a port the system picks, that
+/// remembers what was asked for.
+struct Server {
+    address: String,
+    requests: Arc<Mutex<Vec<String>>>,
+}
+
+impl Server {
+    fn start(folder: PathBuf) -> Server {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&requests);
+        thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let mut head = Vec::new();
+                let mut byte = [0u8; 1];
+                while !head.ends_with(b"\r\n\r\n") && matches!(stream.read(&mut byte), Ok(1)) {
+                    head.push(byte[0]);
+                }
+                let path = text(&head).split_whitespace().nth(1).unwrap_or("/").to_string();
+                seen.lock().unwrap().push(path.clone());
+                let file = folder.join(path.trim_start_matches('/'));
+                let response = match fs::read(&file) {
+                    Ok(body) if !path.contains("..") => {
+                        let mut response = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        )
+                        .into_bytes();
+                        response.extend(body);
+                        response
+                    }
+                    _ => b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
+                };
+                let _ = stream.write_all(&response);
+            }
+        });
+        Server { address, requests }
+    }
+
+    fn requests(&self) -> Vec<String> {
+        self.requests.lock().unwrap().clone()
+    }
+}
+
+/// `tenawa --version` of an installed copy, run with a clean environment.
+fn reported_version(scratch: &Scratch, installed: &Path) -> String {
+    let output = scratch.command(installed).arg("--version").output().unwrap();
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    text(&output.stdout).trim().to_string()
+}
+
+// ---------------------------------------------------------------------------
+// Packing
+// ---------------------------------------------------------------------------
+
+#[test]
+fn the_archive_holds_the_program_and_both_notices_and_matches_its_checksum() {
+    let scratch = Scratch::new();
+    let fake = scratch.executable("built/tenawa", FAKE_PROGRAM);
+    for target in TARGETS {
+        let output = scratch.pack(target, &fake, "out");
+        assert!(output.status.success(), "{target}: {}", text(&output.stderr));
+
+        let listing = scratch
+            .command("tar")
+            .arg("-tzf")
+            .arg(scratch.path("out").join(archive(target)))
+            .output()
+            .unwrap();
+        let mut files: Vec<String> =
+            text(&listing.stdout).lines().filter(|line| !line.ends_with('/')).map(str::to_string).collect();
+        files.sort();
+        let inside = |file: &str| format!("tenawa-{target}/{file}");
+        assert_eq!(files, [inside("LICENSE"), inside("THIRD-PARTY-NOTICES.md"), inside("tenawa")]);
+    }
+
+    // The combined list repeats each archive's own checksum file.
+    let output = scratch.script("checksums.sh", &[scratch.path("out").to_str().unwrap()]);
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    let sums = fs::read_to_string(scratch.path("out/SHA256SUMS")).unwrap();
+    assert_eq!(sums.lines().count(), TARGETS.len());
+    for target in TARGETS {
+        let own =
+            fs::read_to_string(scratch.path("out").join(format!("{}.sha256", archive(target)))).unwrap();
+        assert!(sums.contains(own.trim()), "{target}: {own} is not in\n{sums}");
+        let sum = own.split_whitespace().next().unwrap();
+        assert!(sum.len() == 64 && sum.chars().all(|c| c.is_ascii_hexdigit()), "{own}");
+    }
+}
+
+#[test]
+fn packing_refuses_a_build_tenawa_does_not_ship() {
+    let scratch = Scratch::new();
+    let fake = scratch.executable("built/tenawa", FAKE_PROGRAM);
+    let output = scratch.pack("x86_64-pc-windows-msvc", &fake, "out");
+    assert_eq!(output.status.code(), Some(2));
+    assert!(text(&output.stderr).contains("is not a build tenawa ships"), "{}", text(&output.stderr));
+    assert!(!scratch.path("out").exists());
+}
+
+#[test]
+fn the_combined_list_refuses_a_changed_or_a_missing_archive() {
+    let scratch = Scratch::new();
+    let fake = scratch.executable("built/tenawa", FAKE_PROGRAM);
+    for target in TARGETS {
+        assert!(scratch.pack(target, &fake, "out").status.success());
+    }
+    let out = scratch.path("out");
+    let victim = out.join(archive(TARGETS[1]));
+
+    let mut changed = fs::read(&victim).unwrap();
+    changed.push(0);
+    fs::write(&victim, changed).unwrap();
+    let output = scratch.script("checksums.sh", &[out.to_str().unwrap()]);
+    assert!(!output.status.success());
+    assert!(text(&output.stderr).contains("does not match its checksum file"), "{}", text(&output.stderr));
+
+    fs::remove_file(&victim).unwrap();
+    let output = scratch.script("checksums.sh", &[out.to_str().unwrap()]);
+    assert!(!output.status.success());
+    assert!(text(&output.stderr).contains("is missing"), "{}", text(&output.stderr));
+    assert!(!out.join("SHA256SUMS").exists());
+}
+
+// ---------------------------------------------------------------------------
+// The install script
+// ---------------------------------------------------------------------------
+
+#[test]
+fn the_script_installs_the_program_and_it_prints_its_version() {
+    // `sh` is a different shell on macOS and on Linux; `dash` is the strict one.
+    let mut shells = vec!["/bin/sh".to_string()];
+    shells.extend(optional_program("dash").map(|dash| dash.to_str().unwrap().to_string()));
+    for shell in shells {
+        let scratch = Scratch::new();
+        let server = Server::start(scratch.release());
+        let install_dir = scratch.path("programs");
+        let output = scratch.install(
+            &shell,
+            &[
+                "--base-url",
+                &server.address,
+                "--version",
+                VERSION,
+                "--install-dir",
+                install_dir.to_str().unwrap(),
+            ],
+            &[],
+        );
+        let (said, complained) = (text(&output.stdout), text(&output.stderr));
+        assert!(output.status.success(), "{shell}: {said}{complained}");
+
+        let installed = install_dir.join("tenawa");
+        assert_eq!(reported_version(&scratch, &installed), format!("tenawa {VERSION}"));
+        assert_eq!(fs::metadata(&installed).unwrap().permissions().mode() & 0o777, 0o755);
+
+        // It says what it did, where the program is and how to undo it.
+        assert!(said.contains(&format!("tenawa {VERSION} is installed.")), "{said}");
+        assert!(said.contains(&format!("put the program at {}", installed.display())), "{said}");
+        assert!(said.contains(&format!("To undo: rm \"{}\"", installed.display())), "{said}");
+        assert!(said.contains("is not on your PATH"), "{said}");
+        let next = format!("Next:    \"{}\" setup", installed.display());
+        assert_eq!(said.lines().last(), Some(next.as_str()), "{said}");
+        let name = archive(host_target());
+        assert_eq!(
+            server.requests(),
+            [format!("/download/v{VERSION}/{name}"), format!("/download/v{VERSION}/{name}.sha256")]
+        );
+
+        // It put one file in one place: the home folder it was given is untouched.
+        assert_eq!(
+            fs::read_dir(scratch.path("home")).unwrap().count(),
+            0,
+            "nothing was written into the home"
+        );
+        scratch.assert_no_leftovers(&install_dir);
+    }
+}
+
+#[test]
+fn everything_can_come_from_the_environment_and_the_default_folder_is_in_the_home() {
+    let scratch = Scratch::new();
+    let server = Server::start(scratch.release());
+    let local_bin = scratch.path("home/.local/bin");
+    let path = format!("/usr/bin:/bin:{}", local_bin.display());
+    // No option at all: the latest version, into ~/.local/bin of the home it was given.
+    let output = scratch.install("/bin/sh", &[], &[("TENAWA_BASE_URL", &server.address), ("PATH", &path)]);
+    let said = text(&output.stdout);
+    assert!(output.status.success(), "{said}{}", text(&output.stderr));
+    assert_eq!(reported_version(&scratch, &local_bin.join("tenawa")), format!("tenawa {VERSION}"));
+    assert!(server.requests()[0].starts_with("/latest/download/"), "{:?}", server.requests());
+    assert!(!said.contains("is not on your PATH"), "{said}");
+
+    // An option wins over its environment variable, and a second install says it replaced the first.
+    let output = scratch.install(
+        "/bin/sh",
+        &[&format!("--version=v{VERSION}"), &format!("--base-url={}/", server.address)],
+        &[("TENAWA_VERSION", "9.9.9"), ("TENAWA_BASE_URL", "http://127.0.0.1:1"), ("PATH", &path)],
+    );
+    let said = text(&output.stdout);
+    assert!(output.status.success(), "{said}{}", text(&output.stderr));
+    assert!(said.contains("replacing the copy that was there"), "{said}");
+    assert!(server.requests()[2].starts_with(&format!("/download/v{VERSION}/")), "{:?}", server.requests());
+    scratch.assert_no_leftovers(&local_bin);
+}
+
+#[test]
+fn a_folder_on_this_computer_can_be_the_address() {
+    let scratch = Scratch::new();
+    let address = format!("file://{}", scratch.release().display());
+    let install_dir = scratch.path("programs");
+    let output = scratch.install(
+        "/bin/sh",
+        &["--base-url", &address, "--install-dir", install_dir.to_str().unwrap()],
+        &[],
+    );
+    assert!(output.status.success(), "{}{}", text(&output.stdout), text(&output.stderr));
+    assert_eq!(reported_version(&scratch, &install_dir.join("tenawa")), format!("tenawa {VERSION}"));
+}
+
+#[test]
+fn a_wrong_checksum_stops_before_unpacking_and_installs_nothing() {
+    let scratch = Scratch::new();
+    let serve = scratch.release();
+    let sum_file = serve.join(format!("download/v{VERSION}/{}.sha256", archive(host_target())));
+    let honest = fs::read_to_string(&sum_file).unwrap();
+    let first = honest.chars().next().unwrap();
+    let wrong = format!("{}{}", if first == '0' { '1' } else { '0' }, &honest[1..]);
+    fs::write(&sum_file, wrong).unwrap();
+
+    let server = Server::start(serve);
+    let install_dir = scratch.path("programs");
+    let old_copy = scratch.executable("programs/tenawa", "the copy that was already here\n");
+    let output = scratch.install(
+        "/bin/sh",
+        &[
+            "--base-url",
+            &server.address,
+            "--version",
+            VERSION,
+            "--install-dir",
+            install_dir.to_str().unwrap(),
+        ],
+        &[],
+    );
+    let complained = text(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{complained}");
+    assert!(complained.contains("does not match its checksum, so it was not unpacked"), "{complained}");
+    assert!(complained.contains("Nothing was installed."), "{complained}");
+    assert_eq!(text(&output.stdout), "");
+    assert_eq!(fs::read_to_string(old_copy).unwrap(), "the copy that was already here\n");
+    scratch.assert_no_leftovers(&install_dir);
+
+    // A checksum file that holds something else (an error page) is not trusted either.
+    fs::write(&sum_file, "<html>not found</html>\n").unwrap();
+    let output = scratch.install(
+        "/bin/sh",
+        &[
+            "--base-url",
+            &server.address,
+            "--version",
+            VERSION,
+            "--install-dir",
+            install_dir.to_str().unwrap(),
+        ],
+        &[],
+    );
+    assert_eq!(output.status.code(), Some(1));
+    assert!(text(&output.stderr).contains("does not hold a SHA-256 checksum"), "{}", text(&output.stderr));
+    scratch.assert_no_leftovers(&install_dir);
+}
+
+#[test]
+fn a_system_without_a_build_gets_a_sentence_before_anything_is_downloaded() {
+    for (system, processor, sentence) in [
+        ("MINGW64_NT-10.0-19045", "x86_64", "tenawa does not run on Windows yet"),
+        ("FreeBSD", "amd64", "no build for the operating system 'FreeBSD'"),
+        ("Linux", "riscv64", "no build for the processor 'riscv64'"),
+    ] {
+        let scratch = Scratch::new();
+        let server = Server::start(scratch.release());
+        scratch.pretend_to_be(system, processor);
+        let install_dir = scratch.path("programs");
+        let output = scratch.install(
+            "/bin/sh",
+            &["--base-url", &server.address, "--install-dir", install_dir.to_str().unwrap()],
+            &[],
+        );
+        let complained = text(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{system}: {complained}");
+        assert!(complained.contains(sentence), "{system}: {complained}");
+        assert!(complained.contains("Nothing was installed."), "{system}: {complained}");
+        assert_eq!(server.requests(), Vec::<String>::new(), "{system}: nothing was asked for");
+        assert!(!install_dir.exists(), "{system}: no install folder was made");
+    }
+}
+
+#[test]
+fn each_supported_system_asks_for_its_own_build() {
+    // The server has nothing, so every run ends at the download; what it asked for is the point.
+    for (system, processor, target) in [
+        ("Darwin", "arm64", "aarch64-apple-darwin"),
+        ("Darwin", "x86_64", "x86_64-apple-darwin"),
+        ("Linux", "aarch64", "aarch64-unknown-linux-musl"),
+        ("Linux", "x86_64", "x86_64-unknown-linux-musl"),
+    ] {
+        let scratch = Scratch::new();
+        let server = Server::start(scratch.path("cwd"));
+        scratch.pretend_to_be(system, processor);
+        let output = scratch.install("/bin/sh", &["--base-url", &server.address, "--version", "1.2.3"], &[]);
+        assert_eq!(output.status.code(), Some(1));
+        assert_eq!(
+            server.requests(),
+            [format!("/download/v1.2.3/{}", archive(target))],
+            "{system} {processor}"
+        );
+    }
+}
+
+#[test]
+fn a_missing_archive_or_checksum_installs_nothing() {
+    let scratch = Scratch::new();
+    let serve = scratch.release();
+    let server = Server::start(serve.clone());
+    let install_dir = scratch.path("programs");
+    let install = |version: &str| {
+        scratch.install(
+            "/bin/sh",
+            &[
+                "--base-url",
+                &server.address,
+                "--version",
+                version,
+                "--install-dir",
+                install_dir.to_str().unwrap(),
+            ],
+            &[],
+        )
+    };
+
+    let output = install("9.9.9");
+    let complained = text(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{complained}");
+    assert!(complained.contains("could not download"), "{complained}");
+    assert!(complained.contains("version '9.9.9' exists"), "{complained}");
+    assert!(complained.contains("Nothing was installed."), "{complained}");
+    assert!(!install_dir.exists());
+
+    fs::remove_file(serve.join(format!("download/v{VERSION}/{}.sha256", archive(host_target())))).unwrap();
+    let output = install(VERSION);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(text(&output.stderr).contains("could not download the checksum"), "{}", text(&output.stderr));
+    assert!(!install_dir.exists());
+    scratch.assert_no_leftovers(&install_dir);
+}
+
+#[test]
+fn a_fetcher_is_not_taken_at_its_word_and_what_it_left_is_looked_at() {
+    // A stand-in for `curl` in front of the real one. It reads where the
+    // download is to go and then does one of three things: says it worked
+    // and leaves nothing, says it worked and leaves an empty file, or says it
+    // failed and leaves a piece. (A curl that ends with 0 after a 404 was
+    // seen on one macOS build, with `--fail` and `--retry` together.)
+    const FIND_THE_FILE: &str = "#!/bin/sh\nout=''\nwhile [ $# -gt 0 ]; do\n  case \"$1\" in --output) out=\"$2\"; shift ;; esac\n  shift\ndone\n";
+    for (what, does) in [
+        ("says it worked and leaves nothing", "exit 0\n"),
+        ("says it worked and leaves an empty file", ": >\"$out\"\nexit 0\n"),
+        ("says it failed and leaves a piece", "printf 'a piece' >\"$out\"\nexit 18\n"),
+    ] {
+        let scratch = Scratch::new();
+        scratch.executable("fakebin/curl", &format!("{FIND_THE_FILE}{does}"));
+        let install_dir = scratch.path("programs");
+        let output = scratch.install(
+            "/bin/sh",
+            &[
+                "--base-url",
+                "http://127.0.0.1:9/releases",
+                "--version",
+                VERSION,
+                "--install-dir",
+                install_dir.to_str().unwrap(),
+            ],
+            &[],
+        );
+        let complained = text(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{what}: {complained}");
+        assert!(
+            complained.contains("could not download http://127.0.0.1:9/releases"),
+            "{what}: {complained}"
+        );
+        assert!(!complained.contains("checksum"), "{what}: it stopped at the archive: {complained}");
+        assert!(complained.contains("Nothing was installed."), "{what}: {complained}");
+        assert!(!install_dir.exists(), "{what}");
+        scratch.assert_no_leftovers(&install_dir);
+    }
+}
+
+#[test]
+fn a_program_that_does_not_start_never_replaces_one_that_is_there() {
+    let scratch = Scratch::new();
+    let broken = scratch.executable("built/tenawa", "#!/bin/sh\nexit 1\n");
+    let folder = format!("serve/download/v{VERSION}");
+    assert!(scratch.pack(host_target(), &broken, &folder).status.success());
+    let server = Server::start(scratch.path("serve"));
+
+    let install_dir = scratch.path("programs");
+    let old_copy = scratch.executable("programs/tenawa", "the copy that was already here\n");
+    let output = scratch.install(
+        "/bin/sh",
+        &[
+            "--base-url",
+            &server.address,
+            "--version",
+            VERSION,
+            "--install-dir",
+            install_dir.to_str().unwrap(),
+        ],
+        &[],
+    );
+    let complained = text(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{complained}");
+    assert!(complained.contains("does not start on this computer"), "{complained}");
+    assert_eq!(fs::read_to_string(old_copy).unwrap(), "the copy that was already here\n");
+    scratch.assert_no_leftovers(&install_dir);
+}
+
+#[test]
+fn without_an_address_or_with_a_wrong_option_it_says_so() {
+    let scratch = Scratch::new();
+
+    // The address built into the script is the placeholder until the owner
+    // fills it in at release time, and afterwards an https address. Either
+    // way this test runs a copy that has the placeholder, so it never asks a
+    // real address for anything.
+    let script = fs::read_to_string(root().join("dist/install.sh")).unwrap();
+    let built_in: Vec<&str> = script.lines().filter(|line| line.starts_with("DEFAULT_BASE_URL=")).collect();
+    assert_eq!(built_in.len(), 1, "one line holds the address");
+    let address = built_in[0].trim_start_matches("DEFAULT_BASE_URL=").trim_matches('"');
+    assert!(
+        address == "__TENAWA_RELEASES_BASE_URL__"
+            || (address.starts_with("https://") && !address.ends_with('/')),
+        "the built-in address is the placeholder or an https address without a trailing slash: {address}"
+    );
+    let unfilled = script.replace(built_in[0], "DEFAULT_BASE_URL=\"__TENAWA_RELEASES_BASE_URL__\"");
+    let copy = scratch.executable("copy/install.sh", &unfilled);
+    let output = scratch.command("/bin/sh").arg(copy).output().unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let complained = text(&output.stderr);
+    assert!(complained.contains("this copy of the script has no download address yet"), "{complained}");
+    assert!(complained.contains("--base-url"), "{complained}");
+    assert_eq!(fs::read_dir(scratch.path("home")).unwrap().count(), 0);
+
+    for (args, sentence) in [
+        (&["--base-url", "ftp://example.invalid"][..], "must start with https://, http:// or file://"),
+        (&["--base-url", "http://127.0.0.1:1", "--version", "1.0;rm"], "does not look like a version"),
+        (&["--sudo"], "'--sudo' is not an option of this script"),
+        (&["--version"], "--version needs a value"),
+    ] {
+        let output = scratch.install("/bin/sh", args, &[]);
+        assert_eq!(output.status.code(), Some(1), "{args:?}");
+        assert!(text(&output.stderr).contains(sentence), "{args:?}: {}", text(&output.stderr));
+        assert_eq!(fs::read_dir(scratch.path("home")).unwrap().count(), 0, "{args:?}");
+    }
+
+    let output = scratch.install("/bin/sh", &["--help"], &[]);
+    assert!(output.status.success());
+    for word in [
+        "--version",
+        "--install-dir",
+        "--base-url",
+        "TENAWA_VERSION",
+        "TENAWA_INSTALL_DIR",
+        "TENAWA_BASE_URL",
+    ] {
+        assert!(text(&output.stdout).contains(word), "the help names {word}");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Homebrew
+// ---------------------------------------------------------------------------
+
+#[test]
+fn the_formula_command_fills_the_template_from_the_checksum_file() {
+    let scratch = Scratch::new();
+    let fake = scratch.executable("built/tenawa", FAKE_PROGRAM);
+    for target in TARGETS {
+        assert!(scratch.pack(target, &fake, "out").status.success());
+    }
+    let out = scratch.path("out");
+    assert!(scratch.script("checksums.sh", &[out.to_str().unwrap()]).status.success());
+    let sums = fs::read_to_string(out.join("SHA256SUMS")).unwrap();
+
+    let formula_file = scratch.path("tenawa.rb");
+    let formula = |checksums: &Path| {
+        scratch
+            .command(env!("CARGO_BIN_EXE_xtask"))
+            .args(["formula", "--version", "9.8.7", "--base-url", "https://example.invalid/releases"])
+            .arg("--checksums")
+            .arg(checksums)
+            .arg("--out")
+            .arg(&formula_file)
+            .output()
+            .unwrap()
+    };
+    let output = formula(&out.join("SHA256SUMS"));
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    let written = fs::read_to_string(&formula_file).unwrap();
+    assert!(!written.contains("__"), "no placeholder is left:\n{written}");
+    assert!(written.contains("version \"9.8.7\""), "{written}");
+    for line in sums.lines() {
+        let (sum, name) = line.split_once("  ").unwrap();
+        assert!(
+            written.contains(&format!("url \"https://example.invalid/releases/download/v9.8.7/{name}\""))
+        );
+        assert!(written.contains(&format!("sha256 \"{sum}\"")), "{name}");
+    }
+    if let Some(ruby) = optional_program("ruby") {
+        let checked = scratch.command(ruby).arg("-c").arg(&formula_file).output().unwrap();
+        assert!(checked.status.success(), "the formula is not Ruby: {}", text(&checked.stderr));
+    }
+
+    // A checksum file without one of the builds writes no formula.
+    fs::remove_file(&formula_file).unwrap();
+    let fewer = scratch.path("fewer");
+    fs::write(&fewer, sums.lines().skip(1).collect::<Vec<_>>().join("\n")).unwrap();
+    let output = formula(&fewer);
+    assert!(!output.status.success());
+    assert!(text(&output.stderr).contains("has no line for"), "{}", text(&output.stderr));
+    assert!(!formula_file.exists());
+}
+
+// ---------------------------------------------------------------------------
+// npm
+// ---------------------------------------------------------------------------
+
+/// The four archives and their combined list: the real program for this
+/// computer, a stand-in for the others.
+fn release_folder(scratch: &Scratch) -> PathBuf {
+    let fake = scratch.executable("built/tenawa", FAKE_PROGRAM);
+    let archives = scratch.path("archives");
+    for target in TARGETS.into_iter().filter(|target| *target != host_target()) {
+        assert!(scratch.pack(target, &fake, "archives").status.success());
+    }
+    for file in [archive(host_target()), format!("{}.sha256", archive(host_target()))] {
+        fs::copy(packed_program().join(&file), archives.join(&file)).unwrap();
+    }
+    assert!(scratch.script("checksums.sh", &[archives.to_str().unwrap()]).status.success());
+    archives
+}
+
+fn assemble(scratch: &Scratch, node: &Path, archives: &Path, out: &Path) -> Output {
+    scratch
+        .command(node)
+        .arg(root().join("dist/npm/assemble.js"))
+        .args(["--version", VERSION, "--archives"])
+        .arg(archives)
+        .arg("--out")
+        .arg(out)
+        .output()
+        .unwrap()
+}
+
+fn json(file: &Path) -> Value {
+    serde_json::from_str(&fs::read_to_string(file).unwrap()).unwrap()
+}
+
+#[test]
+fn the_npm_packages_are_assembled_and_the_launcher_runs_the_program() {
+    let Some(node) = optional_program("node") else { return };
+    let scratch = Scratch::new();
+    let archives = release_folder(&scratch);
+    // The output folder has the shape of a `node_modules` folder after an install.
+    let modules = scratch.path("installed/node_modules");
+    let output = assemble(&scratch, &node, &archives, &modules);
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    assert!(text(&output.stdout).contains("Nothing was published."));
+
+    let main = json(&modules.join("tenawa/package.json"));
+    assert_eq!(main["name"], "tenawa");
+    assert_eq!(main["version"], VERSION);
+    assert_eq!(main["bin"]["tenawa"], "bin/tenawa.js");
+    assert!(main.get("private").is_none(), "the assembled package can be published");
+    assert_eq!(main["optionalDependencies"].as_object().unwrap().len(), TARGETS.len());
+    assert!(main.get("os").is_none() && main.get("cpu").is_none(), "the launcher installs anywhere");
+    for file in ["LICENSE", "THIRD-PARTY-NOTICES.md", "README.md", "bin/tenawa.js", "lib/platforms.js"] {
+        assert!(modules.join("tenawa").join(file).is_file(), "{file}");
+    }
+    for (package, version) in main["optionalDependencies"].as_object().unwrap() {
+        assert_eq!(version, VERSION, "{package} is pinned to the same version");
+        let folder = modules.join(package);
+        let manifest = json(&folder.join("package.json"));
+        assert_eq!(manifest["name"], package.as_str());
+        assert_eq!(manifest["version"], VERSION);
+        assert_eq!(manifest["license"], "Apache-2.0");
+        let (os, cpu) = (manifest["os"][0].as_str().unwrap(), manifest["cpu"][0].as_str().unwrap());
+        assert_eq!(*package, format!("tenawa-{os}-{cpu}"));
+        assert_eq!(fs::metadata(folder.join("bin/tenawa")).unwrap().permissions().mode() & 0o777, 0o755);
+        for file in ["LICENSE", "THIRD-PARTY-NOTICES.md"] {
+            assert!(folder.join(file).is_file(), "{package}/{file}");
+        }
+    }
+
+    // The launcher starts the real program: same output, same exit code.
+    let launcher = modules.join("tenawa/bin/tenawa.js");
+    let through = scratch.command(&node).arg(&launcher).arg("--version").output().unwrap();
+    assert!(through.status.success(), "{}", text(&through.stderr));
+    assert_eq!(text(&through.stdout).trim(), format!("tenawa {VERSION}"));
+    let direct = scratch.command(program()).arg("no-such-command").output().unwrap();
+    let through = scratch.command(&node).arg(&launcher).arg("no-such-command").output().unwrap();
+    assert!(!direct.status.success());
+    assert_eq!(through.status.code(), direct.status.code());
+    assert_eq!(text(&through.stderr), text(&direct.stderr));
+
+    // Without the package for this computer the launcher says which one is missing.
+    let alone = scratch.path("alone/node_modules/tenawa");
+    fs::create_dir_all(alone.parent().unwrap()).unwrap();
+    fs::rename(modules.join("tenawa"), &alone).unwrap();
+    let output = scratch.command(&node).arg(alone.join("bin/tenawa.js")).arg("--version").output().unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let complained = text(&output.stderr);
+    assert!(complained.contains("is missing") && complained.contains("optional"), "{complained}");
+}
+
+#[test]
+fn the_launcher_picks_the_package_by_platform_and_explains_the_rest() {
+    let Some(node) = optional_program("node") else { return };
+    let scratch = Scratch::new();
+    let script = "const { locateProgram } = require(process.argv[1]); \
+                  const [platform, arch] = process.argv.slice(2); \
+                  console.log(JSON.stringify(locateProgram(platform, arch, (name) => `/found/${name}`)));";
+    let locate = |platform: &str, arch: &str| {
+        let output = scratch
+            .command(&node)
+            .args(["-e", script])
+            .arg(root().join("dist/npm/tenawa/lib/platforms.js"))
+            .args([platform, arch])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", text(&output.stderr));
+        serde_json::from_str::<Value>(&text(&output.stdout)).unwrap()
+    };
+    for (platform, arch, package) in [
+        ("darwin", "arm64", "tenawa-darwin-arm64"),
+        ("darwin", "x64", "tenawa-darwin-x64"),
+        ("linux", "arm64", "tenawa-linux-arm64"),
+        ("linux", "x64", "tenawa-linux-x64"),
+    ] {
+        assert_eq!(locate(platform, arch)["path"], format!("/found/{package}/bin/tenawa"));
+    }
+    for (platform, arch, sentence) in [
+        ("win32", "x64", "does not run on Windows yet"),
+        ("freebsd", "x64", "no build for this computer (freebsd x64)"),
+        ("linux", "riscv64", "no build for this computer (linux riscv64)"),
+        ("darwin", "ia32", "no build for this computer (darwin ia32)"),
+    ] {
+        let found = locate(platform, arch);
+        assert!(found.get("path").is_none(), "{platform} {arch}");
+        assert!(found["message"].as_str().unwrap().contains(sentence), "{found}");
+    }
+}
+
+#[test]
+fn assembling_refuses_an_archive_that_does_not_match_the_checksums() {
+    let Some(node) = optional_program("node") else { return };
+    let scratch = Scratch::new();
+    let fake = scratch.executable("built/tenawa", FAKE_PROGRAM);
+    for target in TARGETS {
+        assert!(scratch.pack(target, &fake, "archives").status.success());
+    }
+    let archives = scratch.path("archives");
+    assert!(scratch.script("checksums.sh", &[archives.to_str().unwrap()]).status.success());
+    // The last build is changed after the list was written.
+    let other = scratch.executable("built/other", "#!/bin/sh\necho changed\n");
+    assert!(scratch.pack(TARGETS[3], &other, "archives").status.success());
+
+    let out = scratch.path("packages");
+    let output = assemble(&scratch, &node, &archives, &out);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(text(&output.stderr).contains("does not match SHA256SUMS"), "{}", text(&output.stderr));
+    assert!(!out.exists(), "nothing was written");
+}
+
+// ---------------------------------------------------------------------------
+// One list of builds, and a workflow that only builds
+// ---------------------------------------------------------------------------
+
+#[test]
+fn every_install_path_names_the_same_four_builds() {
+    for file in [
+        "dist/pack.sh",
+        "dist/checksums.sh",
+        "dist/homebrew/tenawa.rb",
+        "dist/npm/tenawa/lib/platforms.js",
+        "xtask/src/formula.rs",
+        ".github/workflows/release.yml",
+    ] {
+        let content = fs::read_to_string(root().join(file)).unwrap();
+        for target in TARGETS {
+            assert!(content.contains(target), "{file} does not name {target}");
+        }
+        // No fifth build: every Rust target name in the file is one of the four.
+        for word in content.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-')) {
+            let word = word.strip_prefix("tenawa-").unwrap_or(word);
+            if word.ends_with("-apple-darwin") || word.contains("-linux-") || word.contains("-windows-") {
+                assert!(TARGETS.contains(&word), "{file} names {word}, which is not a build tenawa ships");
+            }
+        }
+    }
+}
+
+/// What every workflow of this repository that does real work must be, read
+/// from its text alone (nothing is run): the only trigger is a person pressing
+/// the button, the permission is reading the repository, and no line of code
+/// sends anything out. Returns the code of the workflow, lower-cased, without
+/// its comment lines.
+fn assert_a_button_that_reads_and_publishes_nothing(file: &str) -> String {
+    let workflow = fs::read_to_string(root().join(file)).unwrap();
+    let code: Vec<&str> = workflow.lines().filter(|line| !line.trim_start().starts_with('#')).collect();
+
+    // The only trigger is a person pressing the button.
+    let start =
+        code.iter().position(|line| *line == "on:").unwrap_or_else(|| panic!("{file}: an `on:` block"));
+    let triggers: Vec<&str> = code[start + 1..]
+        .iter()
+        .take_while(|line| line.starts_with(' ') || line.is_empty())
+        .filter(|line| line.starts_with("  ") && !line.starts_with("   "))
+        .copied()
+        .collect();
+    assert_eq!(triggers, ["  workflow_dispatch:"], "{file}: the only trigger");
+
+    // It may read the repository and nothing more: one `permissions:` block, at
+    // the top, that holds `contents: read` and nothing else (none in a job), and
+    // no value `write` anywhere, quoted or not.
+    let blocks: Vec<usize> =
+        (0..code.len()).filter(|n| code[*n].trim_start().starts_with("permissions:")).collect();
+    assert_eq!(blocks.len(), 1, "{file}: exactly one `permissions:`, at the top");
+    assert_eq!(code[blocks[0]], "permissions:", "{file}: the `permissions:` block starts at the top");
+    let entries: Vec<&str> = code[blocks[0] + 1..]
+        .iter()
+        .copied()
+        .take_while(|line| line.trim().is_empty() || line.starts_with(' '))
+        .filter(|line| !line.trim().is_empty())
+        .collect();
+    assert_eq!(entries, ["  contents: read"], "{file}: read-only permissions");
+    for line in &code {
+        for (at, _) in line.match_indices(':') {
+            let value = line[at + 1..].trim_start().trim_start_matches(['\'', '"']).to_lowercase();
+            assert!(!value.starts_with("write"), "{file}: a value `write` in `{}`", line.trim());
+        }
+    }
+    // It runs no publishing command.
+    let text = code.join("\n").to_lowercase();
+    for forbidden in BUTTON_FORBIDDEN_WORDS {
+        assert!(!text.contains(forbidden), "{file} must not contain `{forbidden}`");
+    }
+    text
+}
+
+/// What no workflow that starts by hand may contain: the words of publishing, of secrets, of
+/// writing rights, and `token` (so that `windows-probe.yml` reads the kind of rights a process
+/// has through `whoami /groups` and `IsInRole`, never through an API of that name).
+const BUTTON_FORBIDDEN_WORDS: [&str; 13] = [
+    ": write",
+    "secrets.",
+    "secrets:",
+    "publish",
+    "gh release",
+    "action-gh-release",
+    "create-release",
+    "git push",
+    "git tag",
+    "brew ",
+    "npm ",
+    "cargo login",
+    "token",
+];
+
+#[test]
+fn the_release_and_first_run_workflows_start_by_hand_and_publish_nothing() {
+    let release = assert_a_button_that_reads_and_publishes_nothing(".github/workflows/release.yml");
+    // The packing and the checksums go through the scripts the tests run.
+    assert!(release.contains("sh dist/pack.sh"), "packs through dist/pack.sh");
+    assert!(release.contains("sh dist/checksums.sh"), "lists through dist/checksums.sh");
+
+    assert_a_button_that_reads_and_publishes_nothing(".github/workflows/first-run.yml");
+    assert_a_button_that_reads_and_publishes_nothing(".github/workflows/windows-probe.yml");
+}
+
+/// The four computers GitHub hands out that `first-run.yml` may name.
+const FIRST_RUN_RUNNERS: [&str; 4] = ["ubuntu-latest", "ubuntu-24.04-arm", "macos-latest", "macos-15-intel"];
+
+#[test]
+fn the_first_run_workflow_picks_among_four_named_computers_and_every_job_has_a_time_limit() {
+    let file = ".github/workflows/first-run.yml";
+    let workflow = fs::read_to_string(root().join(file)).unwrap();
+    let code: Vec<&str> = workflow.lines().filter(|line| !line.trim_start().starts_with('#')).collect();
+    let text = code.join("\n").to_lowercase();
+    let indent = |line: &str| line.len() - line.trim_start().len();
+
+    // The input that picks the computers is a choice from a fixed list: free
+    // text could point the workflow at somebody's real computer.
+    let at = code.iter().position(|line| line.trim() == "targets:").expect("an input `targets`");
+    let block: Vec<&str> = code[at + 1..]
+        .iter()
+        .copied()
+        .take_while(|line| line.trim().is_empty() || indent(line) > indent(code[at]))
+        .collect();
+    assert!(block.iter().any(|line| line.trim() == "type: choice"), "`targets` is a choice");
+    assert!(!block.iter().any(|line| line.trim().starts_with("type: string")), "`targets` is not free text");
+    let options_at = block.iter().position(|line| line.trim() == "options:").expect("a list of options");
+    let options: Vec<&str> =
+        block[options_at + 1..].iter().filter_map(|line| line.trim().strip_prefix("- ")).collect();
+    assert!(options.len() >= 4, "`targets` lists its options: {options:?}");
+    let default = block.iter().find_map(|line| line.trim().strip_prefix("default: ")).expect("a default");
+    assert!(options.contains(&default), "the default `{default}` is one of {options:?}");
+
+    // Every computer it names is one of the four, and all four are there; no
+    // computer of somebody's own, no other image.
+    for word in text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.')) {
+        assert!(word != "self-hosted", "{file} names a self-hosted runner");
+        if word.starts_with("ubuntu-") || word.starts_with("macos-") || word.starts_with("windows-") {
+            assert!(
+                FIRST_RUN_RUNNERS.contains(&word),
+                "{file} names the computer `{word}`, which is not one of {FIRST_RUN_RUNNERS:?}"
+            );
+        }
+    }
+    for runner in FIRST_RUN_RUNNERS {
+        assert!(text.contains(runner), "{file} does not name {runner}");
+    }
+    // The matrix is read, not only the words that look like images. Wherever a
+    // key named `os` appears in the code, in any spelling (quoted, single
+    // quoted, escaped, a space before the colon, a flow item or map, any case),
+    // it must be written exactly `"os": "<name>"` with one of the four names:
+    // the one form the matrix has, so that no other spelling can name another
+    // computer. Words that only contain `os` (`runner.os`, `macOS`,
+    // `RUNNER_OS`) are not keys.
+    let mut os_values: Vec<String> = Vec::new();
+    let bytes = text.as_bytes();
+    for (at, _) in text.match_indices("os") {
+        let word_start =
+            at == 0 || !(bytes[at - 1].is_ascii_alphanumeric() || b"_-.".contains(&bytes[at - 1]));
+        let after = text[at + 2..].trim_start_matches(['"', '\'', '\\']).trim_start();
+        if !word_start || !after.starts_with(':') {
+            continue;
+        }
+        let context = &text[at.saturating_sub(4)..(at + 40).min(text.len())];
+        assert!(
+            at >= 1
+                && bytes[at - 1] == b'"'
+                && (at < 2 || bytes[at - 2] != b'\\')
+                && text[at + 2..].starts_with("\": \""),
+            "{file}: a key `os` that is not written `\"os\": \"<name>\"`: `{}`",
+            context.replace('\n', " ")
+        );
+        let value = &text[at + 6..];
+        os_values.push(value[..value.find('"').expect("a closing quote")].to_string());
+    }
+    assert!(os_values.len() >= 4, "{file}: the matrix names its computers: {os_values:?}");
+    for value in &os_values {
+        assert!(
+            FIRST_RUN_RUNNERS.contains(&value.as_str()),
+            "{file}: the matrix names the computer `{value}`"
+        );
+    }
+    let runs_on: Vec<&str> =
+        code.iter().filter(|line| line.trim_start().starts_with("runs-on:")).copied().collect();
+    assert!(!runs_on.is_empty(), "{file} runs somewhere");
+    for line in &runs_on {
+        let value = line.trim_start().trim_start_matches("runs-on:").trim();
+        assert!(
+            value == "${{ matrix.os }}" || FIRST_RUN_RUNNERS.contains(&value),
+            "{file}: `{line}` names no computer of the list"
+        );
+    }
+
+    // Every job has a time limit, and none is above 20 minutes. A job is any
+    // line at the indentation of the first line under `jobs:` (a trailing
+    // comment or a flow-style body does not hide it); each has `runs-on` (a
+    // call of a reusable workflow has none) and no `secrets:`.
+    let jobs_at = code.iter().position(|line| *line == "jobs:").expect("a `jobs:` block");
+    let rest: Vec<&str> = code[jobs_at + 1..]
+        .iter()
+        .copied()
+        .take_while(|line| line.trim().is_empty() || indent(line) > 0)
+        .filter(|line| !line.trim().is_empty())
+        .collect();
+    let job_indent = indent(rest.first().expect("a job"));
+    let mut jobs = 0;
+    for (n, line) in rest.iter().enumerate().filter(|(_, line)| indent(line) == job_indent) {
+        jobs += 1;
+        let body: Vec<&str> =
+            rest[n + 1..].iter().copied().take_while(|line| indent(line) > job_indent).collect();
+        let key_indent = body.first().map_or(job_indent + 2, |line| indent(line));
+        let key = |name: &str| {
+            body.iter().find_map(|line| {
+                (indent(line) == key_indent).then(|| line.trim_start().strip_prefix(name)).flatten()
+            })
+        };
+        assert!(key("runs-on:").is_some(), "{file}: the job {} has no `runs-on`", line.trim());
+        let limit = key("timeout-minutes:")
+            .unwrap_or_else(|| panic!("{file}: the job {} has no `timeout-minutes`", line.trim()));
+        let limit = limit.split('#').next().unwrap().trim();
+        let minutes: u32 =
+            limit.parse().unwrap_or_else(|_| panic!("{file}: `{limit}` is not a number of minutes"));
+        assert!(
+            (1..=20).contains(&minutes),
+            "{file}: the job {} may run {minutes} minutes; the limit is 20",
+            line.trim()
+        );
+    }
+    assert!(jobs >= 2, "{file}: the first-run job and the advisories job are both there");
+
+    // What is installed is what the scripts pack and install, as for a release.
+    assert!(text.contains("sh dist/pack.sh"), "{file} packs through dist/pack.sh");
+    assert!(text.contains("sh dist/install.sh"), "{file} installs through dist/install.sh");
+}
+
+/// The code of `windows-probe.yml` (comment lines left out), and its jobs by name.
+fn windows_probe() -> (Vec<String>, Vec<(String, Vec<String>)>) {
+    let workflow = fs::read_to_string(root().join(".github/workflows/windows-probe.yml")).unwrap();
+    let code: Vec<String> =
+        workflow.lines().filter(|line| !line.trim_start().starts_with('#')).map(str::to_string).collect();
+    let indent = |line: &str| line.len() - line.trim_start().len();
+    let jobs_at = code.iter().position(|line| line == "jobs:").expect("a `jobs:` block");
+    let rest: Vec<&String> = code[jobs_at + 1..]
+        .iter()
+        .take_while(|line| line.trim().is_empty() || indent(line) > 0)
+        .filter(|line| !line.trim().is_empty())
+        .collect();
+    let job_indent = indent(rest.first().expect("a job"));
+    let mut jobs: Vec<(String, Vec<String>)> = Vec::new();
+    for line in rest {
+        if indent(line) == job_indent {
+            jobs.push((line.trim().trim_end_matches(':').to_string(), Vec::new()));
+        } else {
+            jobs.last_mut().unwrap().1.push(line.clone());
+        }
+    }
+    (code, jobs)
+}
+
+/// What each job of `windows-probe.yml` may start as a process, by `Start-Process`. The count
+/// is exact so that a new way to start a program has to be written down here, with its reason.
+///
+/// First job: one, the engine (`Invoke-Engine`, a session of the probe).
+const PROBE_START_PROCESSES: usize = 1;
+/// Second job: two.
+///   1. the same `Invoke-Engine` (the engine, in the process of whichever identity runs it);
+///   2. `Start-Child`, which starts the process of another identity: `pwsh -File child.ps1` as a
+///      throwaway account (`-Credential`, profile loaded) or, for the lowered administrator,
+///      `runas /trustlevel:0x20000` handing over to the same `pwsh -File child.ps1`.
+const QUESTIONS_START_PROCESSES: usize = 2;
+
+/// What `windows-probe.yml` may be, read from its text alone (decisions 0098 and 0099): two
+/// jobs, each on the one Windows computer GitHub hands out, each with a time limit, started by the
+/// button without inputs, using no action of anybody else, sending and keeping nothing, and
+/// running the engine only as `server start` and `server stop` under its own session names.
+/// (The button, the read-only permission and the words of commands that publish are in
+/// `the_release_and_first_run_workflows_start_by_hand_and_publish_nothing`.)
+#[test]
+fn the_windows_probe_workflow_runs_on_one_named_windows_computer_and_every_job_has_a_time_limit() {
+    let file = ".github/workflows/windows-probe.yml";
+    let (code, jobs) = windows_probe();
+    let text = code.join("\n").to_lowercase();
+    let indent = |line: &str| line.len() - line.trim_start().len();
+
+    // Two jobs and no others, by name, each on `windows-latest` named outright: no matrix, no
+    // label read from an input, no computer of somebody's own, no other image.
+    let names: Vec<&str> = jobs.iter().map(|(name, _)| name.as_str()).collect();
+    assert_eq!(names, ["probe", "questions"], "{file}: exactly the jobs `probe` and `questions`");
+    for (name, body) in &jobs {
+        let key_indent = indent(body.first().expect("a body"));
+        let key = |wanted: &str| {
+            body.iter().find_map(|line| {
+                (indent(line) == key_indent).then(|| line.trim_start().strip_prefix(wanted)).flatten()
+            })
+        };
+        assert_eq!(
+            key("runs-on:").map(str::trim),
+            Some("windows-latest"),
+            "{file}: the job `{name}` runs on windows-latest"
+        );
+        assert!(key("needs:").is_none() && key("if:").is_none(), "{file}: the job `{name}` starts by itself");
+        // A time limit of at most 20 minutes on each job.
+        let limit = key("timeout-minutes:")
+            .unwrap_or_else(|| panic!("{file}: the job `{name}` has no `timeout-minutes`"));
+        let limit = limit.split('#').next().unwrap().trim();
+        let minutes: u32 =
+            limit.parse().unwrap_or_else(|_| panic!("{file}: `{limit}` is not a number of minutes"));
+        assert!(
+            (1..=20).contains(&minutes),
+            "{file}: the job `{name}` may run {minutes} minutes; the limit is 20"
+        );
+        // The processes the job may start.
+        let text = body.join("\n").to_lowercase();
+        let wanted = if name == "probe" { PROBE_START_PROCESSES } else { QUESTIONS_START_PROCESSES };
+        assert_eq!(
+            text.matches("start-process").count(),
+            wanted,
+            "{file}: the job `{name}` starts processes from {wanted} place(s) only"
+        );
+    }
+    for line in code.iter().filter(|line| line.trim_start().starts_with("runs-on:")) {
+        assert_eq!(line.trim(), "runs-on: windows-latest", "{file}: every `runs-on`");
+    }
+    for forbidden in ["matrix", "strategy:", "self-hosted", "ubuntu-", "macos-", "container:", "services:"] {
+        assert!(!text.contains(forbidden), "{file} must not contain `{forbidden}`");
+    }
+
+    // The button has no input (free text could steer it), no action of
+    // anybody else runs (not even the checkout), and nothing is sent out or kept.
+    for forbidden in ["inputs:", "uses:", "upload", "artifact", "actions/", "workflow_call", "workflow_run"] {
+        assert!(!text.contains(forbidden), "{file} must not contain `{forbidden}`");
+    }
+
+    // The one address the file may name is the engine's release site, to read
+    // from; nothing in it sends a request that carries anything out.
+    for (at, _) in text.match_indices("://") {
+        assert!(
+            text[..at].ends_with("https") && text[at + 3..].starts_with("releases.herdr.dev/"),
+            "{file} names an address other than https://releases.herdr.dev/: `{}`",
+            text.get(at.saturating_sub(8)..(at + 40).min(text.len())).unwrap_or("").replace('\n', " ")
+        );
+    }
+    for forbidden in [
+        "invoke-restmethod",
+        "-method",
+        "-body",
+        "-infile",
+        "curl",
+        "websocket",
+        "webclient",
+        "system.net.http",
+        "tcpclient",
+        "start-bitstransfer",
+        "ftp",
+    ] {
+        assert!(!text.contains(forbidden), "{file} must not contain `{forbidden}`");
+    }
+
+    // The engine: only what decisions 0098 and 0099 list, after the two checks, and
+    // nothing that belongs to the product's own setup or to a computer's services.
+    for needed in [
+        tenawa_core::engine::TESTED_WINDOWS_SHA256,
+        "archive_matches_list",
+        "archive_matches_pin",
+        "tnw-probe-",
+        "'server', 'start'",
+        "'server', 'stop'",
+    ] {
+        assert!(text.contains(needed), "{file} does not contain `{needed}`");
+    }
+    for forbidden in [
+        "server restart",
+        "server status",
+        "terminal.send",
+        "terminal.keys",
+        "terminal.kill",
+        "terminal.rm",
+        "tenawa setup",
+        "tenawa uninstall",
+        "tenawa serve",
+        "launchctl",
+        "systemctl",
+        "tailscale",
+        "cloudflared",
+        "invoke-expression",
+        "iex ",
+    ] {
+        assert!(!text.contains(forbidden), "{file} must not contain `{forbidden}`");
+    }
+}
+
+/// The words the engine may be run with (decision 0099 keeps 0098's list): `server start` and
+/// `server stop`, and nothing else, in the two forms the file writes them.
+#[test]
+fn the_windows_probe_runs_the_engine_only_as_server_start_and_server_stop() {
+    let file = ".github/workflows/windows-probe.yml";
+    let text = windows_probe().0.join("\n");
+    let start = text.matches("@('server', 'start')").count();
+    let stop = text.matches("@('server', 'stop')").count();
+    assert!(start >= 1 && stop >= 1, "{file}: the engine is started and stopped");
+    assert_eq!(
+        text.matches("'server'").count(),
+        start + stop,
+        "{file}: every use of `'server'` is `@('server', 'start')` or `@('server', 'stop')`"
+    );
+    // Every place that runs the engine passes the words as a literal, whole: no concatenation, no
+    // formatting, no variable stands in for them. (These guards are a net against an honest mistake
+    // in a file that is read by a person; they are not a sandbox: see decision 0099.)
+    let calls: Vec<&str> = text
+        .lines()
+        .filter(|line| line.contains("Invoke-Engine ") && !line.trim_start().starts_with("function "))
+        .collect();
+    assert!(calls.len() >= 6, "{file}: the engine is run from its places ({} found)", calls.len());
+    for line in calls {
+        assert!(
+            line.contains("@('server', 'start')") || line.contains("@('server', 'stop')"),
+            "{file}: a call of the engine that does not pass `@('server', 'start')` or `@('server', 'stop')`: `{}`",
+            line.trim()
+        );
+        for refused in [" + ", " -f ", "-join", "\"", "$("] {
+            assert!(
+                !line.contains(refused),
+                "{file}: `{refused}` in a call of the engine: `{}`",
+                line.trim()
+            );
+        }
+    }
+    // The guard inside the helper that runs the engine says the same, in both jobs.
+    assert_eq!(
+        text.matches("-notin @('server start', 'server stop')").count(),
+        2,
+        "{file}: the helper of each job refuses any other engine command"
+    );
+}
+
+/// The protocol messages the probe sends (decision 0099 adds `terminal.run` with one program):
+/// `hello`, `terminal.run` and `terminal.list`. Sending text or keys and ending a terminal stay
+/// forbidden (the words are in the test above).
+#[test]
+fn the_windows_probe_sends_only_hello_terminal_run_and_terminal_list() {
+    let file = ".github/workflows/windows-probe.yml";
+    let text = windows_probe().0.join("\n");
+    let mut methods: Vec<String> = Vec::new();
+    for marker in ["Invoke-Rpc $", "method = '"] {
+        for (at, _) in text.match_indices(marker) {
+            let after = &text[at + marker.len()..];
+            // `Invoke-Rpc $connection 'hello' ...` names the method as the next quoted word;
+            // `method = 'hello'` has it right there.
+            // Only the line itself is read.
+            let line = after.lines().next().unwrap_or("");
+            let quoted = if marker.starts_with("method") {
+                line
+            } else {
+                line.split_once(" '").map_or("", |(_, rest)| rest)
+            };
+            let method = quoted.split('\'').next().unwrap_or("").to_string();
+            // The definition of the helper (`Invoke-Rpc $Connection, [string]$Method`) has no quote.
+            if !method.is_empty() && !method.contains(' ') && !method.contains('$') {
+                methods.push(method);
+            }
+        }
+    }
+    methods.sort();
+    methods.dedup();
+    assert_eq!(
+        methods,
+        ["hello", "terminal.list", "terminal.run"],
+        "{file}: the messages sent to the engine"
+    );
+    // Every sender is scanned, not one: each call of `Invoke-Rpc` gives its method as a quoted
+    // literal of the list, whole (a word glued on, a `+` or a `(` after the name is refused).
+    let allowed = ["hello", "terminal.list", "terminal.run"];
+    let mut calls = 0;
+    for line in text.lines().filter(|line| line.contains("Invoke-Rpc $")) {
+        calls += 1;
+        let after = line.split_once("Invoke-Rpc $").unwrap().1;
+        let rest = after.split_once(' ').map_or("", |(_, rest)| rest);
+        let literal = rest.strip_prefix('\'').and_then(|rest| rest.split_once("' "));
+        assert!(
+            literal.is_some_and(|(method, _)| allowed.contains(&method)),
+            "{file}: a call of `Invoke-Rpc` whose method is not a literal of the list: `{}`",
+            line.trim()
+        );
+    }
+    assert!(calls >= 10, "{file}: the calls of `Invoke-Rpc` were found ({calls})");
+    // The one place that sends for them in each job: `Send-Rpc` is called by `Invoke-Rpc` with the
+    // method it was given; the other writer names the method `hello` and no other.
+    let sends: Vec<&str> = text
+        .lines()
+        .filter(|line| line.contains("Send-Rpc ") && !line.trim_start().starts_with("function "))
+        .collect();
+    assert_eq!(sends.len(), 2, "{file}: `Send-Rpc` is called from one place in each job");
+    for line in sends {
+        assert!(
+            line.trim() == "$message = Send-Rpc $Connection $Method $Params",
+            "{file}: `{}`",
+            line.trim()
+        );
+    }
+    for line in text.lines().filter(|line| line.contains("method = ")) {
+        assert!(
+            line.contains("method = $Method;") || line.contains("method = 'hello';"),
+            "{file}: a message with a method that is not given whole: `{}`",
+            line.trim()
+        );
+    }
+    let writes: Vec<&str> = text.lines().filter(|line| line.contains(".WriteLine(")).collect();
+    assert_eq!(
+        writes.len(),
+        3,
+        "{file}: a request is written from three places (the two senders, in two jobs)"
+    );
+    for line in writes {
+        assert!(line.contains(".WriteLine($request)"), "{file}: `{}`", line.trim());
+    }
+}
+
+/// The fixed strings of decision 0099, checked verbatim: the two accounts, the Run value, the
+/// logon task, the one program, the session names, and that nothing else is made.
+#[test]
+fn the_windows_probe_names_its_two_accounts_the_run_value_the_task_and_the_one_program_verbatim() {
+    let file = ".github/workflows/windows-probe.yml";
+    let text = windows_probe().0.join("\n");
+    for fixed in [
+        "$AdminName = 'tnw-probe-adm'",
+        "$OrdinaryName = 'tnw probe ' + [string][char]0xAC00",
+        "$RunValue = 'tnw-probe-run'",
+        "$TaskName = 'tnw-probe-task'",
+        "$PingArgv = @('cmd.exe', '/c', 'ping', '-n', '20', '127.0.0.1')",
+        "'^tnw-probe-q[elnosx]$'",
+        "'^tnw-probe-[ab]$'",
+        "-argument '/c exit 0'",
+        "'cmd.exe /c exit 0'",
+        "$runKey = 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run'",
+        "UseNewEnvironment = $true",
+        "get-localgroup -sid 's-1-5-32-545'",
+        "get-localgroup -sid 's-1-5-32-544'",
+    ] {
+        assert!(
+            text.contains(fixed) || text.to_lowercase().contains(&fixed.to_lowercase()),
+            "{file} does not contain `{fixed}`"
+        );
+    }
+    // Nothing but those two accounts is made, changed or removed, and each thing once.
+    let lower = text.to_lowercase();
+    for (word, times) in [
+        ("new-localuser", 1),
+        ("remove-localuser", 1),
+        ("new-itemproperty", 1),
+        ("remove-itemproperty", 1),
+        (" register-scheduledtask ", 1),
+        // once by the question that makes the task, once by the cleanup that asks again
+        ("unregister-scheduledtask ", 2),
+        ("schtasks.exe /create", 1),
+        ("/sc onlogon", 1),
+        ("-atlogon", 1),
+        ("/trustlevel:0x20000", 1),
+    ] {
+        assert_eq!(lower.matches(word).count(), times, "{file}: `{word}` appears {times} time(s)");
+    }
+    // The one registry key the second job writes in is the Run key of the ordinary account's own
+    // profile; it is made when it is absent, once.
+    assert_eq!(lower.matches("hkcu:\\").count(), 1, "{file}: one path in the current user's hive");
+    assert_eq!(
+        lower.matches("new-item -path $runkey").count(),
+        1,
+        "{file}: the Run key is made in one place"
+    );
+    assert_eq!(
+        lower.matches("-sid '").count(),
+        2,
+        "{file}: only the groups Users and Administrators are looked up by their SID"
+    );
+    // The program given to `terminal.run` is the one fixed line and no other.
+    assert_eq!(
+        text.matches("argv = ").count(),
+        1,
+        "{file}: terminal.run is given an `argv` in one place only"
+    );
+    assert!(text.contains("argv = $PingArgv"), "{file}: that `argv` is the fixed program");
+}
+
+/// Passwords are made inside the run, held as a `SecureString`, and never put on a command line
+/// (the workflow prints the command lines of the processes it looks at): no `net user`, no
+/// `schtasks /RP`, no conversion of text to a `SecureString`, `-Password` only given a variable.
+#[test]
+fn the_windows_probe_puts_no_password_on_a_command_line() {
+    let file = ".github/workflows/windows-probe.yml";
+    let text = windows_probe().0.join("\n");
+    let lower = text.to_lowercase();
+    for forbidden in ["net user", "net.exe user", "/rp", "-asplaintext", "runas /user", "-p $", "cmdkey"] {
+        assert!(!lower.contains(forbidden), "{file} must not contain `{forbidden}`");
+    }
+    // `-Password` is given a variable, never text.
+    for (at, _) in lower.match_indices("-password") {
+        let rest = &lower[at + "-password".len()..];
+        // `-PasswordNeverExpires` is another parameter.
+        if !rest.starts_with(char::is_whitespace) {
+            continue;
+        }
+        assert!(
+            rest.trim_start().starts_with('$'),
+            "{file}: `-Password` is given something other than a variable"
+        );
+    }
+    // The only conversion to a `SecureString` reads the encrypted copy the run itself saved.
+    let converts: Vec<&str> = text.lines().filter(|line| line.contains("ConvertTo-SecureString")).collect();
+    assert_eq!(converts.len(), 1, "{file}: one conversion to a SecureString");
+    assert!(converts[0].contains("$blob"), "{file}: it reads the saved copy");
+    // The random characters leave the function in one place only, the mask command.
+    let joins: Vec<&str> = text.lines().filter(|line| line.contains("(-join $chars)")).collect();
+    assert_eq!(joins.len(), 1, "{file}: the random characters are made into text in one place");
+    assert!(joins[0].contains("::add-mask::"), "{file}: that place is the mask command");
+    // No line that builds a command line holds a password or a credential.
+    for line in text.lines().filter(|line| line.to_lowercase().contains("argumentlist")) {
+        let line = line.to_lowercase();
+        assert!(
+            !line.contains("password") && !line.contains("secure") && !line.contains("cred"),
+            "{file}: a command line with a secret: `{}`",
+            line.trim()
+        );
+    }
+}
+
+/// The accounts are removed in a step that always runs, and the step says they are gone.
+#[test]
+fn the_windows_probe_removes_its_accounts_in_a_step_that_always_runs() {
+    let file = ".github/workflows/windows-probe.yml";
+    let (_, jobs) = windows_probe();
+    let body = &jobs.iter().find(|(name, _)| name == "questions").unwrap().1;
+    let mut steps: Vec<Vec<&String>> = Vec::new();
+    for line in body {
+        if line.trim_start().starts_with("- name:") {
+            steps.push(Vec::new());
+        }
+        if let Some(step) = steps.last_mut() {
+            step.push(line);
+        }
+    }
+    let removing: Vec<&Vec<&String>> = steps
+        .iter()
+        .filter(|step| step.iter().any(|line| line.to_lowercase().contains("remove-localuser")))
+        .collect();
+    assert_eq!(removing.len(), 1, "{file}: one step removes the accounts");
+    let step = removing[0];
+    assert!(
+        step.iter().any(|line| line.trim() == "if: ${{ always() }}"),
+        "{file}: the step that removes the accounts always runs"
+    );
+    assert!(
+        step.iter().any(|line| line.contains("_removed") && line.contains("gone=")),
+        "{file}: the step says that the accounts are gone"
+    );
+    // The step checks, for each thing the job made, that it is gone, and fails if any is not.
+    let whole = step.iter().map(|line| line.as_str()).collect::<Vec<_>>().join("\n");
+    for needed in [
+        "task_made_by_schtasks_gone",
+        "task_made_by_register_scheduledtask_gone",
+        "profile_folder_gone=",
+        "registry_hive_gone=",
+        "saved_passwords_gone",
+        "folder_outside_the_temp_folder_gone",
+        "Add-Leftover",
+        "exit 1",
+    ] {
+        assert!(whole.contains(needed), "{file}: the step that removes the accounts has no `{needed}`");
+    }
+    // Accounts are made in a step before it, and by no other step.
+    let making: Vec<&Vec<&String>> = steps
+        .iter()
+        .filter(|step| step.iter().any(|line| line.to_lowercase().contains("new-localuser")))
+        .collect();
+    assert_eq!(making.len(), 1, "{file}: one step makes the accounts");
+}
+
+/// The words that keep a workflow from publishing or reading secrets stay on the list that
+/// `assert_a_button_that_reads_and_publishes_nothing` uses (decision 0099 changes none of them):
+/// the word that is kept out of this file on purpose, the one that keeps the permission read-only.
+#[test]
+fn the_forbidden_words_of_the_button_workflows_are_still_there() {
+    for word in [
+        ": write",
+        "secrets.",
+        "secrets:",
+        "publish",
+        "gh release",
+        "git push",
+        "git tag",
+        "cargo login",
+        "token",
+    ] {
+        assert!(BUTTON_FORBIDDEN_WORDS.contains(&word), "the list of forbidden words has lost `{word}`");
+    }
+}
+
+/// The other ways to start a process, to run a command in another place, or to turn a secret back
+/// into text. The lexical guards of this file only see what they know the name of, so what could
+/// get round them is forbidden by name in the whole file, both jobs: starting a process through
+/// .NET or WMI/CIM, running a task or a job, and unprotecting a `SecureString`.
+///
+/// What these guards are: a net against an honest mistake in a file that a person reads and
+/// reviews (decision 0099), not a sandbox. A determined edit could still find a way round a word.
+const PROBE_FORBIDDEN_WAYS: [&str; 13] = [
+    "[diagnostics.process]",
+    "processstartinfo",
+    "invoke-wmimethod",
+    "invoke-cimmethod",
+    "schtasks /run",
+    "start-job",
+    "start-threadjob",
+    "start-scheduledtask",
+    "invoke-command",
+    "marshal",
+    "ptrtostring",
+    "getnetworkcredential",
+    "convertfrom-securestring -asplaintext",
+];
+
+#[test]
+fn the_windows_probe_has_no_other_way_to_start_a_process_or_to_unprotect_a_secret() {
+    let file = ".github/workflows/windows-probe.yml";
+    let text = windows_probe().0.join("\n").to_lowercase();
+    for word in PROBE_FORBIDDEN_WAYS {
+        assert!(!text.contains(word), "{file} must not contain `{word}`");
+    }
+}
+
+/// The step limits of a job add up to less than the limit of the job, cleanup and summary steps
+/// included: a job that is cut by its own limit would not get to remove its accounts.
+#[test]
+fn the_windows_probe_step_limits_of_each_job_fit_inside_the_limit_of_the_job() {
+    let file = ".github/workflows/windows-probe.yml";
+    let (_, jobs) = windows_probe();
+    let indent = |line: &str| line.len() - line.trim_start().len();
+    for (name, body) in &jobs {
+        let job_indent = indent(body.first().expect("a body"));
+        let minutes_of = |line: &str| -> u32 {
+            line.split_once(':').unwrap().1.split('#').next().unwrap().trim().parse().unwrap()
+        };
+        let job_limit = body
+            .iter()
+            .find(|line| indent(line) == job_indent && line.trim_start().starts_with("timeout-minutes:"))
+            .map(|line| minutes_of(line))
+            .unwrap_or_else(|| panic!("{file}: the job `{name}` has no limit"));
+        let steps: Vec<u32> = body
+            .iter()
+            .filter(|line| indent(line) > job_indent && line.trim_start().starts_with("timeout-minutes:"))
+            .map(|line| minutes_of(line))
+            .collect();
+        let step_count = body.iter().filter(|line| line.trim_start().starts_with("- name:")).count();
+        assert_eq!(steps.len(), step_count, "{file}: every step of `{name}` has a limit");
+        let sum: u32 = steps.iter().sum();
+        assert!(
+            sum < job_limit,
+            "{file}: the steps of `{name}` may take {sum} minutes together, the job {job_limit}: the cleanup would be cut off"
+        );
+    }
+}
+
+/// The first job is pinned: its text, as the review read it, has this SHA-256. A change to it
+/// (a check dropped, a word added) fails here; whoever changes it on purpose reruns the review
+/// of the first job and writes the new value.
+const FIRST_JOB_SHA256: &str = "3d93dd367ed06263ed7eea3b856a4d9fc81a46b0190654f5db3a57c1df54b879";
+
+#[test]
+fn the_first_job_of_the_windows_probe_is_the_one_that_was_reviewed() {
+    let workflow = fs::read_to_string(root().join(".github/workflows/windows-probe.yml")).unwrap();
+    let lines: Vec<&str> = workflow.lines().collect();
+    let from = lines.iter().position(|line| *line == "  probe:").expect("the first job");
+    let to = lines.iter().position(|line| line.starts_with("  # The second job")).expect("the second job");
+    let mut block = lines[from..to].to_vec();
+    while block.last().is_some_and(|line| line.is_empty()) {
+        block.pop();
+    }
+    let text = format!("{}\n", block.join("\n"));
+    assert_eq!(
+        sha256_hex(text.as_bytes()),
+        FIRST_JOB_SHA256,
+        "the first job of windows-probe.yml changed. It was reviewed as it was: rerun the review of the \
+         first job (its checks, its engine commands, its limits) and then put the new SHA-256 in FIRST_JOB_SHA256"
+    );
+}
+
+/// SHA-256 (FIPS 180-4), for the pin above; nothing else in this file needs a hash.
+fn sha256_hex(data: &[u8]) -> String {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+    ];
+    let mut h: [u32; 8] =
+        [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19];
+    let mut message = data.to_vec();
+    message.push(0x80);
+    while message.len() % 64 != 56 {
+        message.push(0);
+    }
+    message.extend_from_slice(&((data.len() as u64) * 8).to_be_bytes());
+    for chunk in message.chunks(64) {
+        let mut w = [0u32; 64];
+        for (i, word) in chunk.chunks(4).enumerate() {
+            w[i] = u32::from_be_bytes([word[0], word[1], word[2], word[3]]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
+        }
+        let mut v = h;
+        for i in 0..64 {
+            let s1 = v[4].rotate_right(6) ^ v[4].rotate_right(11) ^ v[4].rotate_right(25);
+            let ch = (v[4] & v[5]) ^ (!v[4] & v[6]);
+            let t1 = v[7].wrapping_add(s1).wrapping_add(ch).wrapping_add(K[i]).wrapping_add(w[i]);
+            let s0 = v[0].rotate_right(2) ^ v[0].rotate_right(13) ^ v[0].rotate_right(22);
+            let maj = (v[0] & v[1]) ^ (v[0] & v[2]) ^ (v[1] & v[2]);
+            let t2 = s0.wrapping_add(maj);
+            v = [t1.wrapping_add(t2), v[0], v[1], v[2], v[3].wrapping_add(t1), v[4], v[5], v[6]];
+        }
+        for (slot, value) in h.iter_mut().zip(v) {
+            *slot = slot.wrapping_add(value);
+        }
+    }
+    h.iter().map(|word| format!("{word:08x}")).collect()
+}
+
+#[test]
+fn the_hash_that_pins_the_first_job_is_sha256() {
+    assert_eq!(sha256_hex(b""), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+    assert_eq!(sha256_hex(b"abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+}
+
+/// What the administrator runs sits where only administrators can write (decision 0099): the
+/// shared folder is made without inherited rights and gives every other account read and
+/// execute only; each identity writes in a folder of its own, given to that identity's SID.
+#[test]
+fn the_windows_probe_shared_folder_is_written_only_by_administrators() {
+    let file = ".github/workflows/windows-probe.yml";
+    let text = windows_probe().0.join("\n");
+    let lower = text.to_lowercase();
+    assert!(
+        lower.contains("/inheritance:r /grant:r '*s-1-5-18:(oi)(ci)f' '*s-1-5-32-544:(oi)(ci)f' '*s-1-5-32-545:(oi)(ci)rx'"),
+        "{file}: the shared folder gives SYSTEM and the administrators full control and the group Users read and execute only"
+    );
+    assert!(
+        lower.matches("/inheritance:r").count() >= 4,
+        "{file}: each folder of the second job is made without inherited rights"
+    );
+    for refused in [
+        "s-1-5-32-545:(oi)(ci)m",
+        "s-1-5-32-545:(oi)(ci)f",
+        "s-1-5-32-545:(oi)(ci)w",
+        "s-1-1-0:",
+        "s-1-5-11:",
+        "/grant ",
+        "/inheritance:e",
+    ] {
+        assert!(!lower.contains(refused), "{file} must not contain `{refused}`");
+    }
+    // The only folder the second job makes outside the temp folder is `%ProgramData%\tnw-probe`
+    // (and what the engine and the accounts' profiles bring with them, which the end step removes).
+    for (at, _) in lower.match_indices("$env:programdata") {
+        assert!(
+            lower[at..].starts_with("$env:programdata 'tnw-probe")
+                || lower[at..].starts_with("$env:programdata\\"),
+            "{file}: ProgramData is used for something other than the folder `tnw-probe`: `{}`",
+            lower[at..].lines().next().unwrap_or("")
+        );
+    }
+}
+
+/// Every 64-digit hexadecimal number in the workflows is the SHA-256 of the engine's Windows
+/// build, and it is the one that is written in `tenawa-core` (decision 0100): one place, the
+/// copies are checked here. (The workflow of the probe is not edited for this: its first job is
+/// pinned by its own test.)
+#[test]
+fn the_windows_build_hash_is_written_in_one_place() {
+    let one_place = tenawa_core::engine::TESTED_WINDOWS_SHA256;
+    assert_eq!(one_place.len(), 64);
+    assert!(one_place.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)));
+    let mut copies = 0;
+    for entry in fs::read_dir(root().join(".github/workflows")).unwrap() {
+        let path = entry.unwrap().path();
+        let text = fs::read_to_string(&path).unwrap();
+        let bytes = text.as_bytes();
+        let mut at = 0;
+        while at < bytes.len() {
+            if bytes[at].is_ascii_digit() || (b'a'..=b'f').contains(&bytes[at]) {
+                let start = at;
+                while at < bytes.len() && (bytes[at].is_ascii_digit() || (b'a'..=b'f').contains(&bytes[at])) {
+                    at += 1;
+                }
+                if at - start == 64 {
+                    copies += 1;
+                    assert_eq!(
+                        &text[start..at],
+                        one_place,
+                        "{}: a SHA-256 that is not TESTED_WINDOWS_SHA256 of tenawa-core",
+                        path.display()
+                    );
+                }
+            } else {
+                at += 1;
+            }
+        }
+    }
+    assert!(copies >= 2, "the probe workflow carries the value twice; found {copies}");
+    let printed = Command::new(env!("CARGO_BIN_EXE_xtask")).arg("engine-windows-sha256").output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&printed.stdout).trim(), one_place);
+}
+
+/// The two jobs of `check.yml` as text: the macOS and Linux job (`check`) and the Windows job.
+fn check_jobs() -> (String, String) {
+    let workflow = fs::read_to_string(root().join(".github/workflows/check.yml")).unwrap();
+    let lines: Vec<&str> = workflow.lines().collect();
+    let from = lines.iter().position(|line| *line == "  check:").expect("the check job");
+    let windows_comment =
+        lines.iter().position(|line| line.starts_with("  # Windows")).expect("the Windows job");
+    let windows = lines.iter().position(|line| *line == "  windows:").expect("the Windows job");
+    let mut first = lines[from..windows_comment].to_vec();
+    while first.last().is_some_and(|line| line.is_empty()) {
+        first.pop();
+    }
+    let code: Vec<&str> =
+        lines[windows..].iter().copied().filter(|line| !line.trim_start().starts_with('#')).collect();
+    (format!("{}\n", first.join("\n")), code.join("\n"))
+}
+
+/// The macOS and Linux job of the automatic check is not changed by the Windows work (decision
+/// 0100): what it is, as the review read it, has this SHA-256.
+const CHECK_JOB_SHA256: &str = "0b6e2d96112ba71a71f155b9188b6b1059a7070812a9255d38000a96e2b990ce";
+
+#[test]
+fn the_macos_and_linux_job_of_the_check_is_the_one_that_was_reviewed() {
+    let (first, _) = check_jobs();
+    assert_eq!(
+        sha256_hex(first.as_bytes()),
+        CHECK_JOB_SHA256,
+        "the macOS and Linux job of check.yml changed; the Windows work does not touch it. If the change is on \
+         purpose, review it and put the new SHA-256 in CHECK_JOB_SHA256"
+    );
+}
+
+/// The Windows job takes the engine's Windows build from the release list and runs nothing from
+/// it before it has been compared with the release list's value AND with the pin of
+/// `tenawa-core`; no installer script is run.
+#[test]
+fn the_windows_job_of_the_check_unpacks_the_engine_only_when_both_hashes_match() {
+    let (_, windows) = check_jobs();
+    for needed in [
+        "engine-version",
+        "engine-windows-sha256",
+        "https://releases.herdr.dev/core/",
+        "StartsWith('https://releases.herdr.dev/')",
+        "Get-FileHash",
+        "-ne $listed",
+        "-ne $pinned",
+        "TESTED_WINDOWS_SHA256",
+        "Nothing was unpacked",
+    ] {
+        assert!(windows.contains(needed), "the Windows job does not contain `{needed}`");
+    }
+    let compared = windows.find("-ne $listed").unwrap();
+    let unpacked = windows.find("Expand-Archive").expect("the build is unpacked");
+    assert!(compared < unpacked, "the build is unpacked before it was compared");
+    assert_eq!(windows.matches("Expand-Archive").count(), 1);
+    // The comparison is an `or` of both: a download that equals only one of them stops.
+    assert!(windows.contains("if (($found -ne $listed) -or ($found -ne $pinned))"));
+    let lower = windows.to_lowercase();
+    for refused in
+        ["install.sh", "install.ps1", "invoke-expression", "| iex", "iex ", "| sh", "start-process"]
+    {
+        assert!(!lower.contains(refused), "the Windows job must not contain `{refused}`");
+    }
+    // Nothing of the download is started but through the test space, by the tests.
+    assert!(!lower.contains("herdr-core.exe server"), "the Windows job starts the engine itself");
+}
+
+/// The guard is built before any test runs, and the tests are the ones the plan names, run to the
+/// end whatever fails (`--no-fail-fast`); their names are counted at the end.
+#[test]
+fn the_windows_job_of_the_check_builds_the_guard_runs_the_engine_tests_and_counts_their_names() {
+    let (_, windows) = check_jobs();
+    let build =
+        windows.find("cargo build -p tenawa-testkit --bins").expect("the guard and the helper are built");
+    let first_test = windows.find("cargo test").expect("tests are run");
+    assert!(build < first_test, "the guard is built after a test run");
+    for needed in [
+        "cargo test --no-fail-fast -p tenawa-engine -p tenawa-testkit",
+        "cargo test --no-fail-fast -p tenawa --test windows_status",
+        "cargo test --no-fail-fast -p tenawa-store",
+        "cargo test --no-fail-fast -p tenawa-win",
+        "cargo build -p tenawa --bin tenawa 2>&1 | Tee-Object",
+        "cargo test --no-fail-fast -p tenawa --test windows_serve -- --test-threads=1 --show-output 2>&1 | Tee-Object",
+        "cargo test --no-fail-fast -p tenawa --test windows_service_pipe -- --show-output 2>&1 | Tee-Object",
+        "cargo test --no-fail-fast -p tenawa --test windows_service_client -- --show-output 2>&1 | Tee-Object",
+        "cargo test --no-fail-fast -p tenawa --lib -- service_body::handed_in assemble::tests 2>&1 | Tee-Object",
+        "cargo test --no-fail-fast -p tenawa --lib -- upkeep::tests 2>&1 | Tee-Object",
+        "cargo test --no-fail-fast -p tenawa --lib -- pipe_listener::tests 2>&1 | Tee-Object",
+        "cargo test --no-fail-fast -p tenawa --lib -- cli::windows_refusals cli::serve::refusals cli::mcp::tests 2>&1 | Tee-Object",
+        "cargo test --no-fail-fast -p tenawa-tools --test hiding 2>&1 | Tee-Object -FilePath $hiding",
+        "cargo test --no-fail-fast -p tenawa-tools --test ended_hidden 2>&1 | Tee-Object -FilePath $ended",
+        "cargo test --no-fail-fast -p tenawa-core --lib -- every_tool_and_action engine_call_and_accounts",
+        "cargo test --no-fail-fast -p tenawa-agents --test name_rules",
+        "cargo test --no-fail-fast -p tenawa-tools --test windows_gate",
+        "TENAWA_TEST_HC=",
+    ] {
+        assert!(windows.contains(needed), "the Windows job does not contain `{needed}`");
+    }
+    for name in [
+        "hello_is_answered_over_the_pipe",
+        "a_program_run_in_a_terminal_shows_its_output",
+        "no_pipe_is_engine_down_and_nothing_is_sent",
+        "a_busy_pipe_is_tried_again_until_the_limit",
+        "a_pipe_with_a_wider_access_list_gets_no_byte",
+        "a_pipe_owned_by_another_identity_gets_no_byte",
+        "status_says_the_engine_version_of_the_space",
+        // The store (decision 0101).
+        "the_data_folder_is_made_protected",
+        "a_widened_folder_is_repaired",
+        "a_file_with_an_entry_for_everyone_is_repaired",
+        "a_folder_owned_by_another_identity_is_refused",
+        "a_file_held_open_is_replaced_after_a_retry",
+        "the_folders_are_under_local_app_data_and_home_is_not_read",
+        "what_the_store_makes_is_owned_by_the_account_even_when_elevated",
+        "an_administrators_owned_file_with_the_exact_list_is_taken_back",
+        "an_administrators_owned_file_with_a_wider_list_is_refused_and_says_what_to_do",
+        "a_definition_file_with_an_entry_for_everyone_is_repaired",
+        "a_reparse_point_is_refused",
+        "a_file_where_a_folder_should_be_is_refused",
+        "the_temporary_file_of_a_replace_is_the_accounts_alone",
+        // The table of tools that Windows may use and its gate (W1-b).
+        "every_tool_and_action_is_either_allowed_on_windows_or_refused",
+        "a_changing_tool_is_refused_with_unsupported_and_reaches_nothing",
+        "engine_call_and_accounts_are_refused_on_windows",
+        "a_tool_is_listed_on_windows_exactly_when_the_whole_tool_is_allowed_there",
+        "an_upper_case_exe_name_is_recognized",
+        // The rig: a child at the medium integrity level (W1-c).
+        "an_engine_started_at_medium_is_greeted_through_the_ordinary_branch",
+        "a_medium_process_cannot_open_an_engine_started_elevated",
+        "a_store_written_elevated_opens_at_medium",
+        // The rig for a child that keeps running, and the five lines the service phase waits for (tenth plan, S1-a).
+        "a_child_that_dies_leaves_no_process_of_its_job",
+        "a_grandchild_of_the_rig_keeps_the_token",
+        "a_pipe_made_at_medium_is_the_accounts_alone_and_carries_no_label",
+        "an_engine_started_outside_the_job_answers_two_processes_inside_it",
+        "a_stand_in_service_ends_on_ctrl_break",
+        "the_rig_child_reads_medium_and_the_parent_high",
+        "the_engine_the_space_ends_is_the_one_that_serves_its_pipe",
+    ] {
+        // In the list that is counted, and not only somewhere in the job.
+        let counted = &windows[windows.find("$names = @(").expect("the counted names")..];
+        let counted = &counted[..counted.find("\n          )").unwrap()];
+        assert!(counted.contains(&format!("'{name}'")), "the name `{name}` is not counted");
+        // Each name is a test of this repository, in the file the job runs.
+        let found = [
+            "crates/tenawa-engine/tests/windows_pipe.rs",
+            "crates/tenawa/tests/windows_status.rs",
+            "crates/tenawa-store/tests/windows_store.rs",
+            "crates/tenawa-store/tests/windows_foreign_owner.rs",
+            "crates/tenawa-store/src/fsio.rs",
+            "crates/tenawa-core/src/tools.rs",
+            "crates/tenawa-agents/tests/name_rules.rs",
+            "crates/tenawa-tools/tests/windows_gate.rs",
+            "crates/tenawa-engine/tests/windows_medium.rs",
+            "crates/tenawa-store/tests/windows_medium.rs",
+            "crates/tenawa-engine/tests/windows_job.rs",
+            "crates/tenawa-testkit/tests/windows_job.rs",
+        ]
+        .iter()
+        .any(|file| fs::read_to_string(root().join(file)).unwrap().contains(&format!("fn {name}(")));
+        assert!(found, "no test named `{name}` in the test files of the Windows job");
+    }
+    // The tests that hide sessions are counted by number, file by file: the number the job demands
+    // of each file is the number of tests in it, and the pattern that counts them is the one that
+    // was reviewed (a looser one would count what is not a passed test).
+    for (file, log) in
+        [("hiding.rs", "windows-hiding-tests.log"), ("ended_hidden.rs", "windows-ended-hidden-tests.log")]
+    {
+        let text = fs::read_to_string(root().join("crates/tenawa-tools/tests").join(file)).unwrap();
+        let in_file =
+            text.lines().filter(|line| *line == "#[test]" || line.starts_with("#[tokio::test")).count();
+        let stem = file.trim_end_matches(".rs");
+        assert!(
+            windows.contains(&format!("@('{log}', {in_file}, '{stem}')")),
+            "the job does not demand that all {in_file} tests of {file} ran to ok"
+        );
+    }
+    assert!(
+        windows.contains("Where-Object { $_ -match '^test .+ \\.\\.\\. ok$' }"),
+        "the pattern that counts the tests that hide sessions is not the reviewed one"
+    );
+    assert!(windows.contains("if ($ok -ne $file[1]) { throw"), "a count that is wrong does not fail the job");
+    assert!(
+        windows.contains("throw \"these tests did not run to `ok`"),
+        "a missing name does not fail the job"
+    );
+}
+
+/// Every test step of the Windows job runs even after another test step failed, so that one run
+/// shows everything; none runs when the engine build or the guard is missing (then there is
+/// nothing to test against), and no step may fail without the job being red.
+#[test]
+fn every_test_step_of_the_windows_job_runs_after_a_failed_one_but_not_without_the_engine_and_the_guard() {
+    let (_, windows) = check_jobs();
+    let steps: Vec<&str> = windows.split("\n      - ").skip(1).collect();
+    let find = |needle: &str| steps.iter().copied().filter(|step| step.contains(needle)).collect::<Vec<_>>();
+    // The two steps the others depend on have the names the conditions use.
+    let engine = find("name: The engine build that is tested");
+    let guard = find("name: The guard that stands in front of the engine");
+    assert!(engine.len() == 1 && engine[0].contains("id: engine"), "the engine step has no `id: engine`");
+    assert!(guard.len() == 1 && guard[0].contains("id: guard"), "the guard step has no `id: guard`");
+    let mut dependent = 0;
+    for step in &steps {
+        if step.contains("cargo test") || step.contains("name: The tests that must have run, counted") {
+            dependent += 1;
+            let condition = step.lines().find(|line| line.trim_start().starts_with("if:")).unwrap_or("");
+            for needed in
+                ["!cancelled()", "steps.engine.outcome == 'success'", "steps.guard.outcome == 'success'"]
+            {
+                assert!(condition.contains(needed), "a test step lacks `{needed}` in its condition: {step}");
+            }
+            assert!(
+                !condition.contains("always()"),
+                "a test step runs even when the engine is missing: {step}"
+            );
+        }
+    }
+    assert_eq!(dependent, 9, "eight test steps and the counting step");
+    assert!(!windows.contains("continue-on-error"), "a failed step must make the job red");
+    // The tests that hide sessions of `tenawa-tools` are back in the Windows job (decision 0101,
+    // which updates part 4 of decision 0100): the store opens there now. They are the only tests
+    // of that crate the job runs, and the two files are named, so that no other test of it creeps
+    // in unnamed.
+    let tools: Vec<&str> = windows.lines().filter(|line| line.contains("tenawa-tools")).collect();
+    assert!(
+        tools.iter().any(|line| line.contains("--test hiding 2>&1"))
+            && tools.iter().any(|line| line.contains("--test ended_hidden 2>&1")),
+        "the tests that hide sessions are not run in the Windows job"
+    );
+    assert!(
+        tools.iter().all(|line| line
+            .contains("cargo test --no-fail-fast -p tenawa-tools --test hiding 2>&1")
+            || line.contains("cargo test --no-fail-fast -p tenawa-tools --test ended_hidden 2>&1")
+            || line.contains("cargo test --no-fail-fast -p tenawa-tools --test windows_gate")
+            || line.contains("name: Tests that hide sessions")),
+        "a test of tenawa-tools other than the two files that hide sessions and the gate's is run in the Windows job: {tools:?}"
+    );
+}
+
+/// The three tests that run a child at the medium integrity level (the rig of `tenawa-testkit`)
+/// each say one line, `RIG=built` or `RIG=unknown <step>: <reason>`. The Windows job copies those
+/// lines into the summary of the job (before anything can fail the counting step), and fails when
+/// one of the three ran to `ok` and said nothing, so that a green job cannot hide a rig that was
+/// not built. Without `--show-output` the lines of a test that passed are not in the log.
+#[test]
+fn the_windows_job_shows_what_the_rig_said_and_fails_when_a_rig_test_said_nothing() {
+    let (_, windows) = check_jobs();
+    let rig_tests = [
+        (
+            "an_engine_started_at_medium_is_greeted_through_the_ordinary_branch",
+            "crates/tenawa-engine/tests/windows_medium.rs",
+        ),
+        (
+            "a_medium_process_cannot_open_an_engine_started_elevated",
+            "crates/tenawa-engine/tests/windows_medium.rs",
+        ),
+        ("a_store_written_elevated_opens_at_medium", "crates/tenawa-store/tests/windows_medium.rs"),
+    ];
+    // The three names are the ones the job looks for the lines of.
+    let from = windows.find("$rigNames = @(").expect("the job lists the tests of the rig");
+    let list = &windows[from..from + windows[from..].find("\n          )").unwrap()];
+    for (name, file) in rig_tests {
+        assert!(list.contains(&format!("'{name}'")), "the job does not look for the rig line of `{name}`");
+        // The test is in the file the job runs, and it says its line through the words of the rig.
+        let text = fs::read_to_string(root().join(file)).unwrap();
+        let start = text.find(&format!("fn {name}(")).unwrap_or_else(|| panic!("no test `{name}` in {file}"));
+        let body = &text[start..];
+        let body = &body[..body.find("\n}\n").unwrap()];
+        assert!(body.contains("built_line()"), "`{name}` never says `RIG=built`");
+        // The refusal of the rig is said where the child is run, whatever else the test says.
+        let run = body.find("run_child_test(").unwrap_or_else(|| panic!("`{name}` runs no child"));
+        assert!(
+            body[run..].chars().take(400).collect::<String>().contains("say_unknown("),
+            "`{name}` does not say `RIG=unknown` when its child cannot be made"
+        );
+    }
+    // The lines are in the log only when the output of passing tests is shown.
+    let lines: Vec<&str> = windows.lines().collect();
+    for runs in [
+        "cargo test --no-fail-fast -p tenawa-engine -p tenawa-testkit",
+        "cargo test --no-fail-fast -p tenawa-store",
+    ] {
+        let line =
+            lines.iter().find(|line| line.contains(runs)).unwrap_or_else(|| panic!("no step runs `{runs}`"));
+        assert!(
+            line.contains("-- --show-output"),
+            "`{runs}` does not show the output of the tests that passed: {line}"
+        );
+    }
+    // Where a line is read from: the section of the test, and a line that starts with `RIG=`.
+    for needed in [
+        r"'^---- (\S+) stdout ----$'",
+        "Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value $rigSummary",
+        "$rigSummary | ForEach-Object { Write-Host $_ }",
+        "$silent = @($lineNames | Where-Object { -not $rigSaid.ContainsKey($_) })",
+        "if ($silent.Count -gt 0) { throw",
+        "said nothing about their rig, retry or service-phase line",
+    ] {
+        assert!(windows.contains(needed), "the counting step does not contain `{needed}`");
+    }
+    // The summary is written before the first thing that can fail the step, and the failure for a
+    // test that said nothing comes after the one for a test that did not run (it is only said of
+    // a test that ran).
+    let written = windows.find("Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY").unwrap();
+    let not_run = windows.find("if ($missing.Count -gt 0) { throw").unwrap();
+    let silent = windows.find("if ($silent.Count -gt 0) { throw").unwrap();
+    assert!(written < not_run, "the lines of the rig are written after something that can fail the step");
+    assert!(not_run < silent, "a test that did not run is reported as one that said nothing");
+    // The children are ignored tests, so that nothing but their parent runs them.
+    for file in
+        ["crates/tenawa-engine/tests/windows_medium.rs", "crates/tenawa-store/tests/windows_medium.rs"]
+    {
+        let text = fs::read_to_string(root().join(file)).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        let children: Vec<usize> = lines
+            .iter()
+            .enumerate()
+            .filter(|(_, line)| line.contains("fn rig_child_"))
+            .map(|(at, _)| at)
+            .collect();
+        assert!(!children.is_empty(), "{file} has no child test");
+        for at in children {
+            let before = lines[at.saturating_sub(3)..at].join("\n");
+            assert!(before.contains("#[ignore"), "a child test of {file} is not ignored: {}", lines[at]);
+        }
+    }
+}
+
+/// The counting step counts a test only when its whole line says `ok`: the line starts with
+/// `test `, has the name (after a module path, if there is one) and ends with ` ... ok`. A looser
+/// pattern (the bare name) would count a test that is `ignored`, or one whose name is on a `FAILED`
+/// line, as one that ran. The whole shape is pinned, in both places the job asks the question.
+#[test]
+fn the_counting_step_counts_a_test_only_by_its_whole_ok_line() {
+    let (_, windows) = check_jobs();
+    let pattern = r"'^test (\S+::)?' + [regex]::Escape(";
+    for (what, needed) in [
+        (
+            "the names that must have run",
+            r"$missing = @($names | Where-Object { -not ($log -match ('^test (\S+::)?' + [regex]::Escape($_) + ' \.\.\. ok$')) })",
+        ),
+        (
+            "the tests that say a line",
+            r"$ranOk = [bool]($log -match ('^test (\S+::)?' + [regex]::Escape($name) + ' \.\.\. ok$'))",
+        ),
+    ] {
+        assert!(
+            windows.contains(needed),
+            "the pattern that counts {what} is not the reviewed one: `{needed}`"
+        );
+    }
+    assert_eq!(windows.matches(pattern).count(), 2, "a third way of asking whether a named test ran to ok");
+}
+
+/// What the counting step looks for by name, it can find only if there is one test of the name:
+/// the pattern lets a module path stand before the name, so a second test with the same last
+/// segment, in another module or crate, would make a line of the log mean either of them.
+#[test]
+fn every_counted_name_is_the_name_of_exactly_one_test_of_the_workspace() {
+    let (_, windows) = check_jobs();
+    let from = windows.find("$names = @(").expect("the counted names");
+    let list = &windows[from..from + windows[from..].find("\n          )").unwrap()];
+    let names: Vec<&str> = list
+        .lines()
+        .skip(1)
+        .filter_map(|line| line.trim().strip_prefix('\''))
+        .map(|rest| rest.split('\'').next().unwrap())
+        .collect();
+    assert!(names.len() >= 27, "the list of counted names was not read: {names:?}");
+    let mut sources = String::new();
+    fn collect(folder: &Path, into: &mut String) {
+        for entry in fs::read_dir(folder).unwrap().map(Result::unwrap) {
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if path.is_dir() {
+                if name != "target" && !name.starts_with('.') {
+                    collect(&path, into);
+                }
+            } else if name.ends_with(".rs") && !path.ends_with("xtask/tests/dist.rs") {
+                // (This file names tests in text; it defines none of them.)
+                into.push_str(&fs::read_to_string(&path).unwrap());
+                into.push('\n');
+            }
+        }
+    }
+    collect(&root().join("crates"), &mut sources);
+    collect(&root().join("xtask"), &mut sources);
+    for name in names {
+        let defined = sources.matches(&format!("fn {name}(")).count();
+        assert_eq!(
+            defined, 1,
+            "`{name}` is counted by name, and is defined {defined} times in the workspace"
+        );
+    }
+}
+
+/// The three tests that came with the base unit of the Windows work (the value of the service's
+/// pipe in the store, and the reader of the process's own account and integrity level) are run by
+/// the Windows job and counted by name: the store tests by the step that runs the whole store, the
+/// reader by a step of its own (a new crate, whose test file no other step runs). Each is a test
+/// of the file named here (and, by the guard of unique names, of no other file).
+#[test]
+fn the_windows_job_runs_and_counts_the_tests_of_the_service_pipe_value_and_of_the_token_reader() {
+    let (_, windows) = check_jobs();
+    let from = windows.find("$names = @(").expect("the counted names");
+    let list = &windows[from..from + windows[from..].find("\n          )").unwrap()];
+    for (name, file, step) in [
+        (
+            "the_service_pipe_value_is_made_once_and_is_the_accounts_alone",
+            "crates/tenawa-store/tests/windows_store.rs",
+            "cargo test --no-fail-fast -p tenawa-store -- --show-output",
+        ),
+        (
+            "a_client_reads_the_value_and_makes_nothing",
+            "crates/tenawa-store/tests/windows_store.rs",
+            "cargo test --no-fail-fast -p tenawa-store -- --show-output",
+        ),
+        (
+            "the_process_reads_its_own_account_and_integrity_once",
+            "crates/tenawa-win/tests/windows_token.rs",
+            "cargo test --no-fail-fast -p tenawa-win -- --show-output",
+        ),
+    ] {
+        assert!(list.contains(&format!("'{name}'")), "the job does not count `{name}`");
+        let text = fs::read_to_string(root().join(file)).unwrap();
+        let at = text.find(&format!("fn {name}(")).unwrap_or_else(|| panic!("no test `{name}` in {file}"));
+        let before = &text[..at];
+        assert!(
+            before.trim_end().ends_with("#[test]"),
+            "`{name}` in {file} is not a test (no `#[test]` right before it)"
+        );
+        assert!(text.contains("#![cfg(windows)]"), "{file} is not compiled for Windows only");
+        assert!(windows.contains(step), "no step of the Windows job runs `{step}` (for `{name}`)");
+    }
+}
+
+/// The tests of the body and the shapes of the service that do not depend on the operating system
+/// (the body over a listener that is handed in, the two shapes, the method fence, the assembly)
+/// run on Windows, and the job runs exactly those, by filters on the module path (`cargo test -p
+/// tenawa` as a whole also runs tests that need the engine or Unix). The ten of `handed_in`, the five
+/// of the assembly and the three of the fence are counted by name, each a test of the file named
+/// here and of no other (the unique-name guard); the module `upkeep::tests`, whose tests that are
+/// not Unix-only the base unit opened, is counted by the `ok` lines of its module, and the number the
+/// job demands is the number of tests of that module that are not marked for Unix only.
+#[test]
+fn the_windows_job_runs_the_body_and_the_shapes_of_the_service_and_counts_what_ran() {
+    let (_, windows) = check_jobs();
+    let from = windows.find("$names = @(").expect("the counted names");
+    let list = &windows[from..from + windows[from..].find("\n          )").unwrap()];
+    let body = "crates/tenawa/src/service_body.rs";
+    let assembly = "crates/tenawa/src/assemble.rs";
+    let fence = "crates/tenawa-engine/src/fence.rs";
+    let cli = "crates/tenawa/src/cli/mod.rs";
+    let serve = "crates/tenawa/src/cli/serve.rs";
+    let mcp = "crates/tenawa/src/cli/mcp.rs";
+    let named: [(&str, &str, &str); 28] = [
+        ("the_service_body_runs_over_a_listener_that_is_handed_in", body, "mod handed_in {"),
+        ("the_local_read_only_profile_runs_three_jobs_and_four_ops", body, "mod handed_in {"),
+        ("a_windows_service_sends_only_reading_methods_and_rm", body, "mod handed_in {"),
+        ("every_rm_of_the_local_profile_names_a_record_that_ended_hidden", body, "mod handed_in {"),
+        (
+            "under_the_local_profile_a_captured_session_with_a_dead_holder_is_never_ended",
+            body,
+            "mod handed_in {",
+        ),
+        ("the_windows_service_dispatcher_is_read_only", body, "mod handed_in {"),
+        (
+            "a_tool_called_over_stdio_that_windows_does_not_list_is_refused_with_unsupported_and_reaches_nothing",
+            body,
+            "mod handed_in {",
+        ),
+        ("a_named_other_host_is_host_unknown_under_the_local_profile", body, "mod handed_in {"),
+        ("a_joined_place_does_not_serve_under_the_local_profile", body, "mod handed_in {"),
+        ("the_full_profile_is_what_unix_serves_today", body, "mod handed_in {"),
+        ("under_the_local_profile_the_engine_is_never_started", body, "mod handed_in {"),
+        ("the_declarations_are_the_registered_tools_in_table_order", assembly, "mod tests {"),
+        ("on_every_system_but_windows_the_stdio_list_is_the_whole_list_unchanged", assembly, "mod tests {"),
+        (
+            "on_windows_the_stdio_list_is_the_reading_tools_of_the_table_that_the_gate_reads",
+            assembly,
+            "mod tests {",
+        ),
+        ("the_server_lists_what_the_operating_system_it_runs_on_allows", mcp, "mod tests {"),
+        ("the_declarations_carry_the_hints_of_a_caller_who_may_do_everything", assembly, "mod tests {"),
+        ("a_call_on_another_computer_is_given_longer_than_any_tool_may_take", assembly, "mod tests {"),
+        ("what_troubles_the_alerts_is_the_last_error_until_it_is_over", assembly, "mod tests {"),
+        ("the_assembly_holds_the_dispatcher_the_operations_and_the_named_jobs", assembly, "mod tests {"),
+        ("the_six_methods_go_through_to_the_engine", fence, "mod tests {"),
+        ("every_other_method_is_refused_in_words_and_nothing_is_sent", fence, "mod tests {"),
+        ("a_subscription_is_over_at_once_and_an_attach_is_refused", fence, "mod tests {"),
+        // The command line (the tenth plan, S2-b): what Windows refuses, said in both languages.
+        ("windows_refuses_exactly_these_commands", cli, "mod windows_refusals {"),
+        ("mcp_is_refused_on_windows_only_with_a_channel", cli, "mod windows_refusals {"),
+        ("only_the_word_windows_makes_a_system_refuse_anything", cli, "mod windows_refusals {"),
+        (
+            "each_refusal_says_what_the_code_knows_in_both_languages_and_makes_nothing",
+            cli,
+            "mod windows_refusals {",
+        ),
+        (
+            "a_refusal_of_the_service_of_windows_is_said_in_the_language_of_the_person_and_ends_with_1",
+            serve,
+            "mod refusals {",
+        ),
+        ("the_name_of_the_pipe_is_in_no_sentence_of_the_command", serve, "mod refusals {"),
+    ];
+    for (name, file, module) in named {
+        assert!(list.contains(&format!("'{name}'")), "the job does not count `{name}`");
+        let text = fs::read_to_string(root().join(file)).unwrap();
+        let module_at = text.find(module).unwrap_or_else(|| panic!("no `{module}` in {file}"));
+        let at = text.find(&format!("fn {name}(")).unwrap_or_else(|| panic!("no test `{name}` in {file}"));
+        assert!(module_at < at, "`{name}` is not in `{module}` of {file}, which the filter of the job names");
+        // The attribute lines right before the function (an `async` is part of its line).
+        let head = &text[..at];
+        let head = head.strip_suffix("async ").unwrap_or(head);
+        let attributes: Vec<&str> = head
+            .lines()
+            .rev()
+            .skip(1)
+            .map(str::trim)
+            .take_while(|line| line.starts_with("#[") || line.starts_with("//"))
+            .collect();
+        assert!(
+            attributes.iter().any(|line| *line == "#[test]" || line.starts_with("#[tokio::test")),
+            "`{name}` in {file} is not a test"
+        );
+        // Nothing keeps the test from Windows: no attribute of Unix only on it, none on its module.
+        assert!(!attributes.contains(&"#[cfg(unix)]"), "`{name}` is for Unix only");
+        let module_head = &text[..module_at];
+        let module_head = module_head.trim_end().trim_end_matches("#[cfg(test)]").trim_end();
+        assert!(!module_head.ends_with("#[cfg(unix)]"), "the module of `{name}` is for Unix only");
+    }
+    // The module `handed_in` holds the eleven tests (a test added to it that is not counted by name is seen).
+    let text = fs::read_to_string(root().join(body)).unwrap();
+    let module = &text[text.find("mod handed_in {").unwrap()..];
+    assert_eq!(module.matches("#[tokio::test").count() + module.matches("#[test]").count(), 11);
+    // The modules of the command line hold four, two and one tests (the last is the stdio server's), which the job names (a test added to one of them that
+    // is not counted by name is seen).
+    for (file, module, tests) in
+        [(cli, "mod windows_refusals {", 4), (serve, "mod refusals {", 2), (mcp, "mod tests {", 1)]
+    {
+        let text = fs::read_to_string(root().join(file)).unwrap();
+        let from = text.find(module).unwrap();
+        let inside = &text[from..];
+        let inside = &inside[..inside.find("\n}\n").unwrap_or(inside.len())];
+        assert_eq!(
+            inside.matches("#[test]").count() + inside.matches("#[tokio::test").count(),
+            tests,
+            "{module}"
+        );
+    }
+    // The module `upkeep::tests`: the tests that are not marked for Unix only are the number that is
+    // demanded (27 when this was written).
+    let text = fs::read_to_string(root().join("crates/tenawa/src/upkeep.rs")).unwrap();
+    let lines: Vec<&str> = text[text.find("\nmod tests {").expect("the tests of upkeep")..].lines().collect();
+    let mut open = 0;
+    for (at, line) in lines.iter().enumerate() {
+        let attribute = line.trim();
+        if attribute != "#[test]" && !attribute.starts_with("#[tokio::test") {
+            continue;
+        }
+        // Every attribute of the function counts, above the test attribute and below it, with a comment
+        // between two attributes not hiding the ones before it (a `#[cfg(unix)]` between the test attribute
+        // and the `fn` keeps the test from Windows all the same).
+        let is_part = |line: &&str| {
+            let line = line.trim_start();
+            line.starts_with("#[") || line.starts_with("//")
+        };
+        let mut unix_only = false;
+        let for_unix = |line: &str| matches!(line.trim(), "#[cfg(unix)]" | "#[cfg(not(windows))]");
+        let mut back = at;
+        while back > 0 && is_part(&lines[back - 1]) {
+            back -= 1;
+            unix_only |= for_unix(lines[back]);
+        }
+        let mut forward = at + 1;
+        while forward < lines.len() && is_part(&lines[forward]) {
+            unix_only |= for_unix(lines[forward]);
+            forward += 1;
+        }
+        if !unix_only {
+            open += 1;
+        }
+    }
+    assert!(
+        windows.contains(&format!("$upkeepExpected = {open}\n")),
+        "the job does not demand {open} tests of upkeep::tests (the ones that are not for Unix only)"
+    );
+    // The module `pipe_listener::tests` (the listener of the service, the same on every operating system): every test
+    // of it runs on Windows too, and the job demands their number, found in the source by the finder of tests (a test
+    // added to the module without the number following fails here).
+    let text = fs::read_to_string(root().join("crates/tenawa/src/pipe_listener.rs")).unwrap();
+    let module = &text[text.find("\nmod tests {").expect("the tests of pipe_listener")..];
+    assert!(
+        !module.contains("#[cfg(unix)]") && !module.contains("#[cfg(not(windows))]"),
+        "a test of the listener is for Unix only"
+    );
+    let in_module = test_functions(module).len();
+    assert!(in_module >= 20, "the finder found only {in_module} tests of pipe_listener::tests");
+    assert_eq!(
+        in_module,
+        module.matches("#[test]").count() + module.matches("#[tokio::test").count(),
+        "the finder and the attributes of pipe_listener::tests disagree"
+    );
+    assert!(
+        windows.contains(&format!("$listenerExpected = {in_module}\n")),
+        "the job does not demand {in_module} tests of pipe_listener::tests"
+    );
+    for needed in [
+        r"$listenerRan = @($log | Where-Object { $_ -match '^test (\S+::)?pipe_listener::tests::\S+ \.\.\. ok$' }).Count",
+        "if ($listenerRan -ne $listenerExpected) { throw",
+    ] {
+        assert!(windows.contains(needed), "the counting step does not contain `{needed}`");
+    }
+    for needed in [
+        r"$upkeepRan = @($log | Where-Object { $_ -match '^test (\S+::)?upkeep::tests::\S+ \.\.\. ok$' }).Count",
+        "if ($upkeepRan -ne $upkeepExpected) { throw",
+    ] {
+        assert!(windows.contains(needed), "the counting step does not contain `{needed}`");
+    }
+}
+
+/// The test functions of a Rust file and their bodies: a `#[test]` or `#[tokio::test..]` attribute, then more attribute
+/// or comment lines, then `fn` or `async fn`; the body runs to the first line that is a lone `}` with the indent of the `fn` line (so tests in an inline module are
+/// seen one by one).
+fn test_functions(text: &str) -> Vec<(String, String)> {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut found = Vec::new();
+    let mut at = 0;
+    while at < lines.len() {
+        let line = lines[at].trim();
+        if line == "#[test]" || line.starts_with("#[tokio::test") {
+            let mut next = at + 1;
+            while next < lines.len()
+                && (lines[next].trim().starts_with("#[") || lines[next].trim().starts_with("//"))
+            {
+                next += 1;
+            }
+            let signature = lines.get(next).map_or("", |line| line.trim());
+            if let Some(rest) = signature.strip_prefix("async fn ").or(signature.strip_prefix("fn ")) {
+                let name = rest.split('(').next().unwrap().to_string();
+                // The body ends at the first line that is a lone `}` with the indent of the `fn` line, so a test inside
+                // an inline module (indented) ends at its own brace and the tests after it are seen too.
+                let indent = lines[next].len() - lines[next].trim_start().len();
+                let closing = format!("{}}}", " ".repeat(indent));
+                let one_line = lines[next].trim_end().ends_with('}');
+                let end = if one_line {
+                    next
+                } else {
+                    (next..lines.len()).find(|&index| lines[index] == closing).unwrap_or(lines.len() - 1)
+                };
+                found.push((name, lines[next..=end].join("\n")));
+                at = end;
+            }
+        }
+        at += 1;
+    }
+    found
+}
+
+#[test]
+fn the_finder_of_tests_sees_every_test_of_a_file_also_in_an_inline_module_and_with_a_second_attribute() {
+    let text = "#[test]\nfn a() {\n    let x = 1;\n}\n\nmod inner {\n    #[test]\n    fn b() {\n        {}\n    }\n\n    #[tokio::test]\n    #[ignore]\n    // a comment\n    async fn c() {}\n\n    #[test]\n    fn d() {}\n}\n\n#[test]\nfn e() {}\n";
+    let found: Vec<String> = test_functions(text).into_iter().map(|(name, _)| name).collect();
+    assert_eq!(found, ["a", "b", "c", "d", "e"]);
+    let bodies = test_functions(text);
+    assert!(bodies[0].1.contains("let x = 1;") && !bodies[0].1.contains("fn b"), "{:?}", bodies[0]);
+    assert!(bodies[1].1.contains("{}") && !bodies[1].1.contains("fn c"), "{:?}", bodies[1]);
+}
+
+/// The real `tenawa.exe serve`, through the rig, at the ordinary level: the nineteen tests of `windows_serve.rs`
+/// (fourteen of the service, two of the command line at the ordinary level and three building blocks that they stand on) and the
+/// tests of the client and of the pipe that came before them are counted by name, and each of them says its fixed
+/// lines, which the counting step DEMANDS (a test that ran to `ok` without one of them fails the step). The lines that
+/// may say `unknown` are five, and no other test of the file says it. The commands that run the three files are the
+/// ones that show the output of the tests that passed (`--show-output`), and the file of the service runs its tests
+/// one at a time (each starts an engine and a service of its own).
+#[test]
+fn the_windows_job_runs_the_real_service_and_demands_the_lines_of_its_tests() {
+    let (_, windows) = check_jobs();
+    let names_from = windows.find("$names = @(").expect("the counted names");
+    let names = &windows[names_from..names_from + windows[names_from..].find("\n          )").unwrap()];
+    let demanded_from = windows.find("$demanded = @{").expect("the table of the demanded lines");
+    let demanded =
+        &windows[demanded_from..demanded_from + windows[demanded_from..].find("\n          }").unwrap()];
+    let serve_from = windows.find("$serveNames = @(").expect("the names of the real service");
+    let serve_names = &windows[serve_from..serve_from + windows[serve_from..].find("\n          )").unwrap()];
+    // Each file: the tests in it, and the line each of them says (its prefix, as the line starts in the test).
+    /// A test and the lines it says (the starts of them).
+    type Said<'a> = (&'a str, &'a [&'a str]);
+    let files: [(&str, &[Said]); 3] = [
+        (
+            "crates/tenawa/tests/windows_serve.rs",
+            &[
+                ("serve_at_medium_answers_status_over_its_pipe", &["SERVE-STATUS="]),
+                ("overview_and_look_answer_over_the_cli_at_medium", &["OVERVIEW-LOOK="]),
+                (
+                    "a_changing_tool_through_the_service_is_refused_with_unsupported_and_the_screen_does_not_change",
+                    &["CHANGING-TOOLS="],
+                ),
+                ("hide_marks_the_session_and_the_command_line_shows_it_as_hidden", &["HIDE="]),
+                ("a_cli_at_high_talks_to_the_service_at_medium", &["CLI-AT-HIGH="]),
+                (
+                    "the_service_pipe_is_protected_to_system_and_the_account_on_every_instance",
+                    &["SERVICE-PIPE="],
+                ),
+                (
+                    "a_name_taken_before_the_service_stops_serve_and_a_planted_pipe_gets_no_byte",
+                    &["NAME-TAKEN="],
+                ),
+                (
+                    "a_second_serve_command_on_the_same_folder_ends_well_and_says_already_running",
+                    &["SECOND-SERVE="],
+                ),
+                ("no_service_is_server_unreachable_and_nothing_is_made", &["NO-SERVICE="]),
+                ("the_service_pipe_refuses_a_remote_client", &["REMOTE="]),
+                ("serve_ends_on_ctrl_break_and_a_new_serve_starts", &["SERVE-SHUTDOWN="]),
+                ("engine_start_self_is_answered_with_a_message_and_starts_nothing", &["ENGINE-START-SELF="]),
+                ("nothing_listens_on_tcp_or_udp_while_serve_runs", &["NO-LISTENER="]),
+                ("the_serve_command_refuses_in_an_elevated_window_and_makes_nothing", &["SERVE-AT-HIGH="]),
+                ("stdio_mcp_lists_only_the_reading_tools_and_look_answers", &["STDIO-MCP="]),
+                ("doctor_at_medium_names_an_engine_started_as_administrator", &["DOCTOR-AT-MEDIUM="]),
+                (
+                    "the_store_that_the_elevated_test_made_opens_in_the_command_line_at_medium",
+                    &["STORE-AT-MEDIUM="],
+                ),
+                (
+                    "the_value_that_the_service_made_at_medium_is_read_by_the_elevated_test",
+                    &["VALUE-AT-HIGH="],
+                ),
+                (
+                    "a_setting_that_the_elevated_test_wrote_is_read_by_the_command_line_at_medium",
+                    &["SETTINGS-AT-MEDIUM="],
+                ),
+            ],
+        ),
+        (
+            "crates/tenawa/tests/windows_service_client.rs",
+            &[
+                (
+                    "the_client_talks_to_a_pipe_that_is_the_accounts_alone",
+                    &["CLIENT-TALKS ", "MASKS=client "],
+                ),
+                ("the_client_sends_nothing_to_a_pipe_that_is_not_the_accounts_alone", &["CLIENT-REFUSES "]),
+                ("no_value_file_is_server_unreachable_and_the_client_makes_nothing", &["NO-VALUE "]),
+                ("no_pipe_under_the_name_is_server_unreachable", &["NO-PIPE "]),
+                ("a_busy_pipe_is_waited_for_within_the_limit", &["BUSY-FREED ", "BUSY-STAYS "]),
+            ],
+        ),
+        (
+            "crates/tenawa/tests/windows_service_pipe.rs",
+            &[
+                ("serve_refuses_at_high_integrity_and_says_why", &["SERVE-REFUSAL="]),
+                (
+                    "every_instance_of_the_service_pipe_is_the_accounts_alone_when_read_back",
+                    &["MASKS=instance "],
+                ),
+                (
+                    "a_client_that_connects_and_closes_before_the_service_waits_does_not_wedge_the_listener",
+                    &["WEDGE="],
+                ),
+                (
+                    "a_service_started_while_a_command_is_still_connected_to_the_one_that_stopped_is_refused_in_words_and_starts_when_it_ends",
+                    &["RESTART-WITH-CLIENT="],
+                ),
+                (
+                    "a_handle_closed_right_after_the_write_is_reported_done_loses_no_byte_of_a_large_answer",
+                    &["LARGE-ANSWER=whole ", "LARGE-ANSWER-WAITS=the-write-waits-for-the-reader"],
+                ),
+                (
+                    "the_check_that_a_write_was_taken_sends_nothing_to_the_client",
+                    &["SETTLE-SENDS-NOTHING=seen"],
+                ),
+                (
+                    "the_listener_hands_the_body_a_stream_that_carries_a_call_and_its_answer",
+                    &["CARRIES=the-second-answer-arrived"],
+                ),
+                (
+                    "a_client_that_finds_every_instance_in_use_is_not_handed_over_until_a_place_is_free",
+                    &["BUSY=successor-waits", "BUSY=handed-over-when-a-place-was-free"],
+                ),
+                (
+                    "a_service_that_loses_its_pipe_ends_with_a_failure_and_one_that_is_asked_to_stop_ends_clean",
+                    &["PIPE-LOST=ended-with-a-failure", "STOP-REQUEST=ended-clean"],
+                ),
+            ],
+        ),
+    ];
+    for (file, tests) in files {
+        let text = fs::read_to_string(root().join(file)).unwrap();
+        for (name, prefixes) in tests {
+            assert!(names.contains(&format!("'{name}'")), "the job does not count `{name}`");
+            assert!(
+                serve_names.contains(&format!("'{name}'")),
+                "the job does not look for the lines of `{name}`"
+            );
+            assert!(
+                demanded.contains(&format!("'{name}' = @(")),
+                "the job does not demand the lines of `{name}`"
+            );
+            let start =
+                text.find(&format!("fn {name}(")).unwrap_or_else(|| panic!("no test `{name}` in {file}"));
+            let body = &text[start..];
+            let body = &body[..body.find("\n}\n").unwrap_or(body.len())];
+            for prefix in *prefixes {
+                // The table of the job demands the prefix (the busy test also accepts the line that says its case
+                // could not be built), and the test says it.
+                assert!(
+                    demanded.contains(&format!("'{prefix}")),
+                    "the job does not demand `{prefix}` of `{name}`"
+                );
+                // (The test of the busy pipe says its two lines in the two functions it calls, and the test of the
+                // instances says its line in the function that reads an instance back: both in the same file.)
+                let judge_text =
+                    fs::read_to_string(root().join("crates/tenawa-testkit/src/serve_judge.rs")).unwrap();
+                let said_in = if matches!(
+                    *name,
+                    "a_busy_pipe_is_waited_for_within_the_limit"
+                        | "every_instance_of_the_service_pipe_is_the_accounts_alone_when_read_back"
+                ) {
+                    text.as_str()
+                } else if *name == "serve_ends_on_ctrl_break_and_a_new_serve_starts" {
+                    // The line is made by the judge of the kit (which the kit tests on every system), and the test
+                    // prints what the judge made, after the new service started and answered.
+                    // The `seen` line is printed in one place, after the new service started and answered; the
+                    // `unknown` line is another binding in the arm that returns, so one cannot stand for the other.
+                    assert_eq!(
+                        body.matches("scene.say(&line)").count(),
+                        1,
+                        "`{name}` prints the seen line not once"
+                    );
+                    assert!(body.contains("judge_serve_shutdown("), "`{name}` does not use the judge");
+                    let seen_at = body.find("scene.say(&line)").unwrap();
+                    let answered_at = body
+                        .rfind("scene.tool(&[\"status\", \"--json\"])")
+                        .expect("the new service is asked");
+                    let served_at = body.rfind("scene.serve(false)").expect("a new service is started");
+                    assert!(
+                        served_at < answered_at && answered_at < seen_at,
+                        "`{name}` prints its line before the new serve answered"
+                    );
+                    let arm = body.find("Shutdown::Unknown(unknown) =>").expect("the unknown arm");
+                    let arm = &body[arm..];
+                    let arm = &arm[..arm.find("return;").expect("the unknown arm returns")];
+                    assert!(
+                        arm.contains("scene.say(&unknown)") && !arm.contains("&line"),
+                        "`{name}`: the unknown arm prints another binding"
+                    );
+                    assert!(arm.find("scene.say(").unwrap() < body.find("scene.say(&line)").unwrap());
+                    judge_text.as_str()
+                } else if *name == "stdio_mcp_lists_only_the_reading_tools_and_look_answers" {
+                    // The line is made by the judge of the kit (tested on every system) and the test prints it, with
+                    // what the server did when its input closed; a failure of the judge is the failure of the test.
+                    assert!(
+                        body.contains("judge_stdio_mcp(")
+                            && body.contains(
+                                "Ok(line) => match judge_stdio_end(&ended, disconnect.as_deref()) {"
+                            )
+                            && body.contains("Ok(end) => scene.say(&format!(\"{line}; {end}\"))")
+                            && body
+                                .contains("scene.stop(\"the-server-did-not-end-well-when-its-input-closed\""),
+                        "`{name}` does not print the line of the judge or does not stop on a bad end"
+                    );
+                    // The end of the server is read in three ways by the part that asks the handle.
+                    assert!(
+                        text.contains("let disconnect = self.stdin.close();")
+                            && text.contains("(end, disconnect)")
+                            && text.contains("Ok(Some(code)) => StdioEnd::Ended(code),")
+                            && text.contains("Ok(None) => StdioEnd::StillRunning,")
+                            && text.contains("Err(error) => StdioEnd::WaitFailed(error.to_string()),"),
+                        "`McpAtMedium::finish` does not tell the three ends apart"
+                    );
+                    // The input is closed in a way that the child reads end of input at once: the runtime runs (mio
+                    // keeps the handle of a pipe with a pending write until it does) and the client is disconnected.
+                    let close_at =
+                        text.find("    fn close(&mut self) -> Option<String> {").expect("`StdinPipe::close`");
+                    let close = &text[close_at..close_at + text[close_at..].find("\n    }\n").unwrap()];
+                    assert!(
+                        close.contains("self.runtime.block_on(") && close.contains("server.disconnect()"),
+                        "`StdinPipe::close` does not run the runtime and disconnect the client"
+                    );
+                    // All of it inside the context of the runtime: the wait, the disconnect and the drop of the end are
+                    // in ONE `async` block that `block_on` runs, in this order (a `sleep` that is made as the argument
+                    // of `block_on` is made outside the context and panics: run 50113806096).
+                    let at = |needle: &str| close.find(needle);
+                    let inside = at("self.runtime.block_on(async move {");
+                    let sleep = at("tokio::time::sleep(");
+                    let disconnect = at("server.disconnect()");
+                    let dropped = at("drop(server);");
+                    assert!(
+                        matches!((inside, sleep, disconnect, dropped), (Some(a), Some(b), Some(c), Some(d)) if a < b && b < c && c < d),
+                        "`StdinPipe::close` does not wait, disconnect and drop the end inside the one async block"
+                    );
+                    // An end that was not closed is dropped inside the runtime too.
+                    assert!(
+                        text.contains("impl Drop for StdinPipe {")
+                            && text.contains(
+                                "let _inside = self.runtime.enter();\n        drop(self.server.take());"
+                            ),
+                        "`StdinPipe` drops an end that was not closed outside the runtime"
+                    );
+                    judge_text.as_str()
+                } else {
+                    body
+                };
+                assert!(said_in.contains(&format!("\"{prefix}")), "`{name}` never says `{prefix}`");
+            }
+        }
+    }
+    // The premise of the settled write is first in the summary of the job (`$firstNames`: the settle test, then the
+    // test of the stream that carries the second answer, the large answer and the wait for a place), the whole line of
+    // a test that did not pass is copied (its `unknown` is a failure, not an accepted outcome), and the number left
+    // unread by the large answer is shown and never demanded.
+    let first = windows.split("$firstNames = @(").nth(1).expect("the job names the tests shown first");
+    let first = &first[..first.find(')').unwrap()];
+    let order: Vec<usize> = [
+        "the_check_that_a_write_was_taken_sends_nothing_to_the_client",
+        "the_listener_hands_the_body_a_stream_that_carries_a_call_and_its_answer",
+        "a_handle_closed_right_after_the_write_is_reported_done_loses_no_byte_of_a_large_answer",
+        "a_client_that_finds_every_instance_in_use_is_not_handed_over_until_a_place_is_free",
+    ]
+    .iter()
+    .map(|name| first.find(name).unwrap_or_else(|| panic!("`{name}` is not shown first")))
+    .collect();
+    assert!(order.windows(2).all(|pair| pair[0] < pair[1]), "the tests shown first are out of order");
+    assert!(
+        windows.contains("$shownNames = @($firstNames) + "),
+        "the summary does not start with the tests shown first"
+    );
+    assert!(
+        !demanded.contains("LARGE-ANSWER-UNREAD-AT-RETURN"),
+        "the number left unread by the large answer is information and must not be demanded"
+    );
+    // How the table is read: a test that ran to `ok` without one of its lines fails the step, and a test that said
+    // none at all too.
+    for needed in [
+        "foreach ($name in $demanded.Keys) {",
+        "if (-not @($said | Where-Object { $_ -match ('^(?:' + $want + ')') })) { $absent += ('{0}: {1}' -f $name, $want) }",
+        "if ($absent.Count -gt 0) { throw",
+        "$silent = @($lineNames | Where-Object { -not $rigSaid.ContainsKey($_) })",
+        "if ($silent.Count -gt 0) { throw",
+    ] {
+        assert!(windows.contains(needed), "the counting step does not contain `{needed}`");
+    }
+    // Every test of the file of the service is in the table: a test added without a line fails here. The tests are
+    // found by their attributes (`#[test]` or `#[tokio::test..]`, with more attribute or comment lines between it and
+    // the `fn`), so a test of the other kind is seen too.
+    let text = fs::read_to_string(root().join("crates/tenawa/tests/windows_serve.rs")).unwrap();
+    let in_file = test_functions(&text);
+    assert_eq!(in_file.len(), 19, "{:?}", in_file.iter().map(|(name, _)| name).collect::<Vec<_>>());
+    for (name, _) in &in_file {
+        assert!(demanded.contains(&format!("'{name}' = @(")), "`{name}` has no demanded line");
+    }
+    // Every test of the files of the client and of the pipe is counted by name too: a test added without being named
+    // is seen here.
+    for file in ["windows_service_pipe.rs", "windows_service_client.rs"] {
+        let text = fs::read_to_string(root().join("crates/tenawa/tests").join(file)).unwrap();
+        let counted = test_functions(&text);
+        assert_eq!(
+            counted.len(),
+            if file == "windows_service_pipe.rs" { 13 } else { 5 },
+            "{file}: {:?}",
+            counted.iter().map(|(name, _)| name).collect::<Vec<_>>()
+        );
+        for (name, _) in counted {
+            assert!(names.contains(&format!("'{name}'")), "the job does not count `{name}` of {file}");
+        }
+    }
+    // Which tests may say `unknown` instead of failing is pinned BY NAME, with how many lines of each say it: a test
+    // that is not here and says it fails this, whatever it prints. The service's break is not here: its `unknown` is
+    // said by `serve_judge` (only for a break that could not be sent), and the file prints what the judge returns.
+    let may_say_unknown: [(&str, usize); 4] = [
+        ("the_service_pipe_refuses_a_remote_client", 2),
+        ("a_cli_at_high_talks_to_the_service_at_medium", 1),
+        ("the_serve_command_refuses_in_an_elevated_window_and_makes_nothing", 1),
+        ("doctor_at_medium_names_an_engine_started_as_administrator", 1),
+    ];
+    let says_unknown = |body: &str| {
+        body.lines().filter(|line| line.contains("=unknown") && !line.trim_start().starts_with("//")).count()
+    };
+    let mut said_in_tests = 0;
+    for (name, body) in &in_file {
+        let allowed =
+            may_say_unknown.iter().find(|(allowed, _)| allowed == name).map_or(0, |(_, lines)| *lines);
+        assert_eq!(
+            says_unknown(body),
+            allowed,
+            "`{name}` says `unknown` {} time(s), may {allowed}",
+            says_unknown(body)
+        );
+        said_in_tests += allowed;
+    }
+    assert_eq!(says_unknown(&text), said_in_tests, "a part of the file that is no test says `unknown`");
+    // The tests that must fail where they cannot show their claim take the decision from the judges, which the kit
+    // tests on every system.
+    for judge in [
+        "judge_serve_shutdown(",
+        "judge_cli_at_high(",
+        "judge_planted_pipe(",
+        "judge_job_of_a_service_that_started_nothing(",
+        "judge_stdio_mcp(",
+        "judge_doctor_at_medium(",
+    ] {
+        assert!(text.contains(judge), "the file of the service does not use `{judge}`");
+    }
+    // The header of the file and the comment of the job say which five tests may say `unknown`.
+    let header: String = text.lines().filter(|line| line.starts_with("//!")).collect::<Vec<_>>().join("\n");
+    let workflow = fs::read_to_string(root().join(".github/workflows/check.yml")).unwrap();
+    let comment: String = workflow
+        .lines()
+        .skip_while(|line| !line.contains("Five tests, by name, may say"))
+        .take_while(|line| line.trim_start().starts_with('#'))
+        .collect::<Vec<_>>()
+        .join("\n");
+    for name in ["REMOTE=", "SERVE-SHUTDOWN=", "SERVE-AT-HIGH=", "CLI-AT-HIGH=", "DOCTOR-AT-MEDIUM="] {
+        assert!(
+            header.contains(name),
+            "the header of windows_serve.rs does not say that {name} may be unknown"
+        );
+        assert!(comment.contains(name), "the comment of check.yml does not say that {name} may be unknown");
+    }
+    assert!(
+        header.contains("only these five by name"),
+        "the header does not say that the five are the only ones"
+    );
+    // The job has the time for the serial tests of the real service when each of them runs into the limits of 90 s
+    // twice (the service is not ready, then a command does not answer), which is 3.5 minutes apiece. The file has
+    // nineteen tests (the stdio MCP test and the doctor test among them wait at most 90 s for each answer, so they
+    // too are two limits of 90 s at the worst): 19 x 3.5 = 66.5, rounded up to 67
+    // minutes. A cold build and the steps before the tests of the service take up to 30 more: 97. The floor is 100
+    // (three minutes of what the sum does not know), and the limit of the job is 110, ten more than the floor, so
+    // that a run that is red from end to end still ends with a summary instead of being cut off by the limit.
+    const PLANNED_TESTS: u32 = 19;
+    let worst_minutes = (PLANNED_TESTS * 7).div_ceil(2) + 30;
+    assert_eq!(worst_minutes, 97, "the arithmetic of the time of the Windows job changed");
+    let limit: u32 = windows
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("timeout-minutes:"))
+        .and_then(|minutes| minutes.trim().parse().ok())
+        .expect("the Windows job has a time limit");
+    assert!(
+        limit >= worst_minutes + 3,
+        "the Windows job may run {limit} minutes: {PLANNED_TESTS} serial tests may need {worst_minutes} and a margin"
+    );
+    // The real service is started only through the rig (held in a job), the command line only at the ordinary level
+    // or in `run_high`, which ends what it started through its handle.
+    assert!(text.contains("lowered::start_held("), "the service is not started through the rig");
+    let code: String =
+        text.lines().filter(|line| !line.trim_start().starts_with("//")).collect::<Vec<_>>().join("\n");
+    assert!(
+        !code.contains("TENAWA_DATA_DIR") && !code.contains("LOCALAPPDATA") && !code.contains("temp_dir()"),
+        "a test names a folder of its own: the folders are the space's"
+    );
+}
+
+/// What the tests of the real service print when they fail goes to the public log of the job. The text that a program
+/// wrote (a command's two outputs, the log of the service, the diagnosis of the space) holds the scratch folder, the
+/// name of the computer, the name of the account; it reaches a failure only through `scrub`. The owner and the list of
+/// a folder or file are said as kinds and counts (`looks_like`, `store_facts`), never by name.
+#[test]
+fn what_the_tests_of_the_real_service_print_when_they_fail_goes_through_scrub() {
+    let text = fs::read_to_string(root().join("crates/tenawa/tests/windows_serve.rs")).unwrap();
+    let code = without_comment_lines(&text);
+    // A command's two outputs: in one place, which scrubs them (`Scene::said`).
+    assert_eq!(
+        code.matches(".both()").count(),
+        1,
+        "a command's outputs are printed in another place than `said`"
+    );
+    let said_at = code.find("fn said(").expect("`Scene::said`");
+    let both_at = code.find(".both()").unwrap();
+    assert!(both_at > said_at && both_at - said_at < 200, "`.both()` is not in `Scene::said`");
+    assert!(code[said_at..both_at].contains("self.scrub("), "`Scene::said` does not scrub");
+    // The diagnosis of the space, the log and the output of a service: scrubbed (or cut and scrubbed, or handed to
+    // `stop`, which does both), or only looked into.
+    for needle in ["diagnosis()", ".stderr()", ".stdout()"] {
+        for (at, _) in code.match_indices(needle) {
+            let before = &code[at.saturating_sub(160)..at];
+            let after = &code[at + needle.len()..(at + needle.len() + 40).min(code.len())];
+            let line_start = code[..at].rfind('\n').map_or(0, |newline| newline + 1);
+            assert!(
+                before.contains("scrub(")
+                    || before.contains(".cut(")
+                    || before.contains(".stop(")
+                    || after.starts_with(".contains(")
+                    || code[line_start..at].trim_start().starts_with("let said = "),
+                "`{needle}` is used without `scrub` near: {before}{needle}{after}"
+            );
+        }
+    }
+    // The ways a failure says what the folders of tenawa are: kinds and counts, by the functions that make them.
+    for needed in [
+        "fn looks_like(path: &Path) -> String {",
+        "fn store_facts(dirs: &Dirs) -> String {",
+        "fn describe(code: u32, answer: &Value) -> String {",
+        "the-space-made-a-folder-of-tenawa-before-the-store-did",
+        "the-store-of-the-test-folders-cannot-be-opened-by-this-elevated-process",
+    ] {
+        assert!(text.contains(needed), "windows_serve.rs lacks `{needed}`");
+    }
+    // What is hidden: the scratch folder, the folder it is in, the computer, the account, the temporary folders.
+    let hiding = &text[text.find("fn hiding(").expect("`hiding`")..];
+    let hiding = &hiding[..hiding.find("\n}\n").unwrap()];
+    for hidden in [
+        "space.root()",
+        ".parent()",
+        "\"COMPUTERNAME\"",
+        "\"USERNAME\"",
+        "\"TEMP\"",
+        "\"TMP\"",
+        "\"USERPROFILE\"",
+    ] {
+        assert!(hiding.contains(hidden), "`hiding` does not hide what `{hidden}` stands for");
+    }
+    // How it is hidden is the kit's, which tests it on every system: the long form, the doubled backslashes and the
+    // forward slashes of a folder, a name in any letter case, the value of a pipe before anything else, the longest
+    // first.
+    let kit = fs::read_to_string(root().join("crates/tenawa-testkit/src/scrub.rs")).unwrap();
+    for how in [
+        "canonicalize(",
+        "to_ascii_lowercase()",
+        "replace('\\\\', r\"\\\\\")",
+        "replace('\\\\', \"/\")",
+        "\"tnw_pipe_\"",
+        "Reverse(what.len())",
+        "SHORTEST_NAME",
+    ] {
+        assert!(kit.contains(how), "the scrub of the kit lacks `{how}`");
+    }
+    assert!(
+        kit.find("let text = hide_values(text);").unwrap() < kit.find("items.sort_by_key").unwrap(),
+        "the value of a pipe is not hidden before the names"
+    );
+}
+
+/// The calls of `pattern` (`panic!(`, `.stop(`) in `code` (the comments of which are blanked), each as the text of its
+/// arguments, split at the commas that are not inside a bracket, a string or a character, with the line the call is
+/// on. A name that is the end of a longer name (`debug_assert!(`) is not the call.
+fn calls_of(code: &str, pattern: &str) -> Vec<(usize, Vec<String>)> {
+    let chars: Vec<char> = code.chars().collect();
+    let pattern_chars: Vec<char> = pattern.chars().collect();
+    let word = |c: char| c.is_alphanumeric() || c == '_';
+    let mut found = Vec::new();
+    let mut at = 0;
+    while at + pattern_chars.len() <= chars.len() {
+        if chars[at..at + pattern_chars.len()] != pattern_chars[..]
+            || (word(pattern_chars[0]) && at > 0 && word(chars[at - 1]))
+        {
+            at += 1;
+            continue;
+        }
+        let line = chars[..at].iter().filter(|c| **c == '\n').count() + 1;
+        let (mut i, mut depth) = (at + pattern_chars.len(), 1);
+        let (mut args, mut current) = (Vec::new(), String::new());
+        while i < chars.len() {
+            let c = chars[i];
+            // A string: ordinary (a backslash skips a character) or raw (`r"` and `r#"`, no escapes).
+            let raw =
+                c == 'r' && (i == 0 || !word(chars[i - 1])) && matches!(chars.get(i + 1), Some('"' | '#'));
+            if raw {
+                let hashes = chars[i + 1..].iter().take_while(|c| **c == '#').count();
+                if chars.get(i + 1 + hashes) == Some(&'"') {
+                    let mut end = i + 2 + hashes;
+                    while end < chars.len()
+                        && !(chars[end] == '"' && chars[end + 1..].iter().take(hashes).all(|c| *c == '#'))
+                    {
+                        end += 1;
+                    }
+                    let end = (end + 1 + hashes).min(chars.len());
+                    current.extend(&chars[i..end]);
+                    i = end;
+                    continue;
+                }
+            }
+            if c == '"' {
+                let mut end = i + 1;
+                while end < chars.len() && chars[end] != '"' {
+                    end += if chars[end] == '\\' { 2 } else { 1 };
+                }
+                let end = (end + 1).min(chars.len());
+                current.extend(&chars[i..end]);
+                i = end;
+                continue;
+            }
+            if c == '\'' {
+                // A character (`'x'`, `'\\'`, `'\u{..}'`) or a lifetime (`'a`, no closing quote right after).
+                let end = if chars.get(i + 1) == Some(&'\\') {
+                    (i + 2..chars.len()).find(|&j| chars[j] == '\'')
+                } else if chars.get(i + 2) == Some(&'\'') {
+                    Some(i + 2)
+                } else {
+                    None
+                };
+                if let Some(end) = end {
+                    current.extend(&chars[i..=end]);
+                    i = end + 1;
+                    continue;
+                }
+            }
+            match c {
+                '(' | '[' | '{' => depth += 1,
+                ')' | ']' | '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                ',' if depth == 1 => {
+                    args.push(current.trim().to_string());
+                    current.clear();
+                    i += 1;
+                    continue;
+                }
+                _ => {}
+            }
+            current.push(c);
+            i += 1;
+        }
+        if !current.trim().is_empty() {
+            args.push(current.trim().to_string());
+        }
+        found.push((line, args));
+        at = i.max(at + 1);
+    }
+    found
+}
+
+/// `text` with every line that is a comment blanked (the line numbers stay).
+fn without_comment_lines(text: &str) -> String {
+    text.lines()
+        .map(|line| if line.trim_start().starts_with("//") { "" } else { line })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[test]
+fn the_reader_of_calls_that_the_guards_of_the_real_service_rely_on_reads_strings_characters_and_brackets() {
+    let code = "panic!(\"a, b {x}\", f(1, 2), r\"\\\\.\\pipe, x\", r#\"q\"w, z\"#, ',', '\\\\', [1, 2], 'a)\nassert!(x, \"m\");\ndebug_assert!(y);";
+    let panics = calls_of(code, "panic!(");
+    assert_eq!(panics.len(), 1);
+    assert_eq!(panics[0].0, 1);
+    assert_eq!(
+        panics[0].1,
+        ["\"a, b {x}\"", "f(1, 2)", "r\"\\\\.\\pipe, x\"", "r#\"q\"w, z\"#", "','", "'\\\\'", "[1, 2]", "'a"]
+    );
+    let asserts = calls_of(code, "assert!(");
+    assert_eq!(asserts.len(), 1, "debug_assert! is not assert!");
+    assert_eq!(asserts[0], (2, vec!["x".to_string(), "\"m\"".to_string()]));
+    let nested = calls_of("scene.stop(\"w\", &format!(\"{}\", g(a, b)));", ".stop(");
+    assert_eq!(nested[0].1, ["\"w\"", "&format!(\"{}\", g(a, b))"]);
+}
+
+/// The names that a failure or a printed line of the tests of the real service may print as they are: the words that
+/// the tests chose themselves (a fixed word of the line, what failed, the words of a command, a number).
+const PRINTED_AS_THEY_ARE: [&str; 11] = [
+    "word",
+    "what",
+    "tries",
+    "code",
+    "times",
+    "bytes",
+    "number",
+    "which",
+    "words",
+    "masks",
+    "control_connected",
+];
+/// The calls whose result is safe to print: they scrub (or say only kinds and counts), and their own bodies are
+/// checked by `the_texts_that_...`.
+const PRINTED_AFTER: [&str; 16] = [
+    "scrub(",
+    "scrub_blind(",
+    "scene.scrub(",
+    "self.scrub(",
+    "scene.cut(",
+    "self.cut(",
+    "scene.show(",
+    "self.show(",
+    "scene.said(",
+    "self.said(",
+    "self.gave_up_line(",
+    "scene.gave_up_line(",
+    "store_facts(",
+    "looks_like(",
+    "shape(",
+    "why_not_read(",
+];
+
+/// Whether a printed argument is a fixed text, a number, or the result of one of the calls that scrub.
+fn is_printed_safely(arg: &str) -> bool {
+    let arg = arg.trim().trim_start_matches('&').trim();
+    let numberlike = |text: &str| {
+        !text.is_empty() && text.chars().all(|c| c.is_alphanumeric() || matches!(c, '_' | '.' | '(' | ')'))
+    };
+    if arg.starts_with('"') || arg.starts_with("r\"") || arg.starts_with("r#\"") {
+        return true;
+    }
+    if let Some(inner) = arg.strip_prefix("one_line(&") {
+        return is_printed_safely(inner);
+    }
+    if PRINTED_AFTER.iter().any(|call| arg.starts_with(call)) {
+        return true;
+    }
+    if arg == "self.line" || PRINTED_AS_THEY_ARE.contains(&arg) {
+        return true;
+    }
+    // A length, a count or a number of seconds, of anything.
+    numberlike(arg) && (arg.ends_with(".len()") || arg.ends_with(".as_secs()"))
+}
+
+/// An operand that `assert_eq!` or `assert_ne!` prints when it fails (both operands are printed): a number.
+fn is_number_operand(arg: &str) -> bool {
+    let arg = arg.trim();
+    arg.parse::<i64>().is_ok()
+        || matches!(arg, "code" | "times")
+        || arg == "rows.total()"
+        || arg
+            .strip_suffix(".exit_code")
+            .is_some_and(|name| name.chars().all(|c| c.is_alphanumeric() || c == '_'))
+}
+
+/// The names of the `{name}` and `{name:?}` that a format string holds, and how many `{}` and `{:?}` it holds.
+fn placeholders(literal: &str) -> (Vec<String>, usize) {
+    let (mut names, mut positional) = (Vec::new(), 0);
+    let chars: Vec<char> = literal.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '{' && chars.get(i + 1) == Some(&'{') {
+            i += 2;
+        } else if chars[i] == '{' {
+            let end = (i..chars.len()).find(|&j| chars[j] == '}').unwrap_or(chars.len() - 1);
+            let inside: String = chars[i + 1..end].iter().collect();
+            let name = inside.split(':').next().unwrap_or("").trim().to_string();
+            if name.is_empty() {
+                positional += 1;
+            } else {
+                names.push(name);
+            }
+            i = end + 1;
+        } else {
+            i += 1;
+        }
+    }
+    (names, positional)
+}
+
+/// Every place of `code` that prints or fails with a text and what is wrong with it, as `line N: ...`.
+fn unsafe_prints(code: &str) -> Vec<String> {
+    let mut wrong = Vec::new();
+    // (the call, how many arguments come before the format string, whether those are printed as operands)
+    let kinds: [(&str, usize, bool); 9] = [
+        ("panic!(", 0, false),
+        ("println!(", 0, false),
+        ("eprintln!(", 0, false),
+        ("print!(", 0, false),
+        ("unreachable!(", 0, false),
+        ("todo!(", 0, false),
+        ("assert!(", 1, false),
+        ("assert_eq!(", 2, true),
+        ("assert_ne!(", 2, true),
+    ];
+    for (call, before, operands) in kinds {
+        for (line, args) in calls_of(code, call) {
+            if operands {
+                for operand in args.iter().take(before) {
+                    if !is_number_operand(operand) {
+                        wrong.push(format!(
+                            "line {line}: `{call}` prints the operand `{operand}`, which is not a number"
+                        ));
+                    }
+                }
+            }
+            let Some(format) = args.get(before) else { continue };
+            if !format.starts_with('"') {
+                wrong.push(format!("line {line}: `{call}` has a format that is not a literal: `{format}`"));
+                continue;
+            }
+            let (names, _) = placeholders(format);
+            for name in names {
+                if !PRINTED_AS_THEY_ARE.contains(&name.as_str()) {
+                    wrong.push(format!("line {line}: `{call}` prints `{{{name}}}` as it is"));
+                }
+            }
+            for arg in &args[before + 1..] {
+                // `name = expr`: the expression is what is printed.
+                let arg = match arg.split_once('=') {
+                    Some((name, rest))
+                        if !name.trim().is_empty()
+                            && name.trim().chars().all(|c| c.is_alphanumeric() || c == '_')
+                            && !rest.starts_with('=') =>
+                    {
+                        rest
+                    }
+                    _ => arg,
+                };
+                if !is_printed_safely(arg) {
+                    wrong.push(format!(
+                        "line {line}: `{call}` prints `{arg}`, which is not a fixed text or scrubbed"
+                    ));
+                }
+            }
+        }
+    }
+    wrong
+}
+
+/// Everything that the tests of the real service print or fail with is a fixed text, a number, the result of a call that
+/// scrubs, or the owner and list of a folder as kinds (`unsafe_prints`), and the calls that say what failed or what was
+/// waited for are given a literal. The log of the job is public: a text that holds a path, a pipe, the computer or the
+/// account must not be printed as it is by any `panic!`, `assert!`, `assert_eq!` or `println!` of the file.
+#[test]
+fn every_text_that_the_tests_of_the_real_service_print_or_fail_with_is_fixed_or_scrubbed() {
+    let text = fs::read_to_string(root().join("crates/tenawa/tests/windows_serve.rs")).unwrap();
+    let code = without_comment_lines(&text);
+    let wrong = unsafe_prints(&code);
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    // The guard sees what it is meant to see.
+    assert!(calls_of(&code, "panic!(").len() >= 10, "the guard sees too few `panic!`");
+    assert!(calls_of(&code, "assert!(").len() >= 40, "the guard sees too few `assert!`");
+    assert!(calls_of(&code, "println!(").len() >= 10, "the guard sees too few `println!`");
+    // What says what failed or what was waited for is given a literal: the word is fixed, the detail is scrubbed inside.
+    for call in [".stop(", ".gave_up_line(", ".must("] {
+        let calls = calls_of(&code, call);
+        assert!(!calls.is_empty(), "the file has no `{call}`");
+        for (line, args) in calls {
+            assert!(
+                // (`Scene::must` hands on the `what` that it was given, and its own calls are checked here too)
+                args.first().is_some_and(|first| first.starts_with('"') || first == "what"),
+                "line {line}: `{call}` is not given a literal for what failed"
+            );
+        }
+    }
+    // The functions that the printing relies on do what they are trusted for.
+    let body = |start: &str| {
+        let from = code.find(start).unwrap_or_else(|| panic!("no `{start}`"));
+        let body = &code[from..];
+        body[..body.find("\n    }\n").or(body.find("\n}\n")).unwrap()].to_string()
+    };
+    assert!(body("fn cut(").contains("one_line(&self.scrub("), "`cut` does not scrub before it cuts");
+    assert!(body("fn show(").contains("self.scrub_in("), "`show` does not scrub the strings of an answer");
+    assert!(body("fn scrub_in(").contains("self.scrub(text)"), "`scrub_in` does not scrub");
+    assert!(body("fn stop(").contains("self.cut(detail"), "`stop` does not scrub its detail");
+    assert!(body("fn say(").contains("self.scrub(text)"), "`say` does not scrub");
+    let gave_up = body("fn gave_up_line(");
+    assert!(
+        gave_up.contains("self.cut(last,") && gave_up.contains("tail(&self.cut(&self.space.diagnosis()"),
+        "`gave_up_line` does not scrub what the last answer was, or does not keep the end of what the space says"
+    );
+    assert!(
+        gave_up.contains("Some(held) =>") && gave_up.contains("tail(&self.cut(&held.stderr(),"),
+        "`gave_up_line` does not keep the end of what the service itself said"
+    );
+    // What the judges quote of the program is hidden before they cut it to a line.
+    assert!(
+        code.contains("judge_stdio_mcp(&said, &expected, &hide)")
+            && code
+                .contains("judge_doctor_at_medium(Some(ordinary.exit_code), &ordinary.stdout, &high, &hide)"),
+        "a judge is not given the scrub that it applies before it cuts"
+    );
+}
+
+/// Every wait of the tests of the real service that can run out says so on one line with the word of its test: how many
+/// tries there were and what the last answer was (`Scene::gave_up_line`), and every failure of a scene starts with the
+/// fixed word of the test it is in (`Scene::new` is given it). A wait that ends in a plain `panic!` would cost a whole
+/// run to learn nothing.
+#[test]
+fn every_wait_of_the_tests_of_the_real_service_says_its_tries_and_its_last_answer_when_it_runs_out() {
+    let text = fs::read_to_string(root().join("crates/tenawa/tests/windows_serve.rs")).unwrap();
+    let code = without_comment_lines(&text);
+    // The functions: from a line that starts one to the next line that does.
+    let starts: Vec<usize> = code
+        .match_indices("fn ")
+        .map(|(at, _)| at)
+        .filter(|at| code[..*at].chars().next_back().is_none_or(|before| before == ' ' || before == '\n'))
+        .collect();
+    let mut waiting = 0;
+    for (index, start) in starts.iter().enumerate() {
+        let end = starts.get(index + 1).copied().unwrap_or(code.len());
+        let function = &code[*start..end];
+        let name = function[3..].split(['(', '<']).next().unwrap();
+        if name == "wait_until" || !function.contains("wait_until(") {
+            continue;
+        }
+        waiting += 1;
+        assert!(function.contains("tries += 1"), "`{name}` waits and does not count its tries");
+        assert!(
+            function.contains("gave_up_line("),
+            "`{name}` waits and does not say its last answer when it runs out"
+        );
+        // What the last try saw is kept by the wait itself (`last = ...` in the closure, after the declaration), and
+        // for the service, whose last answer is what it said by then, it is made after the wait from what it said.
+        if name == "serve" {
+            assert!(
+                function.contains("let last = format!(") && function.contains("stderr=["),
+                "`serve` waits and does not say what the service said"
+            );
+        } else {
+            assert!(
+                function.matches("last = ").count() >= 2,
+                "`{name}` waits and does not keep what the last try saw"
+            );
+        }
+    }
+    assert_eq!(
+        waiting, 6,
+        "the waits of the file are the service, the screen (twice), the overview, the pipe and the answer of the stdio server"
+    );
+    // Every scene of a test is given the word of the line of that test.
+    let workflow = fs::read_to_string(root().join(".github/workflows/check.yml")).unwrap();
+    let demanded_from = workflow.find("$demanded = @{").expect("the table of the demanded lines");
+    let demanded =
+        &workflow[demanded_from..demanded_from + workflow[demanded_from..].find("\n          }").unwrap()];
+    for (name, body) in test_functions(&text) {
+        let from = demanded
+            .find(&format!("'{name}' = @("))
+            .unwrap_or_else(|| panic!("`{name}` has no demanded line"));
+        let row = &demanded[from + name.len()..];
+        let word = row.split('\'').nth(2).unwrap().split('=').next().unwrap().to_string();
+        // (A scene whose engine is started at the level of this process is made by the second constructor: the same
+        // word, the same checks.)
+        let mut scenes = calls_of(&body, "Scene::new(");
+        scenes.extend(calls_of(&body, "Scene::with_engine_at_the_level_of_this_process("));
+        assert!(!scenes.is_empty(), "`{name}` makes no scene");
+        for (_, args) in scenes {
+            assert_eq!(
+                args[0],
+                format!("\"{word}\""),
+                "`{name}` makes a scene that does not carry the word of its line"
+            );
+        }
+        // Whatever a test says when it fails starts with the fixed word of its line, so that the summary of the job,
+        // which copies the lines that start with a word, shows the failure too: every `assert!`, `assert_eq!`,
+        // `assert_ne!`, `panic!` and `.expect(` of a test, and no `.unwrap()` (its text says nothing).
+        for (call, at) in
+            [("assert!(", 1), ("assert_eq!(", 2), ("assert_ne!(", 2), ("panic!(", 0), (".expect(", 0)]
+        {
+            for (line, args) in calls_of(&body, call) {
+                let starts = args.get(at).is_some_and(|text| text.starts_with(&format!("\"{word}=")));
+                // (`panic!("{}", scene.gave_up_line(..))`: that line starts with the word by itself.)
+                let by_itself = args.get(at).is_some_and(|text| text == "\"{}\"")
+                    && args.get(at + 1).is_some_and(|text| text.starts_with("scene.gave_up_line("));
+                assert!(
+                    starts || by_itself,
+                    "`{name}` (line {line} of the test): `{call}` does not start its text with `{word}=`"
+                );
+            }
+        }
+        assert!(
+            !body.contains(".unwrap()"),
+            "`{name}` has an `.unwrap()`: its failure says nothing of its test"
+        );
+        // The failure of `assert_eq!` and `assert_ne!` prints the line `assertion `left == right` failed: <text>`, which
+        // does not start with the word, so the summary of the job (it copies the lines that start with a word) would
+        // not copy it: a test compares with `assert!(a == b, "WORD=...")`.
+        assert!(
+            !body.contains("assert_eq!(") && !body.contains("assert_ne!("),
+            "`{name}` has an `assert_eq!` or `assert_ne!`: its failure line does not start with `{word}=`"
+        );
+    }
+}
+
+/// A future of tokio that is made as the argument of `block_on` is made OUTSIDE the context of the runtime, and some
+/// of them need that context when they are made (`tokio::time::sleep` reads the handle of the runtime then, tokio
+/// 1.54.1 `time/sleep.rs:250`): in the run 50113806096 the test of the stdio server panicked with "there is no reactor
+/// running" for that reason. The tests of the real service on Windows put such a future in an `async` block.
+///
+/// What this sees, and no more: a future written BY ITS FULL PATH (`tokio::time::`, `tokio::net::`, `tokio::io::`,
+/// `tokio::task::`) as the DIRECT argument of `block_on` (whitespace is ignored). A future that is bound to a
+/// variable first, or one that is written through an import (`sleep(`, `timeout(`), is not seen: the review of the
+/// files is what covers those (the table of the report of run 50113806096 lists every call).
+#[test]
+fn no_tokio_future_is_written_by_its_full_path_as_the_argument_of_block_on_in_the_tests_of_the_real_service()
+{
+    for file in ["windows_serve.rs", "windows_service_pipe.rs", "windows_service_client.rs"] {
+        let text = fs::read_to_string(root().join("crates/tenawa/tests").join(file)).unwrap();
+        let squeezed: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+        for eager in [
+            "block_on(tokio::time::",
+            "block_on(tokio::net::",
+            "block_on(tokio::io::",
+            "block_on(tokio::task::",
+        ] {
+            assert!(
+                !squeezed.contains(eager),
+                "`{file}` makes a future of tokio as the argument of `block_on` (`{eager}`): it is made outside the runtime"
+            );
+        }
+    }
+}
+
+/// The two tests that the second run of the real service showed to ask the wrong question ask the right one: the
+/// command line at the high level is asked with an engine and a session in the space, and the list it gives must hold
+/// that session (a service with no engine answers `engine_down`, which is the service's honest answer and no proof that
+/// the list came through it); `press` is given the token of a `look`, because the input check answers before the gate
+/// of Windows does.
+#[test]
+fn the_tests_of_the_command_line_at_high_and_of_the_changing_tools_ask_what_they_claim() {
+    let text = fs::read_to_string(root().join("crates/tenawa/tests/windows_serve.rs")).unwrap();
+    let tests = test_functions(&text);
+    let body =
+        |name: &str| tests.iter().find(|(found, _)| found == name).map(|(_, body)| body.clone()).unwrap();
+    let high = body("a_cli_at_high_talks_to_the_service_at_medium");
+    assert!(
+        high.contains("Scene::new(\"CLI-AT-HIGH\", true)"),
+        "the high-level test is made without an engine"
+    );
+    assert!(high.contains("scene.open_session()"), "the high-level test opens no session");
+    assert!(
+        high.contains("overview_lists_the_session:"),
+        "the high-level test does not say whether the list holds the session"
+    );
+    let changing = body(
+        "a_changing_tool_through_the_service_is_refused_with_unsupported_and_the_screen_does_not_change",
+    );
+    assert!(
+        changing.contains("\"--screen_token\", &token") && changing.contains("looked[\"screen_token\"]"),
+        "`press` is not given the token of a `look`"
+    );
+    let kit = fs::read_to_string(root().join("crates/tenawa-testkit/src/serve_judge.rs")).unwrap();
+    assert!(
+        kit.contains("&& talk.overview_lists_the_session"),
+        "the judge of the high-level command line does not demand the session in the list"
+    );
+}
+
+/// The lines that say what could not be known are not only the rig's: the retry of a rename over a
+/// file held open says `RETRY=seen ...` or `RETRY=unknown ...`, and the Windows job copies every
+/// line that starts with `RIG=`, `RETRY=` or `INHERITED=` into the summary and fails when the test of
+/// the retry (or one of the rig) ran to `ok` and said none; `INHERITED=` is shown and not demanded.
+#[test]
+fn the_summary_of_the_windows_job_copies_the_rig_lines_and_the_retry_line() {
+    let (_, windows) = check_jobs();
+    for needed in [
+        "if (($line -match '^(RIG|RETRY|INHERITED|JOB|GRANDCHILD|PIPE-AT-MEDIUM|ENGINE-AT-MEDIUM|SHUTDOWN)=') -or ($line -match '^RIG-TOKENS ') -or ($line -match '^(SERVE-STATUS|OVERVIEW-LOOK|CHANGING-TOOLS|HIDE|CLI-AT-HIGH|SERVICE-PIPE|NAME-TAKEN|SECOND-SERVE|NO-SERVICE|REMOTE|SERVE-SHUTDOWN|ENGINE-START-SELF|NO-LISTENER|SERVE-AT-HIGH|STORE-AT-MEDIUM|VALUE-AT-HIGH|SETTINGS-AT-MEDIUM|STDIO-MCP|DOCTOR-AT-MEDIUM|SERVE-REFUSAL|MASKS|WEDGE|RESTART-WITH-CLIENT|LARGE-ANSWER|LARGE-ANSWER-WAITS|LARGE-ANSWER-UNREAD-AT-RETURN|SETTLE-SENDS-NOTHING|CARRIES|BUSY|PIPE-LOST|STOP-REQUEST)=') -or ($line -match 'failed: (SETTLE-SENDS-NOTHING|CARRIES|LARGE-ANSWER|LARGE-ANSWER-WAITS|BUSY|PIPE-LOST|STOP-REQUEST)=') -or ($line -match '^(CLIENT-TALKS|CLIENT-REFUSES|NO-VALUE|NO-PIPE|BUSY-FREED|BUSY-STAYS|CASE-NOT-BUILT) ')) {",
+        "$retryNames = @('a_file_held_open_is_replaced_after_a_retry')",
+        "$lineNames = @($rigNames) + @($retryNames) + @($serviceNames) + @($serveNames)",
+        "$infoNames = @('an_administrators_owned_file_with_the_exact_list_is_taken_back')",
+        "$shownNames = @($firstNames) + @(@($lineNames) + @($infoNames) | Where-Object { $firstNames -notcontains $_ })",
+        "foreach ($name in $shownNames) {",
+    ] {
+        assert!(windows.contains(needed), "the counting step does not contain `{needed}`");
+    }
+    // The test of the retry is a counted name, and says one of the two lines in each way it can end.
+    assert!(windows.contains("'a_file_held_open_is_replaced_after_a_retry'"));
+    let text = fs::read_to_string(root().join("crates/tenawa-store/tests/windows_store.rs")).unwrap();
+    let start = text.find("fn a_file_held_open_is_replaced_after_a_retry(").expect("the test of the retry");
+    let body = &text[start..];
+    let body = &body[..body.find("\n}\n").unwrap()];
+    for line in ["eprintln!(\n            \"RETRY=unknown ", "eprintln!(\n        \"RETRY=seen "] {
+        assert!(body.contains(line), "the test of the retry does not say `{}`", line.trim());
+    } // The take-back test says an `INHERITED=` line, which is shown and not demanded: the test is not among the
+    // names that fail the step when they say nothing.
+    let start = text
+        .find("fn an_administrators_owned_file_with_the_exact_list_is_taken_back(")
+        .expect("the take-back test");
+    let body = &text[start..];
+    let body = &body[..body.find("\n}\n").unwrap()];
+    // The test whose three lowered starts may differ in the kind of token says so when they do.
+    let engine_text =
+        fs::read_to_string(root().join("crates/tenawa-engine/tests/windows_medium.rs")).unwrap();
+    let first = engine_text
+        .find("fn an_engine_started_at_medium_is_greeted_through_the_ordinary_branch(")
+        .expect("the first test of the rig");
+    let first_body = &engine_text[first..];
+    let first_body = &first_body[..first_body.find("\n}\n").unwrap()];
+    assert!(
+        first_body.contains("rig::tokens_line("),
+        "the test with three lowered starts does not say when their tokens differ"
+    );
+    assert_eq!(
+        body.matches("INHERITED=").count(),
+        3,
+        "the take-back test does not say its INHERITED= line in each of the three ways it can end"
+    );
+    assert!(
+        !windows.contains("$lineNames = @($rigNames) + @($retryNames) + @($infoNames)"),
+        "an information-only line was made one that must be said"
+    );
+}
+
+/// A child test of the rig does nothing unless the rig of a test in the same scratch folder started it
+/// (`tenawa_testkit::rig::require_parent`): run by hand it would otherwise open a store at the default
+/// folders of a person or greet the engine of a person. The check is the first thing each one does, before
+/// anything is opened, resolved or sent: in the body of every `fn rig_child_…` the call of the check (or of
+/// `start_as_a_child`, whose first call is the check) comes before every use of the environment, a folder,
+/// the store, a pipe or the engine client.
+#[test]
+fn every_child_test_of_the_rig_checks_that_its_parent_started_it_before_it_touches_anything() {
+    let files = [
+        "crates/tenawa-engine/tests/windows_medium.rs",
+        "crates/tenawa-store/tests/windows_medium.rs",
+        "crates/tenawa-engine/tests/windows_job.rs",
+    ];
+    let touches = [
+        "Store::open",
+        "dirs_from",
+        "client_of(",
+        "OpenOptions",
+        "pipe_names",
+        "engine_pipe_of",
+        "std::env::var",
+        "std::env::temp_dir",
+        "SocketEngine",
+        "print_own_facts",
+        "fs::",
+    ];
+    let mut children = 0;
+    for file in files {
+        let text = fs::read_to_string(root().join(file)).unwrap();
+        // The helper that the children of one file share starts with the check.
+        if let Some(start) = text.find("fn start_as_a_child(") {
+            let body = &text[start..];
+            let body = &body[..body.find("\n}\n").unwrap()];
+            let check =
+                body.find("rig::require_parent(").expect("`start_as_a_child` does not check its parent");
+            for touched in touches {
+                if let Some(at) = body.find(touched) {
+                    assert!(check < at, "`start_as_a_child` uses `{touched}` before it checks its parent");
+                }
+            }
+        }
+        let mut rest = text.as_str();
+        while let Some(at) = rest.find("fn rig_child_") {
+            let from = &rest[at..];
+            let name = from["fn ".len()..from.find('(').unwrap()].to_string();
+            let body = &from[..from.find("\n}\n").unwrap()];
+            let gate = ["rig::require_parent(", "start_as_a_child("]
+                .iter()
+                .filter_map(|call| body.find(call))
+                .min()
+                .unwrap_or_else(|| panic!("`{name}` does not check that its parent started it"));
+            for touched in touches {
+                if let Some(first) = body.find(touched) {
+                    assert!(
+                        gate < first,
+                        "`{name}` uses `{touched}` before it checks that its parent started it"
+                    );
+                }
+            }
+            children += 1;
+            rest = &from[1..];
+        }
+    }
+    assert!(children >= 4, "the child tests of the rig were not found ({children})");
+}
+
+/// The problems a PowerShell reader would meet in `text` that a text search cannot see, found without PowerShell:
+/// a string that is not closed on its line (an apostrophe inside a single-quoted string, a double quote left open;
+/// a backtick escapes in a double-quoted one, and a `#`
+/// outside a string starts a comment), and a bracket (`(`, `{`, `[`) that is not closed by its own kind before the
+/// text ends. It cannot find any other fault (an operator in the wrong place, a misspelled command, a variable that
+/// is not set) and it does not read nested quotes inside `$( … )` in a double-quoted string: those are skipped as
+/// part of the string.
+fn powershell_problems(text: &str) -> Vec<String> {
+    let mut problems = Vec::new();
+    let mut open: Vec<(char, usize)> = Vec::new();
+    for (index, line) in text.lines().enumerate() {
+        let number = index + 1;
+        let chars: Vec<char> = line.chars().collect();
+        let (mut single, mut double) = (false, false);
+        let mut at = 0;
+        while at < chars.len() {
+            let c = chars[at];
+            if single {
+                // (`''` inside a single-quoted string is an escaped apostrophe: closing and opening again at once
+                // leaves the same state, so it needs no case of its own.)
+                if c == '\'' {
+                    single = false;
+                }
+            } else if double {
+                if c == '`' {
+                    at += 1;
+                } else if c == '"' {
+                    double = false;
+                }
+            } else {
+                match c {
+                    '\'' => single = true,
+                    '"' => double = true,
+                    '#' => break,
+                    '(' | '{' | '[' => open.push((c, number)),
+                    ')' | '}' | ']' => {
+                        let wanted = match c {
+                            ')' => '(',
+                            '}' => '{',
+                            _ => '[',
+                        };
+                        match open.pop() {
+                            Some((kind, _)) if kind == wanted => {}
+                            other => problems.push(format!("line {number}: `{c}` closes {other:?}")),
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            at += 1;
+        }
+        if single {
+            problems.push(format!("line {number}: a single-quoted string is not closed on its line: {line}"));
+        }
+        if double {
+            problems.push(format!("line {number}: a double-quoted string is not closed on its line: {line}"));
+        }
+    }
+    for (kind, number) in open {
+        problems.push(format!("line {number}: `{kind}` is never closed"));
+    }
+    problems
+}
+
+/// The bodies of the `run:` blocks of the steps of the Windows job, with the name of the step.
+fn windows_run_blocks(windows: &str) -> Vec<(String, String)> {
+    let mut blocks = Vec::new();
+    for step in windows.split("\n      - ").skip(1) {
+        let name = step
+            .lines()
+            .find_map(|line| line.trim().strip_prefix("name: "))
+            .unwrap_or("(unnamed)")
+            .to_string();
+        let lines: Vec<&str> = step.lines().collect();
+        let Some(start) = lines.iter().position(|line| line.trim() == "run: |") else { continue };
+        let body: Vec<&str> = lines[start + 1..]
+            .iter()
+            .copied()
+            .take_while(|line| line.trim().is_empty() || line.len() - line.trim_start().len() >= 10)
+            .collect();
+        blocks.push((name, body.join("\n")));
+    }
+    blocks
+}
+
+/// The text of the Windows job's counting step must be PowerShell that parses, and nothing on the Mac runs it: a
+/// guard on its text found every name and word while a stray apostrophe made the whole step unable to run. The
+/// check is of quotes and brackets only (see [`powershell_problems`]). Its stated limits: it cannot see a stray double
+/// quote inside a string whose quotes still balance, nor a wrong name, command or operator.
+#[test]
+fn every_run_block_of_the_windows_job_closes_its_quotes_and_brackets() {
+    let (_, windows) = check_jobs();
+    let blocks = windows_run_blocks(&windows);
+    assert!(blocks.len() >= 7, "the run blocks of the Windows job were not found ({})", blocks.len());
+    assert!(
+        blocks.iter().any(|(name, _)| name.starts_with("The tests that must have run, counted")),
+        "the counting step was not among the run blocks"
+    );
+    for (name, body) in blocks {
+        let problems = powershell_problems(&body);
+        assert!(
+            problems.is_empty(),
+            "the step `{name}` does not close its quotes and brackets: {problems:?}"
+        );
+    }
+}
+
+#[test]
+fn the_check_of_powershell_text_finds_what_it_is_for_and_no_more() {
+    // What it is for: the apostrophe that broke the counting step, a double quote left open, a bracket not closed.
+    let apostrophe = "$summary = @('### the service phase's lines', '')";
+    assert!(
+        powershell_problems(apostrophe)
+            .iter()
+            .any(|problem| problem.contains("single-quoted string is not closed"))
+    );
+    assert!(!powershell_problems("$a = \"open").is_empty());
+    assert!(!powershell_problems("if ($a) { $b = @(1, 2 }").is_empty());
+    assert!(!powershell_problems("foo(").is_empty());
+    assert!(!powershell_problems("$x = @( }").is_empty(), "a bracket closed by another kind");
+    assert!(!powershell_problems(")").is_empty());
+    // What it must let through: an escaped apostrophe, an apostrophe in a double-quoted string or a comment, a `#` in a
+    // string, a backtick-escaped quote, brackets in a regular expression in a string.
+    for good in [
+        "$a = 'it''s fine'",
+        "$a = \"it's fine\"",
+        "$a = 1 # it's a comment (",
+        "$a = '^---- (\\S+) stdout ----$' # x",
+        "$a = \"say `\"hi`\" now\"",
+        "$a = \"x `\" (y\"",
+        "if ($line -match '^(RIG|RETRY)=') { $x[0] = @('a', 'b') }",
+        "throw \"these did not run: $($missing -join ', ')\"",
+    ] {
+        assert_eq!(powershell_problems(good), Vec::<String>::new(), "{good}");
+    }
+}
+
+/// The test space of Windows does not make the two folders of tenawa. The test process of the runner is elevated, so a
+/// folder it makes belongs to the Administrators group and inherits its list, and the store refuses such a folder
+/// (decision 0101): the first run of the real service found all fourteen of its tests stopped by exactly that. The
+/// store makes the folders, owned by the account. The space still says where they are (`config_dir`, `data_dir`, and
+/// the two variables of `env`), and the Unix space, whose permission bits the store tightens, goes on making them.
+#[test]
+fn the_space_of_windows_does_not_make_the_two_folders_of_the_store() {
+    let space = fs::read_to_string(root().join("crates/tenawa-testkit/src/windows_space.rs")).unwrap();
+    let new = &space[space.find("pub fn new() -> io::Result<EngineSpace> {").expect("EngineSpace::new")..];
+    let made = &new[new.find("for dir in [").expect("the list of folders the space makes")..];
+    let made = &made[..made.find("] {").expect("the end of the list")];
+    for folder in ["tenawa-config", "tenawa-data", "config_dir", "data_dir"] {
+        assert!(
+            !made.contains(folder),
+            "the space of Windows makes the folder `{folder}` of tenawa: the store makes it"
+        );
+    }
+    assert!(made.contains("\"home\""), "the list of the folders the space makes was not read: {made}");
+    // It still says where they are.
+    assert!(
+        space.contains("self.root.join(\"tenawa-config\")")
+            && space.contains("self.root.join(\"tenawa-data\")")
+    );
+    assert!(space.contains("(\"TENAWA_CONFIG_DIR\".to_string(), text(self.config_dir()))"));
+    assert!(space.contains("(\"TENAWA_DATA_DIR\".to_string(), text(self.data_dir()))"));
+    // The Unix space is as it was.
+    let unix = fs::read_to_string(root().join("crates/tenawa-testkit/src/unix_space.rs")).unwrap();
+    assert!(
+        unix.contains("\"tenawa-config\", \"tenawa-data\"]"),
+        "the Unix space no longer makes its folders"
+    );
+}
+
+/// The test space of Windows ends a process only through a handle it holds: a process id is given to a kill
+/// only while the space has an open handle to that very process (then no other process can have the number),
+/// or the kill goes through the handle. There are two such places, both in the rig (`rig/lowered.rs`): the
+/// timeout of the child it started and waits for, and the engine process the space confirmed and holds. The
+/// space itself (`windows_space.rs`) names no way to end a process at all.
+#[test]
+fn the_test_space_of_windows_ends_a_process_only_through_a_handle_it_holds() {
+    let space = fs::read_to_string(root().join("crates/tenawa-testkit/src/windows_space.rs")).unwrap();
+    for ended_by_number in ["taskkill", "end_process_tree", "kill_process_tree", "TerminateProcess", "/PID"] {
+        assert!(
+            !space.contains(ended_by_number),
+            "windows_space.rs names `{ended_by_number}`: no process is ended by its number there"
+        );
+    }
+    let lowered = fs::read_to_string(root().join("crates/tenawa-testkit/src/rig/lowered.rs")).unwrap();
+    // The one place a process id reaches a kill is a private function, and the program that kills is named once.
+    assert_eq!(lowered.matches("taskkill.exe").count(), 1, "a second way to name taskkill");
+    let defined = lowered.find("\nfn end_process_tree(").expect("end_process_tree is private (not `pub`)");
+    assert!(!lowered.contains("pub fn end_process_tree"), "end_process_tree is public");
+    let function = |start: &str, end: &str| {
+        let from = lowered.find(start).unwrap_or_else(|| panic!("no `{start}`"));
+        let body = &lowered[from..];
+        body[..body.find(end).unwrap()].to_string()
+    };
+    let run = function("fn run_once(", "\n}\n");
+    let end_tree = function("pub fn end_tree(", "\n    }\n");
+    let in_definition = function("\nfn end_process_tree(", "\n}\n");
+    assert!(in_definition.contains("taskkill.exe"), "the kill is not where it is said to be");
+    // Every call is in one of the two places, and each is where its handle is open.
+    let calls: Vec<usize> = lowered.match_indices("end_process_tree(").map(|(at, _)| at).collect();
+    let outside = calls.iter().filter(|at| **at != defined + "\nfn ".len()).count();
+    assert_eq!(
+        outside, 2,
+        "end_process_tree is called {outside} times; it may be called in the timeout of `run_once` and in `end_tree` only"
+    );
+    assert!(
+        run.contains("end_process_tree(process_id)"),
+        "the timeout of `run` does not end the tree it started"
+    );
+    assert!(run.contains("if waited == WAIT_TIMEOUT {"), "the kill of `run` is not at its timeout");
+    assert!(
+        run.find("end_process_tree(").unwrap() > run.find("if waited == WAIT_TIMEOUT {").unwrap(),
+        "`run` ends a tree outside its timeout"
+    );
+    assert!(end_tree.contains("end_process_tree(self.pid)"), "`end_tree` does not end the engine it holds");
+    // The ends of a process that go through a handle are the places that hold one: the timeout of a child that
+    // was started and is waited for, the engine the space holds, a child that was made suspended and could not be
+    // put in its job (it ran nothing, and its handle is open), and a job, which is ended through its own handle.
+    let end_suspended = function("fn end_suspended(", "\n}\n");
+    let job_end = function("pub fn end(&self) {", "\n    }\n");
+    assert_eq!(lowered.matches("TerminateProcess(").count(), 3, "a fourth place ends a process by force");
+    for (place, text) in [
+        ("the timeout of run_once", &run),
+        ("EngineProcess::end_tree", &end_tree),
+        ("end_suspended", &end_suspended),
+    ] {
+        assert!(text.contains("TerminateProcess("), "{place} does not end a process through its handle");
+    }
+    assert_eq!(lowered.matches("TerminateJobObject(").count(), 1, "a second place ends a job");
+    assert!(
+        job_end.contains("TerminateJobObject("),
+        "the job is not ended through its own handle in `HeldChild::end`"
+    );
+}
+
+/// The five lines the service phase waits for are said by their five tests, each in the words of the rig, and the
+/// Windows job copies them into its summary and fails only when a test said none: not for a value that says
+/// `unknown` or `differs` (the orchestrator reads the summary and decides).
+#[test]
+fn the_five_tests_of_the_service_phase_say_their_lines_and_the_job_does_not_fail_on_what_they_say() {
+    let (_, windows) = check_jobs();
+    let tests = [
+        (
+            "a_child_that_dies_leaves_no_process_of_its_job",
+            "crates/tenawa-testkit/tests/windows_job.rs",
+            ["rig::JOB_HELD", "rig::job_unknown("],
+        ),
+        (
+            "a_grandchild_of_the_rig_keeps_the_token",
+            "crates/tenawa-testkit/tests/windows_job.rs",
+            ["rig::grandchild_line(", "rig::grandchild_unknown("],
+        ),
+        (
+            "a_pipe_made_at_medium_is_the_accounts_alone_and_carries_no_label",
+            "crates/tenawa-engine/tests/windows_job.rs",
+            ["rig::pipe_line(", "rig::pipe_unknown("],
+        ),
+        (
+            "an_engine_started_outside_the_job_answers_two_processes_inside_it",
+            "crates/tenawa-engine/tests/windows_job.rs",
+            ["rig::ENGINE_REACHABLE", "engine_unknown("],
+        ),
+        (
+            "a_stand_in_service_ends_on_ctrl_break",
+            "crates/tenawa-testkit/tests/windows_job.rs",
+            ["rig::shutdown_line(", "rig::shutdown_unknown("],
+        ),
+    ];
+    let from = windows.find("$serviceNames = @(").expect("the job lists the tests of the service phase");
+    let list = &windows[from..from + windows[from..].find("\n          )").unwrap()];
+    for (name, file, says) in tests {
+        assert!(list.contains(&format!("'{name}'")), "the job does not look for the line of `{name}`");
+        let text = fs::read_to_string(root().join(file)).unwrap();
+        let start = text.find(&format!("fn {name}(")).unwrap_or_else(|| panic!("no test `{name}` in {file}"));
+        let body = &text[start..];
+        let body = &body[..body.find("\n}\n").unwrap()];
+        for word in says {
+            assert!(body.contains(word), "`{name}` never says `{word}`");
+        }
+    }
+    // The test of the stand-in judges the stand-in first: it waits for the stand-in and gives its end to the
+    // judgement together with what the sender said, and does not stop at the sender's report.
+    let text = fs::read_to_string(root().join("crates/tenawa-testkit/tests/windows_job.rs")).unwrap();
+    let start = text.find("fn a_stand_in_service_ends_on_ctrl_break(").unwrap();
+    let body = &text[start..];
+    let body = &body[..body.find("\n}\n").unwrap()];
+    assert!(
+        !body.contains("step::BREAK"),
+        "the stand-in test ends on the sender's report before it looks at the stand-in"
+    );
+    let waits = body.find("wait_for_exit(").expect("the stand-in test never waits for the stand-in");
+    let judges = body
+        .find("rig::shutdown_line(&ended, &held.stdout(), &sender)")
+        .expect("the stand-in test does not judge the stand-in by its end and what it said");
+    assert!(waits < judges);
+    assert!(body.contains("rig::SenderSaid::"), "the sender's words are not handed to the judgement");
+    // The prefixes the summary copies.
+    for prefix in ["JOB", "GRANDCHILD", "PIPE-AT-MEDIUM", "ENGINE-AT-MEDIUM", "SHUTDOWN"] {
+        assert!(
+            windows.contains(&format!("|{prefix}")) || windows.contains(&format!("({prefix}|")),
+            "the summary does not copy the lines that start with `{prefix}=`"
+        );
+    }
+    // The comment of the step names the good values of the pipe line, the new one too.
+    let raw = fs::read_to_string(root().join(".github/workflows/check.yml")).unwrap();
+    assert!(
+        raw.contains("`owner-me no-label` or `owner-me label-medium`"),
+        "the comment does not name both good values"
+    );
+    // Nothing in the code of the job fails on the value of a line.
+    for forbidden in ["differs", "-match 'unknown", "-match '.*unknown", "unknown'"] {
+        assert!(!windows.contains(forbidden), "the Windows job reads the value of a line (`{forbidden}`)");
+    }
+}
+
+/// What a test step of the Windows job reports cannot be hidden by the step itself: it ends with
+/// the exit code of the test run (or the last non-zero one of several), it never says `exit 0`,
+/// and what it writes to the log shared with the counting step is added to it, not written over
+/// it (a step that overwrote the log would erase the names the steps before it earned).
+#[test]
+fn what_a_test_step_of_the_windows_job_reports_is_not_hidden_by_the_step() {
+    let (_, windows) = check_jobs();
+    let steps: Vec<&str> = windows.split("\n      - ").skip(1).collect();
+    let mut tested = 0;
+    for step in steps.iter().filter(|step| step.contains("cargo test")) {
+        tested += 1;
+        let lines: Vec<&str> = step.lines().map(str::trim).filter(|line| !line.is_empty()).collect();
+        let last = *lines.last().unwrap();
+        assert!(
+            last == "exit $LASTEXITCODE" || last == "exit $code",
+            "a test step does not end with the exit code of its tests: {step}"
+        );
+        assert!(!lines.iter().any(|line| line.starts_with("exit 0")), "a test step says `exit 0`: {step}");
+        for hiding in ["SilentlyContinue", "|| ", "continue-on-error"] {
+            assert!(!step.contains(hiding), "a test step contains `{hiding}`: {step}");
+        }
+        for (at, line) in lines.iter().enumerate() {
+            if line.contains("Tee-Object -FilePath $log") {
+                assert!(line.contains("-Append"), "a test step writes over the shared log: {line}");
+            }
+            if line.starts_with("cargo test") {
+                assert!(
+                    line.contains("2>&1 | Tee-Object -FilePath"),
+                    "a test run is not written to a log: {line}"
+                );
+                if last == "exit $code" {
+                    assert_eq!(
+                        lines.get(at + 1).copied(),
+                        Some("if ($LASTEXITCODE -ne 0) { $code = $LASTEXITCODE }"),
+                        "the exit code of a test run is lost: {line}"
+                    );
+                }
+            }
+        }
+        if last == "exit $code" {
+            assert!(
+                lines.contains(&"$code = 0"),
+                "the exit code of a step with several runs does not start at 0: {step}"
+            );
+        }
+    }
+    assert_eq!(tested, 8, "the eight test steps");
+    // The counting step fails the job, it does not just print.
+    assert!(windows.contains("throw \"these tests did not run to `ok`"));
+}
+
+// ---- what the public copy of this repository says about itself ---------------------------------------------------------
+//
+// The public tree leaves out the internal documents (`xtask/src/public.rs`). The three tests below keep what stays
+// from pointing at what leaves, and keep a new document from being published without anybody having chosen so. They
+// read the files git tracks, so they give the same answer in this checkout and in the public tree.
+
+/// The paths git tracks in this checkout. The folder is not read: a `target/`, `.claude/` or `.cargo/` that only this
+/// computer has must not change the answer. These tests do not skip: xtask is never built from a packaged tarball
+/// (it is not published), so a folder that is not a git checkout, or a computer without `git`, is a failure here,
+/// not a pass with nothing checked.
+fn tracked_files() -> Vec<String> {
+    let run = |args: &[&str]| {
+        let output = Command::new("git")
+            .args(args)
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_INDEX_FILE")
+            .env_remove("GIT_WORK_TREE")
+            .current_dir(root())
+            .output()
+            .unwrap_or_else(|error| panic!("git did not run, so nothing could be checked: {error}"));
+        assert!(
+            output.status.success(),
+            "git {args:?} failed in {}: these tests read the files git tracks, so they need a git checkout: {}",
+            root().display(),
+            text(&output.stderr)
+        );
+        output
+    };
+    let top = PathBuf::from(text(&run(&["rev-parse", "--show-toplevel"]).stdout).trim());
+    assert_eq!(
+        top.canonicalize().ok(),
+        root().canonicalize().ok(),
+        "{} is not the top of a git checkout, so nothing could be checked",
+        root().display()
+    );
+    let tracked: Vec<String> = run(&["ls-files", "-z"])
+        .stdout
+        .split(|byte| *byte == 0)
+        .filter(|part| !part.is_empty())
+        .map(text)
+        .collect();
+    assert!(!tracked.is_empty(), "git tracks no file here, so nothing could be checked");
+    tracked
+}
+
+fn is_markdown_file(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    lower.ends_with(".md") || lower.ends_with(".markdown")
+}
+
+/// The tracked markdown files that are published, with their text.
+fn published_documents(tracked: &[String]) -> Vec<(String, String)> {
+    tracked
+        .iter()
+        .filter(|path| is_markdown_file(path) && !public::is_left_out(path))
+        .map(|path| (path.clone(), fs::read_to_string(root().join(path)).unwrap()))
+        .collect()
+}
+
+/// `a/b/../c` as `a/c`; `None` when it leaves the root.
+fn normalized(path: &str) -> Option<String> {
+    let mut parts: Vec<&str> = Vec::new();
+    for part in path.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop()?;
+            }
+            other => parts.push(other),
+        }
+    }
+    Some(parts.join("/"))
+}
+
+/// The relative link targets of a markdown text, with the line they are on: `](target)` and `[name]: target`, not
+/// inside a fenced block or an inline code span.
+fn relative_links(markdown: &str) -> Vec<(usize, String)> {
+    let mut found = Vec::new();
+    let mut fenced = false;
+    for (at, line) in markdown.lines().enumerate() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            fenced = !fenced;
+            continue;
+        }
+        if fenced {
+            continue;
+        }
+        let mut outside = String::new();
+        for (index, piece) in line.split('`').enumerate() {
+            if index % 2 == 0 {
+                outside.push_str(piece);
+            }
+        }
+        let mut targets: Vec<String> = Vec::new();
+        let mut rest = outside.as_str();
+        while let Some(start) = rest.find("](") {
+            rest = &rest[start + 2..];
+            let end = rest.find(')').unwrap_or(rest.len());
+            if let Some(word) = rest[..end].split_whitespace().next() {
+                targets.push(word.trim_matches(['<', '>']).to_string());
+            }
+        }
+        let definition = trimmed.starts_with('[').then(|| trimmed.split_once("]:")).flatten();
+        if let Some(word) = definition.and_then(|(_, after)| after.split_whitespace().next()) {
+            targets.push(word.trim_matches(['<', '>']).to_string());
+        }
+        for target in targets {
+            let local = !(target.starts_with('#') || target.contains("://") || target.contains(':'));
+            if local {
+                found.push((at + 1, target));
+            }
+        }
+    }
+    found
+}
+
+#[test]
+fn every_relative_link_of_a_published_document_points_at_a_published_file() {
+    let tracked = tracked_files();
+    let published: Vec<&String> = tracked.iter().filter(|path| !public::is_left_out(path)).collect();
+    let mut broken = Vec::new();
+    let mut checked = 0;
+    for (document, markdown) in published_documents(&tracked) {
+        let folder = document.rsplit_once('/').map_or("", |(folder, _)| folder);
+        for (line, target) in relative_links(&markdown) {
+            let path = target.split(['#', '?']).next().unwrap_or_default();
+            if path.is_empty() {
+                continue;
+            }
+            checked += 1;
+            let full = match path.strip_prefix('/') {
+                Some(from_root) => normalized(from_root),
+                None => normalized(&format!("{folder}/{path}")),
+            };
+            let folder_prefix = full.as_ref().map(|full| format!("{full}/"));
+            let points_at_published = full.as_ref().is_some_and(|full| {
+                published.contains(&full)
+                    || folder_prefix
+                        .as_ref()
+                        .is_some_and(|prefix| published.iter().any(|file| file.starts_with(prefix.as_str())))
+            });
+            if !points_at_published {
+                broken.push(format!("{document}:{line}: ({target}) is not a published file"));
+            }
+        }
+    }
+    assert!(checked > 50, "only {checked} links were looked at: did the link reader break?");
+    assert!(
+        broken.is_empty(),
+        "links of published documents that point at nothing published:\n{}",
+        broken.join("\n")
+    );
+}
+
+/// Lines that speak about what the program does with a name, not about a document to read. Each entry is a file and
+/// words of one line of it; an entry that no line has any more is an error.
+const MAY_NAME_A_LEFT_OUT_FILE: [(&str, &str); 6] = [
+    ("CHANGELOG.md", "or become `CLAUDE.md`"),
+    ("CHANGELOG.ko.md", "`CLAUDE.md` 가 되지도"),
+    ("guide/security.md", "so it cannot be called `CLAUDE.md`, `AGENTS.md` or a dot file"),
+    ("guide/security.ko.md", "`CLAUDE.md`·`AGENTS.md`·점 파일"),
+    ("guide/tools.md", "nothing uploaded can be called `CLAUDE.md`, `AGENTS.md` or a dot file"),
+    ("guide/tools.md", "its own `docs/security.md` begins"),
+];
+
+/// The decision numbers are four digits and start with 0; people write them shorter too (`decision 97`).
+/// Whether the line names a decision by its number: the word `decision` or `결정` with a number right after it
+/// (`decision 97`, `decision #0105`, `결정 97`, `「결정 97」`), a four-digit number that starts with 0 right before
+/// `결정` (`0105 결정`, `0105번 결정`), `ADR-0105`, or the word with a four-digit number that starts with 0 a few
+/// words later (`decision (see 0105)`).
+fn names_a_decision_number(line: &str) -> bool {
+    let chars: Vec<char> = line.to_lowercase().chars().collect();
+    let digits_at = |from: usize| chars[from..].iter().take_while(|letter| letter.is_ascii_digit()).count();
+    let word_before = |at: usize| at > 0 && chars[at - 1].is_alphanumeric();
+    let starts =
+        |at: usize, word: &str| chars[at..].iter().take(word.chars().count()).copied().eq(word.chars());
+    for at in 0..chars.len() {
+        let after_word = if starts(at, "decision") {
+            Some(at + "decision".chars().count())
+        } else if starts(at, "결정") {
+            Some(at + 2)
+        } else {
+            None
+        };
+        if let Some(mut next) = after_word.filter(|_| !word_before(at) || starts(at, "결정")) {
+            // Right after the word: spaces, a `#` or a dash, then a number of one to four digits.
+            while chars.get(next).is_some_and(|letter| " \t#-".contains(*letter)) {
+                next += 1;
+            }
+            let count = digits_at(next);
+            let ends =
+                chars.get(next + count).is_none_or(|letter| !letter.is_alphanumeric() || *letter == '번');
+            if (1..=4).contains(&count) && ends {
+                return true;
+            }
+            // A few words later: a four-digit number that starts with 0.
+            let window = &chars[at..(at + 28).min(chars.len())];
+            for place in 0..window.len().saturating_sub(3) {
+                let four = window[place..place + 4].iter().all(char::is_ascii_digit);
+                let before = place == 0 || !window[place - 1].is_ascii_alphanumeric();
+                let after = window.get(place + 4).is_none_or(|letter| !letter.is_ascii_alphanumeric());
+                if four && window[place] == '0' && before && after {
+                    return true;
+                }
+            }
+        }
+        // A number before the word: `0105 결정`, `0105번 결정`.
+        if starts(at, "결정") && at > 1 {
+            let mut end = at;
+            while end > 0 && (chars[end - 1] == ' ' || chars[end - 1] == '번') {
+                end -= 1;
+            }
+            let four =
+                end >= 4 && chars[end - 4..end].iter().all(char::is_ascii_digit) && chars[end - 4] == '0';
+            if four && (end == 4 || !chars[end - 5].is_alphanumeric()) {
+                return true;
+            }
+        }
+        // `ADR-0105`, `adr 105`.
+        if starts(at, "adr") && !word_before(at) {
+            let mut next = at + 3;
+            while chars.get(next).is_some_and(|letter| " -_#".contains(*letter)) {
+                next += 1;
+            }
+            if (1..=4).contains(&digits_at(next)) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// The file names that only the maintainers read and that no published file has the name of.
+const INTERNAL_DOCUMENT_NAMES: [&str; 8] = [
+    "standards.md",
+    "findings.md",
+    "engineering-notes.md",
+    "business-rules.md",
+    "contracts.md",
+    "architecture.md",
+    "operations.md",
+    "status.md",
+];
+
+/// Whether `name` is in `line` as a whole name: not the end or the start of a longer one.
+fn has_name(line: &str, name: &str) -> bool {
+    let lower = line.to_ascii_lowercase();
+    lower.match_indices(name).any(|(at, _)| {
+        let before = lower[..at].chars().next_back();
+        let after = lower[at + name.len()..].chars().next();
+        !before.is_some_and(|letter| letter.is_ascii_alphanumeric() || "-_.".contains(letter))
+            && !after.is_some_and(|letter| letter.is_ascii_alphanumeric() || letter == '_' || letter == '-')
+    })
+}
+
+/// Whether the line has a path in `docs/` of this repository: at the start of a word, after `./` or `../`, or as the
+/// path of a link to a file of this repository on GitHub (`…/blob/main/docs/…`, `…/tree/main/docs/…`).
+fn names_a_path_in_docs(line: &str) -> bool {
+    let chars: Vec<char> = line.chars().collect();
+    for at in 0..chars.len() {
+        if !chars[at..].iter().take(5).copied().eq("docs/".chars()) {
+            continue;
+        }
+        // Back over `./` and `../` (any number of them).
+        let mut start = at;
+        while start >= 2 && chars[start - 2] == '.' && chars[start - 1] == '/' {
+            start -= 2;
+            if start >= 1 && chars[start - 1] == '.' {
+                start -= 1;
+            }
+        }
+        let at_a_word_start =
+            start == 0 || !(chars[start - 1].is_alphanumeric() || "/._-~".contains(chars[start - 1]));
+        if at_a_word_start {
+            return true;
+        }
+    }
+    // A link into the repository: `/blob/<ref>/docs/`, `/tree/<ref>/docs/` or `/raw/<ref>/docs/`.
+    ["/blob/", "/tree/", "/raw/"].iter().any(|kind| {
+        line.match_indices(kind).any(|(at, _)| {
+            let rest = &line[at + kind.len()..];
+            rest.split_once('/').is_some_and(|(_, path)| path.starts_with("docs/"))
+        })
+    })
+}
+
+/// What on a line names an internal document: a path in `docs/`, a file name that only the maintainers read, or a
+/// decision by number. A link target (`](…)`) is not looked at: the link test does that.
+fn names_an_internal_document(line: &str) -> Option<&'static str> {
+    let mut without_targets = String::new();
+    let mut rest = line;
+    while let Some(start) = rest.find("](") {
+        without_targets.push_str(&rest[..start + 2]);
+        rest = &rest[start + 2..];
+        rest = rest.find(')').map_or("", |end| &rest[end..]);
+    }
+    without_targets.push_str(rest);
+    let line = without_targets.as_str();
+    for name in ["CLAUDE.md", "AGENTS.md", "RELEASING.md"] {
+        if line.contains(name) {
+            return Some("a file name only the maintainers read");
+        }
+    }
+    if INTERNAL_DOCUMENT_NAMES.iter().any(|name| has_name(line, name)) {
+        return Some("a file name only the maintainers read");
+    }
+    if names_a_path_in_docs(line) {
+        return Some("a path in docs/");
+    }
+    names_a_decision_number(line).then_some("a decision by its number")
+}
+
+/// The ways to name an internal document that the test below looks for, as lines, and lines that are not one.
+#[test]
+fn the_finder_of_internal_documents_sees_every_way_of_naming_one() {
+    let names = [
+        "read docs/standards.md first",
+        "read ./docs/standards.md first",
+        "read ../docs/security.md first",
+        "read ../../docs/x first",
+        "<a href=\"docs/security.md\">the rules</a>",
+        "<a href=\"../docs/security.md\">the rules</a>",
+        "see https://github.com/someone/tenawa/blob/main/docs/security.md",
+        "see https://github.com/someone/tenawa/tree/main/docs/",
+        "see (docs/security.md)",
+        "the rules are in standards.md",
+        "the rules are in `findings.md`",
+        "see engineering-notes.md, business-rules.md",
+        "the contracts.md says",
+        "the architecture.md says",
+        "operations.md and status.md",
+        "the notes of CLAUDE.md",
+        "decision 0105",
+        "decision 97",
+        "Decision #97",
+        "see the decision (0105)",
+        "결정 97 에 적었습니다",
+        "「결정 97」",
+        "결정 0105",
+        "0105 결정",
+        "0105번 결정",
+        "ADR-0105",
+        "adr 97",
+    ];
+    for line in names {
+        assert!(names_an_internal_document(line).is_some(), "not seen: {line}");
+    }
+    let does_not = [
+        "the guide at guide/security.md",
+        "see https://example.com/docs/page and https://docs.rs/serde",
+        "the documents of the app are at /usr/share/docs/ here",
+        "guide/docs/page.md",
+        "the status of a session",
+        "a state of the art, the contract of a call, the architecture of the program",
+        "the standards of the field, a findings list",
+        "the decision is yours",
+        "the decision to wait 3 seconds",
+        "after 3 decisions it stops",
+        "결정하는 쪽에도 알립니다",
+        "결정 3초 뒤에",
+        "2026 결정",
+        "adrift",
+        "[the rules](docs/security.md)",
+    ];
+    for line in does_not {
+        assert!(names_an_internal_document(line).is_none(), "seen where it must not: {line}");
+    }
+}
+
+#[test]
+fn no_published_file_names_an_internal_document_or_a_decision_number_as_something_to_read() {
+    let tracked = tracked_files();
+    let mut texts = published_documents(&tracked);
+    // The files that are not markdown but are read by people: the issue form's own settings, the release workflow
+    // and the two scripts that print to people. (The markdown ones, issue forms included, are in the list above.)
+    for path in [
+        ".github/ISSUE_TEMPLATE/config.yml",
+        ".github/workflows/release.yml",
+        "dist/install.sh",
+        "dist/npm/assemble.js",
+    ] {
+        assert!(tracked.iter().any(|tracked| tracked == path), "{path} is not tracked: update the list");
+        texts.push((path.to_string(), fs::read_to_string(root().join(path)).unwrap()));
+    }
+    for path in tracked.iter().filter(|path| path.starts_with(".github/ISSUE_TEMPLATE/")) {
+        assert!(
+            texts.iter().any(|(scanned, _)| scanned == path),
+            "{path} is an issue form that no test reads: add it to the list"
+        );
+    }
+    let mut used = [false; MAY_NAME_A_LEFT_OUT_FILE.len()];
+    let mut named = Vec::new();
+    for (file, body) in &texts {
+        for (at, line) in body.lines().enumerate() {
+            let Some(what) = names_an_internal_document(line) else { continue };
+            let allowed = MAY_NAME_A_LEFT_OUT_FILE
+                .iter()
+                .position(|(name, words)| name == file && line.contains(words));
+            match allowed {
+                Some(index) => used[index] = true,
+                None => named.push(format!(
+                    "{file}:{}: {what}: {}",
+                    at + 1,
+                    line.trim().chars().take(100).collect::<String>()
+                )),
+            }
+        }
+    }
+    assert!(
+        named.is_empty(),
+        "published files that name what the public tree leaves out:\n{}",
+        named.join("\n")
+    );
+    for (index, (file, words)) in MAY_NAME_A_LEFT_OUT_FILE.iter().enumerate() {
+        assert!(
+            used[index],
+            "the allowed line of {file} ({words}) is not there any more: take it out of the list"
+        );
+    }
+}
+
+#[test]
+fn every_markdown_file_and_every_top_level_entry_is_named_as_published_or_left_out() {
+    let tracked = tracked_files();
+    let problems = public::unnamed_in(&tracked);
+    assert!(
+        problems.is_empty(),
+        "choose a side for each (a new document is not published until `xtask/src/public.rs` names it):\n{}",
+        problems.join("\n")
+    );
+    // The lists do not name what is not there to name: a published markdown file of the list that git does not
+    // track would be a rename that left the list behind.
+    for path in public::PUBLISHED_MARKDOWN {
+        assert!(
+            tracked.iter().any(|tracked| tracked == path),
+            "{path} is named as published but not tracked"
+        );
+    }
+}

@@ -1,0 +1,870 @@
+name: first-run
+
+# What a first user does on a computer nobody owns: install tenawa from a local
+# archive, let `tenawa setup` fetch, check and place the engine (there is none
+# on the computer), see the service run, open a shell session, type into it,
+# read its screen, end it, then uninstall and purge.
+#
+# It runs only when someone presses the button, on the computers GitHub hands
+# out for one run and throws away: no computer of anybody's is touched. That is
+# the one place where the real setup and the real engine may run (decision
+# 0090). It has no step that publishes anything and keeps nothing: the results
+# are the log and the step summary of the run. Two tests (xtask/tests/dist.rs)
+# read this file and fail if it gets another trigger than the button, any
+# permission but `contents: read` (also at job level or as a quoted value), a
+# `secrets:` line, one of the listed words of commands that publish (see the
+# tests), a runner label that is not one of the four named below (a key `os`
+# must be written exactly `"os": "<name>"`, in any spelling it is found), a job without `runs-on` or with a time limit
+# above 20 minutes, or a `targets` input that is free text. They do not look
+# for other ways to send something out (a `curl` that posts, an artifact
+# upload): whoever changes this file reads for those.
+#
+# Every step is written here and nowhere else, on purpose: no script of the
+# repository can start the real setup on somebody's computer by mistake.
+#
+# Each stage records one line in a table (stages.tsv) that ends in the step
+# summary. Later stages run even when an earlier one failed, where that still
+# means something; the job is red when any stage is FAIL.
+
+on:
+  workflow_dispatch:
+    inputs:
+      targets:
+        description: "Which computers. linux = both Linux runners, macos = both macOS runners."
+        required: true
+        type: choice
+        default: linux
+        options:
+          - linux
+          - macos
+          - all
+          - linux-x86_64
+          - linux-arm64
+          - mac-arm64
+          - mac-intel
+      advisories:
+        description: "Also look up the known problems of the dependencies (one extra job on Linux, printed only)."
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  first-run:
+    name: first run (${{ matrix.name }})
+    strategy:
+      fail-fast: false
+      matrix:
+        # `jobs.<job_id>.if` cannot read the matrix context, so the choice is
+        # made here: `strategy` can read `inputs`.
+        # https://docs.github.com/en/actions/reference/workflows-and-actions/contexts
+        include: >-
+          ${{ fromJSON('{
+          "linux-x86_64": [ {"name": "linux-x86_64", "os": "ubuntu-latest", "target": "x86_64-unknown-linux-musl"} ],
+          "linux-arm64": [ {"name": "linux-arm64", "os": "ubuntu-24.04-arm", "target": "aarch64-unknown-linux-musl"} ],
+          "mac-arm64": [ {"name": "mac-arm64", "os": "macos-latest", "target": "aarch64-apple-darwin"} ],
+          "mac-intel": [ {"name": "mac-intel", "os": "macos-15-intel", "target": "x86_64-apple-darwin"} ],
+          "linux": [
+          {"name": "linux-x86_64", "os": "ubuntu-latest", "target": "x86_64-unknown-linux-musl"},
+          {"name": "linux-arm64", "os": "ubuntu-24.04-arm", "target": "aarch64-unknown-linux-musl"}
+          ],
+          "macos": [
+          {"name": "mac-arm64", "os": "macos-latest", "target": "aarch64-apple-darwin"},
+          {"name": "mac-intel", "os": "macos-15-intel", "target": "x86_64-apple-darwin"}
+          ],
+          "all": [
+          {"name": "linux-x86_64", "os": "ubuntu-latest", "target": "x86_64-unknown-linux-musl"},
+          {"name": "linux-arm64", "os": "ubuntu-24.04-arm", "target": "aarch64-unknown-linux-musl"},
+          {"name": "mac-arm64", "os": "macos-latest", "target": "aarch64-apple-darwin"},
+          {"name": "mac-intel", "os": "macos-15-intel", "target": "x86_64-apple-darwin"}
+          ]
+          }')[inputs.targets] }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+    env:
+      TARGET: ${{ matrix.target }}
+      COMPUTER: ${{ matrix.name }}
+      RUNNER_LABEL: ${{ matrix.os }}
+      # The C parts (the `ring` package) of the static Linux builds.
+      CC_x86_64_unknown_linux_musl: musl-gcc
+      CC_aarch64_unknown_linux_musl: musl-gcc
+    steps:
+      - name: Where this runs, and the helper of the stage table
+        run: |
+          FR="$RUNNER_TEMP/fr"
+          mkdir -p "$FR"
+          : > "$FR/stages.tsv"
+          date +%s > "$FR/t0"
+          echo "FR=$FR" >> "$GITHUB_ENV"
+          cat > "$FR/lib.sh" <<'LIB'
+          # Helpers of this run's stage table. Sourced by every step.
+          TENAWA="$HOME/.local/bin/tenawa"
+          ENGINE_DIR="$HOME/.local/bin"
+          case "$(uname -s)" in
+              Darwin) AUTOSTART_FILE="$HOME/Library/LaunchAgents/tenawa.service.plist" ;;
+              *) AUTOSTART_FILE="$HOME/.config/systemd/user/tenawa.service" ;;
+          esac
+          CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/tenawa"
+          DATA_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/tenawa"
+          FAILED=0
+          record() {
+              printf '%s\t%s\t%s\n' "$1" "$2" "$3" >> "$FR/stages.tsv"
+              echo "[stage] $1 | $2 | $3"
+          }
+          ok() { record "$1" PASS "$2"; }
+          note() { record "$1" NOTE "$2"; }
+          notseen() { record "$1" NOT-SEEN "$2"; }
+          skip() { record "$1" SKIP "$2"; }
+          bad() { record "$1" FAIL "$2"; FAILED=1; }
+          # The PATH of this step without the folder the engine and tenawa are
+          # installed into: what a computer that has not been told about it has.
+          clean_path() {
+              printf '%s' "$PATH" | tr ':' '\n' | grep -vxF -e "$HOME/.local/bin" -e "$HOME/.local/bin/" | paste -sd: -
+          }
+          # tenawa, run as a person who has not put its folder on the PATH runs it.
+          tw() { env PATH="$(clean_path)" "$TENAWA" "$@"; }
+          engine_program() {
+              for n in hc herdr-core; do
+                  if [ -x "$ENGINE_DIR/$n" ]; then
+                      printf '%s' "$ENGINE_DIR/$n"
+                      return 0
+                  fi
+              done
+              return 1
+          }
+          # Every stage that needs tenawa starts here. The job is cut at 20 minutes
+          # (its own limit) and the steps have limits of their own that add up to
+          # more. The gate protects the last step (limit 2 minutes), not the
+          # stages: 1200 s - 120 s (that step) - 240 s (the longest gated step)
+          # = 840 s. A stage that would start later says so as a failure.
+          need_tenawa() {
+              if [ ! -x "$TENAWA" ]; then
+                  skip "$1" "tenawa is not installed (an earlier stage failed)"
+                  return 1
+              fi
+              used=$(( $(date +%s) - $(cat "$FR/t0" 2>/dev/null || date +%s) ))
+              if [ "$used" -gt 840 ]; then
+                  bad "$1" "not run: $used s have passed since the job began and the job is cut at 1200 s"
+                  return 1
+              fi
+          }
+          # The way the service started the engine, from the lines of its own log
+          # (on stdin): prints `install-folder`, `login-path` or `unknown`, a tab,
+          # and the one line it went by (the last that says the engine was started).
+          started_how() {
+              line="$(grep -F 'started the engine (engine_start is `self`)' | tail -n 1 | cut -c1-300 || true)"
+              case "$line" in
+                  '') printf 'unknown\t' ;;
+                  *'the login shell did not find'*) printf 'install-folder\t%s' "$line" ;;
+                  *) printf 'login-path\t%s' "$line" ;;
+              esac
+          }
+          # Milliseconds since 1970 (perl is on every runner; whole seconds if not).
+          now_ms() { perl -MTime::HiRes=time -e 'printf "%d\n", time() * 1000' 2>/dev/null || echo $(( $(date +%s) * 1000 )); }
+          # The state of one check of `tenawa doctor --json`, read from a file.
+          doctor_state() { jq -r --arg c "$2" '.checks[] | select(.check == $c) | .state' "$1" 2>/dev/null || true; }
+          LIB
+          . "$FR/lib.sh"
+          echo "== this computer"
+          uname -a
+          id
+          echo "runner: $RUNNER_OS $RUNNER_ARCH"
+          echo "HOME=$HOME"
+          echo "SHELL=${SHELL:-<unset>}"
+          if [ "$RUNNER_OS" = macOS ]; then sw_vers; else head -n 4 /etc/os-release; fi
+          echo "== PATH of this step, one folder per line"
+          printf '%s\n' "$PATH" | tr ':' '\n'
+          on_path=no
+          case ":$PATH:" in *":$HOME/.local/bin:"*) on_path=yes ;; esac
+          note computer "$RUNNER_OS $RUNNER_ARCH, $(uname -sr), SHELL=${SHELL:-unset}, ~/.local/bin on the PATH of the workflow: $on_path (tenawa is run with it taken out)"
+
+      - name: There is no engine on this computer
+        if: ${{ !cancelled() }}
+        run: |
+          . "$FR/lib.sh"
+          found=""
+          for p in hc herdr-core; do
+              w="$(command -v "$p" 2>/dev/null || true)"
+              if [ -n "$w" ]; then found="$found $w(on PATH)"; fi
+              for d in "$HOME/.local/bin" /usr/local/bin /opt/homebrew/bin /usr/bin /bin /snap/bin; do
+                  if [ -e "$d/$p" ]; then found="$found $d/$p"; fi
+              done
+          done
+          apps="$( { ls -d /Applications/Herdr*.app "$HOME"/Applications/Herdr*.app 2>/dev/null; find /usr/share/applications /usr/local/share/applications "$HOME/.local/share/applications" -iname 'herdr*' 2>/dev/null; } || true)"
+          echo "== what is in ~/.local/bin and ~/.config"
+          ls -la "$HOME/.local/bin" 2>&1 | head -n 30 || true
+          ls -la "$HOME/.config" 2>&1 | head -n 30 || true
+          echo "== tenawa's own places before anything"
+          for p in "$CONFIG_DIR" "$DATA_DIR" "$AUTOSTART_FILE" "$TENAWA"; do
+              if [ -e "$p" ]; then echo "EXISTS: $p"; found="$found $p"; else echo "absent: $p"; fi
+          done
+          if [ -z "$found" ] && [ -z "$apps" ]; then
+              ok no-engine-before "no hc or herdr-core on the PATH or in the usual folders, no Herdr app, no tenawa folder or registration"
+          else
+              bad no-engine-before "found:$found $apps"
+          fi
+          [ "$FAILED" = 0 ]
+
+      - uses: actions/checkout@v4
+        if: ${{ !cancelled() }}
+      - name: Rust toolchain (pinned in rust-toolchain.toml) and the target
+        if: ${{ !cancelled() }}
+        run: |
+          rustup show
+          rustup target add "$TARGET"
+      - uses: Swatinem/rust-cache@v2
+        if: ${{ !cancelled() }}
+        with:
+          key: first-run-${{ matrix.target }}
+      - name: C compiler for the static Linux build
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools
+
+      - name: The versions to expect
+        if: ${{ !cancelled() }}
+        timeout-minutes: 2
+        run: |
+          . "$FR/lib.sh"
+          if ! ws="$(cargo metadata --locked --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "tenawa") | .version')"; then
+              bad versions "could not read the workspace version"
+              exit 1
+          fi
+          # The tested engine version is read from its constant, without building
+          # anything (`cargo run -p xtask -- engine-version` prints the same value
+          # but compiles a debug tree first, minutes of a 20 minute job).
+          engine="$(sed -n 's/^pub const TESTED_VERSION: &str = "\([^"]*\)";$/\1/p' crates/tenawa-core/src/engine.rs)"
+          if [ "$(printf '%s\n' "$engine" | grep -c .)" != 1 ] || ! printf '%s\n' "$engine" | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' >/dev/null; then
+              bad versions "could not read the tested engine version from crates/tenawa-core/src/engine.rs (got '$engine')"
+              exit 1
+          fi
+          echo "WS_VERSION=$ws" >> "$GITHUB_ENV"
+          echo "ENGINE_VERSION=$engine" >> "$GITHUB_ENV"
+          note versions "tenawa $ws; the engine tenawa is tested with: $engine"
+
+      - name: Build for this computer
+        if: ${{ !cancelled() }}
+        timeout-minutes: 8
+        run: |
+          . "$FR/lib.sh"
+          if cargo build --release --locked --target "$TARGET" -p tenawa; then
+              ls -l "target/$TARGET/release/tenawa"
+              file "target/$TARGET/release/tenawa" || true
+              ok build "cargo build --release --locked --target $TARGET -p tenawa"
+          else
+              bad build "cargo build failed"
+              exit 1
+          fi
+
+      - name: Pack, install with the install script (default folder), and ask for the version
+        if: ${{ !cancelled() }}
+        run: |
+          . "$FR/lib.sh"
+          if [ ! -x "target/$TARGET/release/tenawa" ] || [ -z "${WS_VERSION:-}" ]; then
+              skip install "there is no build or no version (an earlier stage failed)"
+              exit 0
+          fi
+          if ! sh dist/pack.sh "$TARGET" "target/$TARGET/release/tenawa" "$FR/out"; then
+              bad install "dist/pack.sh failed"
+              exit 1
+          fi
+          mkdir -p "$FR/releases/download/v$WS_VERSION"
+          cp "$FR/out/"* "$FR/releases/download/v$WS_VERSION/"
+          # No --install-dir: the folder a first user gets, ~/.local/bin.
+          if ! sh dist/install.sh --base-url "file://$FR/releases" --version "$WS_VERSION"; then
+              bad install "dist/install.sh failed"
+              exit 1
+          fi
+          reported="$("$TENAWA" --version)"
+          echo "tenawa --version: $reported"
+          if [ "$reported" != "tenawa $WS_VERSION" ]; then
+              bad install "the installed program reports '$reported', not 'tenawa $WS_VERSION'"
+              exit 1
+          fi
+          ok install "installed by dist/install.sh into ~/.local/bin; reports '$reported'"
+
+      - name: The service manager of this computer
+        if: ${{ !cancelled() }}
+        run: |
+          . "$FR/lib.sh"
+          uid="$(id -u)"
+          if [ "$RUNNER_OS" = Linux ]; then
+              # What a person on a server does so that the user's service manager
+              # runs without a login: linger, and the two variables a login sets.
+              sudo loginctl enable-linger "$(id -un)" || echo "loginctl enable-linger: exit code $?"
+              i=0
+              while [ "$i" -lt 30 ] && [ ! -S "/run/user/$uid/bus" ]; do
+                  i=$((i + 1))
+                  sleep 1
+              done
+              ls -ld "/run/user/$uid" "/run/user/$uid/bus" 2>&1 || true
+              # The two variables are set only for what exists. Pointing them at a
+              # folder that is not there would give the hand-started service (the
+              # fallback for exactly this case) a runtime folder it cannot use.
+              if [ -d "/run/user/$uid" ]; then
+                  echo "XDG_RUNTIME_DIR=/run/user/$uid" >> "$GITHUB_ENV"
+                  export XDG_RUNTIME_DIR="/run/user/$uid"
+              else
+                  echo "/run/user/$uid does not exist: XDG_RUNTIME_DIR stays as it is (${XDG_RUNTIME_DIR:-unset})"
+              fi
+              if [ -S "/run/user/$uid/bus" ]; then
+                  echo "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$uid/bus" >> "$GITHUB_ENV"
+                  export DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus"
+              fi
+              systemctl --user is-system-running 2>&1 || true
+              if systemctl --user show-environment >/dev/null 2>&1; then
+                  ok service-manager "systemctl --user answers (is-system-running: $(systemctl --user is-system-running 2>&1 || true))"
+              else
+                  notseen service-manager "systemctl --user does not answer after enable-linger (waited $i s for /run/user/$uid/bus)"
+              fi
+          else
+              echo "uid $uid"
+              launchctl managername 2>&1 || true
+              launchctl print "gui/$uid" 2>&1 | head -n 8 || true
+              stat -f 'console owner: %Su' /dev/console 2>&1 || true
+              if launchctl print "gui/$uid" >/dev/null 2>&1; then
+                  ok service-manager "launchctl answers for gui/$uid"
+              else
+                  notseen service-manager "launchctl print gui/$uid does not answer"
+              fi
+          fi
+
+      - name: Setup, unattended (it has to fetch the engine)
+        if: ${{ !cancelled() }}
+        timeout-minutes: 4
+        run: |
+          . "$FR/lib.sh"
+          need_tenawa setup || exit 0
+          rc=0
+          tw setup --engine-start self --role main --capture off --start-mode ask --address none --language en </dev/null >"$FR/setup.out" 2>&1 || rc=$?
+          now_ms > "$FR/setup-returned-ms"
+          echo "----- the whole output of tenawa setup (exit code $rc)"
+          cat "$FR/setup.out"
+          echo "-----"
+          failed_steps="$(grep -c '^- .*: FAILED:' "$FR/setup.out" || true)"
+          auto_failed="$(grep -c '^- Auto-start: FAILED:' "$FR/setup.out" || true)"
+          registered=no
+          if [ -e "$AUTOSTART_FILE" ]; then registered=yes; fi
+          echo "$registered" > "$FR/registered_before"
+          echo "registration file after setup: $registered ($AUTOSTART_FILE)"
+          if grep -q 'is not on PATH' "$FR/setup.out"; then
+              note setup-says-path "setup says the engine folder is not on the PATH and to add it to the PATH of the login shell; it names no file"
+          else
+              note setup-says-path "setup did not say the engine folder is off the PATH"
+          fi
+          if [ "$rc" = 0 ]; then
+              ok setup "exit code 0"
+          elif [ "$rc" = 1 ] && [ "$failed_steps" = 1 ] && [ "$auto_failed" = 1 ]; then
+              ok setup "exit code 1, accepted: the auto-start step alone is marked FAILED"
+          else
+              bad setup "exit code $rc; steps marked FAILED: $failed_steps (auto-start: $auto_failed)"
+          fi
+          autoline="$(grep '^- Auto-start:' "$FR/setup.out" | head -n 1 | cut -c1-400 || true)"
+          if [ "$auto_failed" = 1 ]; then
+              notseen autostart "setup marks it FAILED: $autoline"
+          elif grep -q 'It is loaded' "$FR/setup.out"; then
+              ok autostart "setup reports the registration loaded: $autoline"
+          else
+              notseen autostart "setup did not report it loaded: $autoline"
+          fi
+
+          echo "== where setup put the engine"
+          ls -la "$ENGINE_DIR" 2>&1 | head -n 30 || true
+          ls -d /Applications/Herdr* "$HOME"/Applications/* 2>/dev/null || true
+          if ! prog="$(engine_program)"; then
+              bad engine-placed "no hc or herdr-core in $ENGINE_DIR after setup"
+          else
+              said="$("$prog" --version 2>&1 || true)"
+              echo "$prog --version: $said"
+              # shellcheck disable=SC2086
+              set -- $said
+              if [ "${1:-}" = hc ] && [ "${2:-}" = "${ENGINE_VERSION:-unset}" ]; then
+                  ok engine-placed "$ENGINE_DIR/$(basename "$prog") says '$said', the tested version"
+              else
+                  bad engine-placed "'$said' from $prog; expected 'hc ${ENGINE_VERSION:-unset}'"
+              fi
+          fi
+          [ "$FAILED" = 0 ]
+
+      - name: What a first user reads, nothing touched yet (doctor and status)
+        if: ${{ !cancelled() }}
+        timeout-minutes: 3
+        run: |
+          . "$FR/lib.sh"
+          need_tenawa first-look || exit 0
+          # The FIRST call of doctor is kept apart from everything after it: what it
+          # said, its exit code and how long after setup returned it ran (this step
+          # starts after the setup step ends, so the time includes that switch).
+          first_ms="$(now_ms)"
+          setup_ms="$(cat "$FR/setup-returned-ms" 2>/dev/null || true)"
+          since="?"
+          case "$setup_ms" in ''|*[!0-9]*) ;; *) since=$((first_ms - setup_ms)) ;; esac
+          echo "===== tenawa doctor, the first call, right after setup, nothing touched"
+          rc_first=0
+          tw doctor >"$FR/doctor-0.txt" 2>&1 || rc_first=$?
+          cat "$FR/doctor-0.txt"
+          echo "(exit code $rc_first, $since ms after the setup command returned)"
+          first_engine="$(grep -m 1 ' Engine ' "$FR/doctor-0.txt" | tr -s ' ' | cut -c1-120 || true)"
+          first_service="$(grep -m 1 ' Service ' "$FR/doctor-0.txt" | tr -s ' ' | cut -c1-120 || true)"
+          echo "===== tenawa status, right after setup, nothing touched"
+          rc=0
+          tw status >"$FR/status-0.txt" 2>&1 || rc=$?
+          cat "$FR/status-0.txt"
+          echo "(exit code $rc)"
+          tw doctor --json >"$FR/doctor-0.json" 2>/dev/null || true
+          e0="$(doctor_state "$FR/doctor-0.json" engine)"
+          s0="$(doctor_state "$FR/doctor-0.json" service)"
+          # Give the service its first tries (it starts the engine itself)
+          # before judging; still nothing is changed.
+          i=0
+          e1="$e0"
+          s1="$s0"
+          while [ "$i" -lt 6 ] && { [ "$e1" != ok ] || [ "$s1" != ok ]; }; do
+              sleep 5
+              i=$((i + 1))
+              tw doctor --json >"$FR/doctor-1.json" 2>/dev/null || true
+              e1="$(doctor_state "$FR/doctor-1.json" engine)"
+              s1="$(doctor_state "$FR/doctor-1.json" service)"
+          done
+          echo "$e1" >"$FR/e1"
+          echo "$s1" >"$FR/s1"
+          if [ "$i" -gt 0 ]; then
+              echo "===== tenawa doctor, after waiting $((i * 5)) s, still nothing touched"
+              tw doctor || true
+          fi
+          jq -r '.checks[] | select(.state != "ok") | "\(.check): \(.state): \(.text) | fix: \(.fix // "-")"' "$FR/doctor-0.json" 2>/dev/null | cut -c1-500 || true
+          # Three separate readings: the first doctor call (text), the json call a
+          # moment later (after the status call), and the state after waiting.
+          note first-look "first doctor call ($since ms after setup returned, exit code $rc_first): ${first_engine:-no Engine line}; ${first_service:-no Service line}. Then, after status, the json call: engine=${e0:-?}, service=${s0:-?}. After waiting $((i * 5)) s: engine=${e1:-?}, service=${s1:-?}"
+          # The verdict on a computer where nothing was touched after setup: the
+          # engine is up by itself. If it is not, that is a failure of this stage
+          # (the repair step after this one still runs, to see what else works,
+          # but it cannot turn this into a pass).
+          if [ "$e1" = ok ]; then
+              ok engine-untouched "the engine runs after setup with nothing touched: no start file edited, nothing restarted (waited $((i * 5)) s)"
+          elif [ "$s1" = ok ]; then
+              bad engine-untouched "the service runs but the engine does not after $((i * 5)) s, with nothing touched: engine=${e1:-?}. Last error: $(tw status 2>&1 | grep -m 1 'Last error' | cut -c1-400)"
+          else
+              notseen engine-untouched "no service was running after setup (service=${s1:-?}), so nothing tried to start the engine; see the autostart stage"
+          fi
+          # Which way it came up, read from the service's own log: the line the
+          # service writes when it started the engine. Only a note, whatever it says.
+          if [ "$e1" = ok ]; then
+              if [ "$RUNNER_OS" = macOS ]; then
+                  logtext="$(cat "$DATA_DIR/service.log" 2>/dev/null || true)"
+              else
+                  logtext="$(journalctl --user -u tenawa.service --no-pager -n 300 2>/dev/null || true)"
+              fi
+              how="$(printf '%s\n' "$logtext" | started_how)"
+              tab="$(printf '\t')"
+              way="${how%%"$tab"*}"
+              quoted="${how#*"$tab"}"
+              case "$way" in
+                  install-folder) note engine-started-how "the service started the engine from the install folder, because the login shell did not find hc: $quoted" ;;
+                  login-path) note engine-started-how "the service started the engine through the login shell's PATH: $quoted" ;;
+                  *) note engine-started-how "no line of the service log says how the engine was started (the log could not be read, or the engine was started by something else)" ;;
+              esac
+          fi
+
+      - name: Make the engine and the service run, the way a person would, only if needed
+        if: ${{ !cancelled() }}
+        timeout-minutes: 4
+        run: |
+          . "$FR/lib.sh"
+          need_tenawa repair || exit 0
+          e1="$(cat "$FR/e1" 2>/dev/null || true)"
+          s1="$(cat "$FR/s1" 2>/dev/null || true)"
+          uid="$(id -u)"
+          me="$(id -un)"
+          login_shell="${SHELL:-/bin/sh}"
+          if [ "$RUNNER_OS" = macOS ]; then
+              service_path=/usr/bin:/bin:/usr/sbin:/sbin
+          else
+              service_path=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+          fi
+          # A probe, not what the service saw: a login shell (`$SHELL -l -c`, the way
+          # the service starts the engine) started from a minimal PATH. The service
+          # itself gets the PATH of its service manager, which the unit does not
+          # record; the snapshot step before the uninstall prints what the manager has.
+          probe() {
+              env -i HOME="$HOME" USER="$me" LOGNAME="$me" SHELL="$login_shell" PATH="$service_path" LANG="${LANG:-C.UTF-8}" "$login_shell" -l -c 'command -v hc' </dev/null 2>&1 | tail -n 1 || true
+          }
+          found="$(probe)"
+          case "$found" in /*) has=yes ;; *) has=no ;; esac
+          echo "a login shell ($login_shell -l) started from the minimal PATH $service_path finds hc: $has ($found)"
+          if [ "$e1" = ok ]; then
+              # Nothing is changed when the engine runs without it: a start file is
+              # touched only for an engine that is not ok after the untouched wait.
+              note login-path "the engine was ok after the untouched wait, so no login start file was changed. The probe (a login shell started from the minimal PATH $service_path; not what the service saw) finds hc: $has ($found)"
+          elif [ "$has" = no ]; then
+              case "$(basename "$login_shell")" in
+                  zsh) start_file="${ZDOTDIR:-$HOME}/.zprofile" ;;
+                  bash)
+                      start_file=""
+                      for f in .bash_profile .bash_login .profile; do
+                          if [ -z "$start_file" ] && [ -f "$HOME/$f" ]; then start_file="$HOME/$f"; fi
+                      done
+                      if [ -z "$start_file" ]; then start_file="$HOME/.bash_profile"; fi
+                      ;;
+                  *) start_file="$HOME/.profile" ;;
+              esac
+              {
+                  printf '\n# the engine folder, as tenawa setup asked\n'
+                  printf 'export PATH="$HOME/.local/bin:$PATH"\n'
+              } >>"$start_file"
+              echo "added the engine folder to the PATH in: $start_file"
+              found="$(probe)"
+              case "$found" in /*) after=yes ;; *) after=no ;; esac
+              if [ "$after" = yes ]; then
+                  ok login-path "the engine was not ok after the untouched wait and the probe did not find hc; added a line to the login start file $start_file (way: start file of $(basename "$login_shell")); it now finds $found"
+              else
+                  bad login-path "added a line to $start_file but the login shell $login_shell -l still does not find hc ($found)"
+              fi
+          else
+              note login-path "the engine was not ok after the untouched wait although the probe (a login shell started from the minimal PATH) finds hc ($found): no start file was changed"
+          fi
+
+          if [ "$e1" = ok ] && [ "$s1" = ok ]; then
+              note service-way "engine and service were ok on their own: nothing restarted or started"
+          elif [ "$s1" = ok ]; then
+              ok autostart-running "doctor reports the service running although nobody started it (registration file after setup: $(cat "$FR/registered_before" 2>/dev/null || echo '?'))"
+              # A registered service is running and the engine is down: ask it to start over.
+              if [ "$RUNNER_OS" = macOS ]; then
+                  launchctl kickstart -k "gui/$uid/tenawa.service" 2>&1 || true
+              else
+                  systemctl --user restart tenawa.service 2>&1 || true
+              fi
+              note service-way "the registered service was restarted so that it tries the engine again"
+          else
+              # Not running: start `tenawa serve` in the foreground of a background shell.
+              # It inherits the environment of this workflow (the service manager would
+              # have given it only the few variables setup wrote down).
+              nohup env PATH="$(clean_path)" "$TENAWA" serve >"$FR/serve.log" 2>&1 &
+              echo "$!" >"$FR/serve.pid"
+              echo "started tenawa serve by hand, pid $(cat "$FR/serve.pid")"
+              notseen autostart-running "doctor said the service is not running after setup (registration file: $(cat "$FR/registered_before" 2>/dev/null || echo '?')); tenawa serve was started by hand and inherits the environment of the workflow"
+          fi
+
+          i=0
+          e=""
+          s=""
+          while [ "$i" -lt 24 ]; do
+              tw doctor --json >"$FR/doctor-2.json" 2>/dev/null || true
+              e="$(doctor_state "$FR/doctor-2.json" engine)"
+              s="$(doctor_state "$FR/doctor-2.json" service)"
+              if [ "$e" = ok ] && [ "$s" = ok ]; then break; fi
+              i=$((i + 1))
+              sleep 5
+          done
+          echo "===== tenawa doctor, after the repair (waited $((i * 5)) s)"
+          tw doctor || true
+          echo "===== tenawa status"
+          tw status || true
+          if [ "$e" = ok ] && [ "$s" = ok ]; then
+              ok doctor-ok "doctor reports engine ok and service ok$( [ -f "$FR/serve.pid" ] && echo ' (service started by hand)')"
+          else
+              bad doctor-ok "engine=${e:-?}, service=${s:-?} after $((i * 5)) s"
+          fi
+          [ "$FAILED" = 0 ]
+
+      - name: First use, a shell session, typed into and read
+        if: ${{ !cancelled() }}
+        timeout-minutes: 3
+        run: |
+          . "$FR/lib.sh"
+          need_tenawa first-use || exit 0
+          if ! out="$(tw open_terminal --name first-run 2>&1)"; then
+              echo "$out"
+              bad session-opened "open_terminal failed: $(printf '%s' "$out" | head -c 300)"
+              exit 1
+          fi
+          echo "$out"
+          ok session-opened "open_terminal --name first-run"
+          listed=0
+          i=0
+          while [ "$i" -lt 10 ]; do
+              if listing="$(tw ls 2>&1)" && printf '%s\n' "$listing" | grep -F first-run >/dev/null; then
+                  listed=1
+                  break
+              fi
+              i=$((i + 1))
+              sleep 1
+          done
+          echo "----- tenawa ls with the session open"
+          printf '%s\n' "${listing:-}"
+          if [ "$listed" = 1 ]; then
+              ok session-listed "first-run is in tenawa ls before it is ended"
+          else
+              bad session-listed "first-run is not in tenawa ls 10 s after open_terminal"
+          fi
+          # The text typed has no 42 in it: only a shell that ran it can print 42 alone on a line.
+          if ! tw say --id first-run --text 'echo $((6*7))'; then
+              bad screen-42 "say failed"
+          else
+              found=0
+              i=0
+              while [ "$i" -lt 30 ]; do
+                  tw look --id first-run >"$FR/look.json" 2>&1 || true
+                  screen="$(jq -r '.screen // empty' "$FR/look.json" 2>/dev/null || true)"
+                  if printf '%s\n' "$screen" | grep -x '42' >/dev/null; then
+                      found=1
+                      break
+                  fi
+                  i=$((i + 1))
+                  sleep 1
+              done
+              echo "----- the screen at the last look (bottom 15 lines)"
+              printf '%s\n' "$screen" | tail -n 15
+              echo "-----"
+              if [ "$found" = 1 ]; then
+                  ok screen-42 "a screen line is exactly 42 (looked $((i + 1)) time(s))"
+              else
+                  bad screen-42 "no screen line was exactly 42 in 30 looks"
+              fi
+          fi
+          rc=0
+          tw end_session --id first-run >"$FR/end.json" 2>&1 || rc=$?
+          cat "$FR/end.json"
+          gone=0
+          i=0
+          while [ "$i" -lt 15 ]; do
+              if listing="$(tw ls 2>&1)"; then
+                  if ! printf '%s\n' "$listing" | grep -F first-run >/dev/null; then
+                      gone=1
+                      break
+                  fi
+              else
+                  echo "tenawa ls failed: $listing"
+              fi
+              i=$((i + 1))
+              sleep 1
+          done
+          echo "----- tenawa ls"
+          printf '%s\n' "${listing:-}"
+          if [ "$rc" = 0 ] && [ "$gone" = 1 ]; then
+              ok session-ended "end_session exit code 0 and the session is not in tenawa ls"
+          else
+              bad session-ended "end_session exit code $rc; gone from tenawa ls: $gone"
+          fi
+          [ "$FAILED" = 0 ]
+
+      - name: What the service manager has of the service, before the uninstall removes it
+        if: ${{ !cancelled() }}
+        timeout-minutes: 1
+        run: |
+          set +e
+          . "$FR/lib.sh"
+          # Printed only: the registration text, the few properties the manager keeps
+          # of the unit, the head of the manager's own view, the tail of the service
+          # log. No settings or data file of tenawa is read. Nothing here can fail the run.
+          if [ -e "$AUTOSTART_FILE" ]; then
+              echo "--- the registration file $AUTOSTART_FILE"
+              cat "$AUTOSTART_FILE"
+          else
+              echo "no registration file at $AUTOSTART_FILE"
+          fi
+          if [ "$RUNNER_OS" = macOS ]; then
+              echo "--- launchctl print gui/$(id -u)/tenawa.service (head)"
+              launchctl print "gui/$(id -u)/tenawa.service" 2>&1 | head -n 60
+              echo "--- service.log (tail)"
+              tail -n 60 "$DATA_DIR/service.log" 2>&1
+          else
+              echo "--- systemctl --user show tenawa.service (five properties)"
+              systemctl --user show tenawa.service --no-pager --property=ExecStart,Environment,ActiveState,SubState,MainPID 2>&1
+              echo "--- the PATH of the user manager (systemctl --user show-environment)"
+              systemctl --user show-environment 2>&1 | grep '^PATH='
+              echo "--- journal of the service (tail)"
+              journalctl --user -u tenawa.service --no-pager -n 60 2>&1
+          fi
+          note service-snapshot "printed before the uninstall: the registration file, the manager's view of the service and the service log (see this step)"
+          exit 0
+
+      - name: Uninstall
+        if: ${{ !cancelled() }}
+        timeout-minutes: 2
+        run: |
+          . "$FR/lib.sh"
+          need_tenawa uninstall || exit 0
+          # A service started by hand is ended first: a running service makes the purge refuse.
+          if [ -f "$FR/serve.pid" ]; then
+              pid="$(cat "$FR/serve.pid")"
+              kill "$pid" 2>/dev/null || true
+              i=0
+              while kill -0 "$pid" 2>/dev/null && [ "$i" -lt 20 ]; do
+                  i=$((i + 1))
+                  sleep 1
+              done
+              if kill -0 "$pid" 2>/dev/null; then
+                  bad serve-stopped "the service started by hand (pid $pid) is still running after SIGTERM and 20 s"
+              else
+                  ok serve-stopped "the service started by hand ended"
+              fi
+              echo "----- end of the log of the service started by hand"
+              tail -n 20 "$FR/serve.log" || true
+          fi
+          rc=0
+          tw uninstall >"$FR/uninstall.out" 2>&1 || rc=$?
+          echo "----- the whole output of tenawa uninstall (exit code $rc)"
+          cat "$FR/uninstall.out"
+          echo "-----"
+          if [ "$rc" = 0 ]; then
+              ok uninstall "exit code 0"
+          else
+              bad uninstall "exit code $rc: $(head -n 3 "$FR/uninstall.out" | tr '\n' ' ' | cut -c1-300)"
+          fi
+
+          echo "== is the auto-start registration gone"
+          registered="$(cat "$FR/registered_before" 2>/dev/null || echo unknown)"
+          still=""
+          if [ -e "$AUTOSTART_FILE" ]; then still="$still file-exists"; fi
+          if [ "$RUNNER_OS" = macOS ]; then
+              if launchctl print "gui/$(id -u)/tenawa.service" 2>&1 | head -n 5; then :; fi
+              if launchctl print "gui/$(id -u)/tenawa.service" >/dev/null 2>&1; then still="$still launchd-lists-it"; fi
+          else
+              systemctl --user is-enabled tenawa.service 2>&1 || true
+              systemctl --user is-active tenawa.service 2>&1 || true
+              if systemctl --user is-enabled tenawa.service >/dev/null 2>&1; then still="$still enabled"; fi
+              if systemctl --user is-active --quiet tenawa.service >/dev/null 2>&1; then still="$still active"; fi
+          fi
+          if [ -n "$still" ]; then
+              bad autostart-gone "after uninstall:$still"
+          elif [ "$registered" = yes ]; then
+              ok autostart-gone "the registration file is gone and the service manager does not list it"
+          else
+              notseen autostart-gone "nothing was registered after setup (registration file existed: $registered), so there was nothing to take down; the file is absent and the manager does not list it"
+          fi
+          [ "$FAILED" = 0 ]
+
+      - name: Uninstall with --purge
+        if: ${{ !cancelled() }}
+        timeout-minutes: 2
+        run: |
+          . "$FR/lib.sh"
+          need_tenawa purge || exit 0
+          rc=0
+          tw uninstall --purge >"$FR/purge.out" 2>&1 || rc=$?
+          echo "----- the whole output of tenawa uninstall --purge (exit code $rc)"
+          cat "$FR/purge.out"
+          echo "-----"
+          if [ "$rc" = 0 ]; then
+              ok purge "exit code 0"
+          else
+              bad purge "exit code $rc: $(head -n 3 "$FR/purge.out" | tr '\n' ' ' | cut -c1-300)"
+          fi
+          left=""
+          for d in "$CONFIG_DIR" "$DATA_DIR"; do
+              if [ -e "$d" ]; then
+                  left="$left $d"
+                  echo "STILL THERE: $d (names and sizes)"
+                  find "$d" -exec ls -ld {} + 2>&1 | head -n 40 || true
+              fi
+          done
+          if [ -z "$left" ]; then
+              ok folders-gone "tenawa's config folder and data folder are both gone"
+          else
+              bad folders-gone "still there:$left"
+          fi
+          if prog="$(engine_program)"; then
+              said="$("$prog" --version 2>&1 || true)"
+              set -- $said
+              if [ "${2:-}" = "${ENGINE_VERSION:-unset}" ]; then
+                  ok engine-kept "the engine is still there and says '$said'"
+              else
+                  bad engine-kept "the engine program answers '$said'"
+              fi
+          else
+              bad engine-kept "the engine is gone from $ENGINE_DIR"
+          fi
+          if [ -e "$TENAWA" ]; then
+              note tenawa-file "the program file the install script put in place is still there (uninstall does not remove it; its undo line is rm)"
+          fi
+          [ "$FAILED" = 0 ]
+
+      - name: Diagnostics and the table of stages
+        if: ${{ always() }}
+        timeout-minutes: 2
+        run: |
+          set +e
+          if [ -z "${FR:-}" ] || [ ! -f "$FR/lib.sh" ]; then
+              echo "::error::the first step did not run; nothing to show"
+              exit 1
+          fi
+          . "$FR/lib.sh"
+          # A step that ended by its own time limit (or crashed) leaves no row: the
+          # stages that are always expected and have none are failures, listed here.
+          for expected in no-engine-before computer versions build install service-manager setup engine-placed first-look engine-untouched doctor-ok session-opened session-listed screen-42 session-ended uninstall autostart-gone purge folders-gone engine-kept; do
+              if ! cut -f1 "$FR/stages.tsv" | grep -x "$expected" >/dev/null; then
+                  record "$expected" FAIL "no row: the step ended before it recorded this stage (its time limit, or a crash) or an earlier stage stopped it"
+              fi
+          done
+          echo "===== table of stages"
+          column -t -s "$(printf '\t')" "$FR/stages.tsv" 2>/dev/null || cat "$FR/stages.tsv"
+          {
+              echo "### first run on $COMPUTER ($RUNNER_LABEL, target $TARGET)"
+              echo
+              echo "| stage | result | what was seen |"
+              echo "|---|---|---|"
+              while IFS="$(printf '\t')" read -r s r d; do
+                  echo "| $s | $r | $(printf '%s' "$d" | sed 's/|/\\|/g') |"
+              done <"$FR/stages.tsv"
+              echo
+              echo "PASS = seen working. NOT-SEEN = could not be seen on this computer (not a failure of the program). NOTE = something that was read. FAIL = a stage failed."
+          } >>"$GITHUB_STEP_SUMMARY"
+
+          echo "===== processes of tenawa and the engine"
+          ps -eo pid,etime,args 2>/dev/null | grep -E 'tenawa|herdr|[ /]hc ' | grep -v grep
+          echo "===== the registration"
+          if [ -e "$AUTOSTART_FILE" ]; then
+              echo "--- $AUTOSTART_FILE"
+              cat "$AUTOSTART_FILE"
+          else
+              echo "no registration file at $AUTOSTART_FILE"
+          fi
+          if [ "$RUNNER_OS" = macOS ]; then
+              launchctl print "gui/$(id -u)/tenawa.service" 2>&1 | head -n 60
+              echo "--- service.log (tail)"
+              tail -n 60 "$DATA_DIR/service.log" 2>&1
+          else
+              systemctl --user status tenawa.service --no-pager -l 2>&1 | head -n 40
+              journalctl --user -u tenawa.service --no-pager -n 80 2>&1
+          fi
+          if [ -f "$FR/serve.log" ]; then
+              echo "--- log of the service started by hand (tail)"
+              tail -n 60 "$FR/serve.log"
+          fi
+          echo "===== names and sizes of the folders (no content)"
+          for d in "$CONFIG_DIR" "$DATA_DIR" "$ENGINE_DIR"; do
+              echo "--- $d"
+              find "$d" -maxdepth 3 -exec ls -ld {} + 2>&1 | head -n 80
+          done
+          echo "--- ~/Applications and /Applications entries of Herdr"
+          ls -d /Applications/Herdr* "$HOME"/Applications/* 2>/dev/null
+
+          n="$(awk -F'\t' '$2 == "FAIL" { n++ } END { print n + 0 }' "$FR/stages.tsv")"
+          if [ "$n" != 0 ]; then
+              echo "::error::$n stage(s) failed; see the table above"
+              exit 1
+          fi
+
+  # The known problems of the dependencies. A report only, on one Linux
+  # computer, when asked for: it never fails the run because of what it finds.
+  advisories:
+    if: ${{ inputs.advisories }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: The audit tool
+        run: |
+          cd "$RUNNER_TEMP"
+          cargo install --locked cargo-audit
+      - name: Known problems of the dependencies (printed, not judged)
+        run: |
+          cargo audit --version
+          cargo audit || echo "cargo audit ended with exit code $? (findings are printed above; they do not fail this run)"

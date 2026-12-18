@@ -1,0 +1,88 @@
+# Built-in agent definition: Qwen Code (`qwen`).
+# Options were read from `qwen --help` (Qwen Code 0.22.0) on 2026-12-16.
+# On 2026-12-17 it was started for real through tenawa in an isolated lab (one
+# run on one Mac). The program has no login: its "sign-in" is a model entry in
+# its settings file. The model server of that entry never answered in the lab
+# (four timeouts; the screen showed a spinner for minutes and no error), so no
+# prompt got a model answer and nothing was spent: what the program does with
+# a prompt after the first turn is NOT seen.
+#
+# What differs by version (the program updates itself):
+# - 0.22.0 (the version installed in the lab copy; its first start only): the
+#   status stays `unknown` while it works; it started in its own "Auto mode"
+#   ("An LLM classifier evaluates each tool call: safe actions auto-approve,
+#   risky ones are blocked"), shown on the screen and in the footer; its help
+#   has no option that sets the permission mode.
+# - 0.30.3 (which the program installed into the lab copy by itself within the
+#   first minute of that first start; every later start ran it): the program
+#   reports `idle`, `working` and `done` itself; its help has `-y, --yolo` and
+#   `--approval-mode plan|default|auto-edit|auto|yolo` and a positional
+#   one-shot `query`; no "Auto mode" banner showed at its start. `blocked`
+#   was not seen.
+# The format is described in `definitions/example.toml`.
+
+name = "qwen"
+
+# A node script (`#!/usr/bin/env node`), so the OS reports the interpreter
+# `node` and the script it runs says `qwen`. Seen on 2026-12-17 (0.22.0,
+# installed with npm): the launcher was `node <path>/qwen --prompt-interactive=...`
+# and below it ran two `node --expose-gc <install>/cli.js ...` processes, which
+# do not carry the name `qwen`; the row said `agent: qwen`, `program: node`
+# (recognised by the launcher). With the self-updated 0.30.3 the launcher was
+# the same and its child ran from the program's own `updates` folder.
+programs = ["qwen"]
+interpreters = ["node"]
+
+command = ["qwen"]
+
+# `-i, --prompt-interactive`: "Execute the provided prompt and continue in
+# interactive mode". The help shows no positional prompt, so the prompt is
+# attached to the option with `=`: it stays one argument whatever it starts
+# with, as for `agy` (`agy.toml`). That the `=` form is read so by this program
+# was NOT probed: it was not started, and the help shows no example of it. A
+# prompt that names one of its subcommands (`auth`, `channel`, `extensions`,
+# `hooks`, `mcp`, `review`, `serve`, `sessions`, `update`) is believed to stay
+# the value of the option, which is also not probed.
+# Read in the files of the installed program, not run: the argument parser these
+# programs ship strips a pair of quotes that wraps the whole value of an option,
+# so a prompt that is entirely inside one pair of quotes arrives without them.
+# Nothing is run because of it; the prompt only loses its outer quotes.
+# Seen on 2026-12-17 (0.22.0 and 0.30.3): the `=` form was accepted and the
+# prompt showed on the screen as the user's message with the working spinner
+# (`prompt_sent: true`). Answered: not seen (no model answer). 0.30.3 also has
+# a positional `query` (a one-shot, not interactive by default), so this
+# option stays the way to start an interactive session with a prompt.
+prompt_args = ["--prompt-interactive={prompt}"]
+
+# The help shows NO option that turns permission questions off (its options are
+# `--model`, `--fallback-model`, `--prompt`, `--prompt-interactive`,
+# `--safe-mode`, `--sandbox`, `--output-format`, `--continue`, `--resume`,
+# `--version`, `--help`; `--sandbox` is "Run in sandbox?", not an approval
+# mode), and none is guessed. So the list is empty: in the start mode `bypass`
+# tenawa adds nothing, the session starts as in `ask`, and the result says
+# `bypass: false`. What the program asks for is up to its own settings.
+# That sentence about the help is true of 0.22.0 only. 0.30.3 has `-y, --yolo`
+# and `--approval-mode`, and the list stays empty all the same, on purpose:
+# 1. One list serves every version the program may be, and it changes its own
+#    version between two starts (0.22.0 became 0.30.3 within a minute). 0.22.0
+#    has no `--yolo`; whether it would refuse an unknown option and so break
+#    every `start_session` with `bypass` was not tried, and a bypass option
+#    that a version in use rejects would do exactly that.
+# 2. What `--yolo` does was NOT seen. 0.30.3 accepted it when it came through
+#    `args` (the screen's input marker was `*` instead of `>`), but no model
+#    answered, so no permission question ever came, and `bypass: true` would
+#    claim a mode that was never seen to hold.
+# A caller that knows the version in use may pass `args: ["--yolo"]` itself.
+bypass_args = []
+
+# No option that would make the program report its status was found in its
+# help. It reports by itself in 0.30.3 (seen on 2026-12-17: `idle` at the
+# start, `working` with the spinner, `done` after a `say` of `/approval-mode`
+# had opened a selection dialog; the installed files were read to hold the sequence the engine reads,
+# but those files went with the lab, so the stored proof is the behaviour);
+# 0.22.0 does not (no file held it; the row stayed `unknown` while the spinner
+# ran). While it works the terminal title carries a half-circle symbol before
+# "Qwen - <folder>" (seen in 0.22.0 and 0.30.3; without it at 0.30.3's `idle`),
+# which is visible in the row's `title` while the 0.22.0 `state` is `unknown`;
+# nothing here reads a title.
+status_args = []

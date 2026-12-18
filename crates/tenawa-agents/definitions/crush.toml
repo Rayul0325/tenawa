@@ -1,0 +1,84 @@
+# Built-in agent definition: Crush (`crush`, Charm).
+# Options were read from `crush --help` and from the help of `crush run`,
+# `session`, `server`, `dirs`, `logs`, `plugin` and `login` (Crush v1.0.0) on
+# 2026-12-17, from the vendor's own release archive (GitHub release v1.0.0,
+# `crush_1.0.0_Darwin_arm64.tar.gz`, its SHA-256 equal to the line of the
+# release's `checksums.txt`) unpacked in a scratch folder, with an empty home
+# and the network denied. Only `--version`, `--help`, `<subcommand> --help` and
+# flags followed by `--version` were run.
+# On 2026-12-17 it was started for real through tenawa in an isolated lab
+# (1.0.0, one run per start mode, one Mac): the program under a sandbox with the
+# network denied, an empty home, signed out, no model call. Seen: argv `crush`
+# alone (`prompt_sent: false`, as defined); recognised as `agent: crush`,
+# `program: crush`; the screen "To start, let's choose a provider and model."
+# with a list of providers and models; and the state `idle` (from the second
+# second on, in the bypass start from the first), although no provider or model
+# exists: so `idle` here does not mean "ready for a prompt". The title was
+# "crush <folder>". Not seen: a prompt, any state but `idle`, whether it reports
+# its status itself.
+# The format is described in `definitions/example.toml`.
+#
+# Its licence: the release archive's `LICENSE.md` is the Functional Source
+# License 1.1 with an MIT future license (FSL-1.1-MIT): any purpose except a
+# competing use is permitted, and each version becomes MIT two years after it
+# was released. That is not an open-source licence as the term is usually
+# meant, and it is not a licence of tenawa: tenawa starts the program that a
+# person installed and ships none of it.
+
+name = "crush"
+
+# A native Go executable: the OS reports the name `crush`. By its help a client
+# can spawn a server of its own on demand ("a server a client spawns on demand
+# ... reaps itself ... when idle"; `crush server`), so a second process may be
+# there; its name would be `crush` too. Seen on 2026-12-17: one process, `crush`.
+# Recognition goes by the file name and nothing else, so another program that is also called
+# `crush` would be recognised as this agent.
+programs = ["crush"]
+
+# `crush [command] [--flags]`, with the example "# Run in interactive mode:
+# crush". No option is needed for the interactive terminal interface.
+command = ["crush"]
+
+# No prompt is put on the command line. The only command that takes a prompt
+# is `crush run [prompt...]`, "Run a single prompt in non-interactive mode and
+# exit", a different command that cannot be the start of a session that stays.
+# On the interactive command line a first argument that is no command is not
+# a prompt: the program answered "Unknown command ... for crush" to one (seen
+# once, with the arguments joined into one by mistake: a word the program does
+# not know is refused). So the agent is started as `crush`, without the prompt
+# (`prompt_sent: false`), and the caller sends the prompt with `say`.
+# (No prompt is on the command line, so no list of its commands is needed; `man`,
+# `schema`, `auth` (an alias of `login`) and `plugins` (an alias of `plugin`) answer
+# `crush <name> --help` but are not in its help, found on 2026-12-17 by trying 110
+# plausible names (the first pass missed the two aliases); other hidden commands are NOT ruled out.)
+prompt_args = []
+
+# `-y, --yolo`: "Skip permission prompts: -y to stop being asked and block
+# dangerous commands, -yy to allow them too". It counts its occurrences (`--yolo=true`
+# is refused: "strconv.ParseInt", seen), so one `--yolo` is `-y`: no questions, and
+# dangerous commands stay blocked. `-yy` ("sysadmin mode") is NOT used.
+# `--normal` ("Ask before running commands that need permission, overriding a
+# yolo or sysadmin default_mode") is not added to the start mode `ask`: whether
+# the program asks then is its own setting (`default_mode`), as for every agent,
+# and `--normal` is not put in `command` because the help does not say that the
+# default is to ask. Seen: `--yolo --normal --version` is accepted; which of
+# the two wins when both are given was not seen.
+# Seen on 2026-12-17 (1.0.0): `crush --yolo` was accepted and the program started
+# as without it; what it does to a permission question was NOT seen (no model).
+bypass_args = ["--yolo"]
+
+# No option that makes the program report its status was found in its help.
+# Seen on 2026-12-17 (1.0.0, signed out): `idle` (see the top of this file) and
+# nothing else.
+status_args = []
+
+# `[history]` and `limits` are left out: `crush session` and `crush logs` read
+# its own store (a data folder named by `crush dirs`, `--data-dir`); the format
+# is not named in the help, and no way to read limits was found.
+#
+# What a person who starts it should know (from the help, not seen): it needs a
+# provider (`crush login` for `hyper`, `copilot`, `openai`, `grok`, or a key in
+# its config) before there is a model; `crush plugin install` runs scripts from
+# GitHub repositories, and its first start may ask about them; a client may
+# start a background server of its own; and the `update-providers` command
+# fetches a provider list from the network.

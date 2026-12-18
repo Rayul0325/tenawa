@@ -1,0 +1,103 @@
+# Built-in agent definition: pi, the pi coding agent (`pi`).
+# Options were read from `pi --help` and from the help of `pi auth`, `mcp`,
+# `update`, `list`, `config` and `install` (pi 1.10.0) on 2026-12-17, from the
+# npm package `@earendil-works/pi-coding-agent` (the older `@mariozechner`
+# package is deprecated and was not used) installed with `--ignore-scripts` into
+# a scratch folder (the package has no install script), with an empty home and
+# the network denied while it ran. Node 22.23 on this computer meets the
+# package's `>=22.19.0`. Only `--version`, `--help`, `<subcommand> --help` and
+# flags followed by `--version` were run. Licence: MIT.
+# On 2026-12-17 it was started for real through tenawa in an isolated lab
+# (1.10.0, one run per start mode, one Mac): the program under a sandbox with the
+# network denied, an empty home, signed out, no model call. Seen: argv `pi
+# <prompt>` (`prompt_sent: true`; a held prompt of one word was not put on the
+# command line); the OS process title shows `pi` with no arguments; the row said
+# `agent: pi`, `program: node`, title "π - <folder>"; at its start it tried to
+# download two programs, `fd` and `ripgrep` ("fd not found. Downloading...",
+# "ripgrep not found. Downloading...", then "Failed to download ... getaddrinfo
+# ENOTFOUND github.com", as the network was denied); "No models available. Use
+# /login ..."; and after the prompt was given, "Error: No API key found for the
+# selected model." So the prompt was taken in (by the program, not answered).
+# The state was `idle` from the first second although it has no provider or
+# model: `idle` here does not mean "ready for a prompt". Not seen: any state but
+# `idle`, a model answer.
+# The format is described in `definitions/example.toml`.
+#
+# READ THIS FIRST: pi does not ask before a tool call, in any mode. Its own
+# `docs/security.md` (in the package) begins "Pi can read, change, and execute
+# files with the permissions of the account that started it, and it does not ask
+# for approval before every tool call." Its help has no option that turns such
+# questions on or off: `--approve` is about "project-local files" (project
+# trust), not about tools, and `--tools`, `--exclude-tools` and `--no-tools`
+# change which tools exist. So a session of this agent has the permissions of its
+# user whatever the start mode says, and `bypass: false` in the result of
+# `start_session` does NOT mean that the agent will ask.
+
+name = "pi"
+
+# A node script: the package's `bin` is `pi` -> `dist/bundle/cli.js`
+# (`#!/usr/bin/env node`), so what runs is `node` and the script says `pi` when
+# started through the link npm makes. `cli.js`, the real file name, is not
+# listed: it is far too common. Seen on 2026-12-17: the row said `program:
+# node` (the process shows as `pi`); the native form was not seen. A native build of the program also exists (the package's
+# `build:binary` makes a file `pi`); a program called `pi` is recognised by its
+# name either way.
+#
+# A KNOWN LIMIT of the format, as for `cn`: recognition compares file names, the
+# name has two letters and is common, and a definition cannot ask for the
+# interpreter, so any running program that is itself called `pi` is taken for
+# this agent whoever made it. A `pi` script of another interpreter, and `node`
+# running another script, are not (`tests/recognize.rs` pins both and pins the
+# limit).
+programs = ["pi"]
+interpreters = ["node"]
+
+# `pi [options] [--] [@files...] [messages...]`; "Interactive mode".
+command = ["pi"]
+
+# The help's example: `pi "List all .ts files in src/"` is "Interactive mode with
+# initial prompt"; `-p, --print` is the non-interactive one. The prompt is the
+# last argument. Its help documents `--` ("End option parsing; treat remaining
+# arguments as messages/files") but its example for it is with `-p`, and what `--`
+# does to a first word that names one of its commands was not probed, so `--` is
+# not used. The program reads a first word that names one of its commands as that
+# command (assumed, not probed: `pi update` with no target "updates pi only", so a
+# prompt that is the word `update` could update the program itself), so only a
+# prompt of several words whose first word is no command name and does not start
+# with `-` is handed over, and any other is sent with `say` once the agent is
+# ready (the rule of `claude` and `devin`).
+#
+# A KNOWN GAP the format cannot close, as for `auggie`: a message may be preceded
+# by `@files` ("pi @prompt.md @image.png ..."), also after `--`, so a prompt whose
+# first character is `@` could be read as a file reference. `prompt_at_start`
+# holds back only a first word that starts with `-` or names a command.
+prompt_args = ["{prompt}"]
+prompt_at_start = "several_words"
+# The main function of the bundled program (`dist/bundle/chunks`) dispatches on exactly
+# these first words (auth, install/remove/uninstall/update/list, config, mcp) and then
+# reads the rest as options and messages: no hidden command was found there.
+subcommands = ["install", "remove", "uninstall", "update", "list", "config", "auth", "mcp", "help"]
+
+# No option for the start mode `bypass`: see the top. The start mode `ask` adds
+# nothing, and could not make the program ask.
+bypass_args = []
+
+# No option that makes the program report its status was found in its help.
+# Seen on 2026-12-17 (1.10.0, signed out): `idle` (see the top of this file) and
+# nothing else.
+status_args = []
+
+# `[history]` and `limits` are left out: it keeps sessions of its own (`--session`,
+# `--session-dir`, "~/.pi/agent/sessions" by its own example) and the help names
+# no format.
+#
+# What a person who starts it should know (from the help and the package's
+# docs, not seen): it needs `pi auth login <provider>` or a provider key in the
+# environment before there is a model (without one it printed "No models
+# available" even for `--help`); even `--help` and `--version` write
+# `~/.pi/agent/auth.json` and `models-store.json`; a folder with `.pi/` resources
+# asks for a project-trust decision before they load (`--approve` answers it for
+# one run and is not added); `pi update` with no target updates pi itself, and
+# `pi install` and `pi update` change what is installed; and "pi mcp" and the
+# built-in MCP support connect to the servers its config lists (`--no-mcp` turns
+# that off).

@@ -1,0 +1,121 @@
+name: release-build
+
+# Builds the tenawa program for macOS and Linux, packs each build as an
+# archive with its checksum, and keeps the results as artifacts of this run.
+#
+# That is all it does. It creates no release and no tag, and uploads to no
+# registry and no tap: those are the owner's steps, by hand. A test
+# (xtask/tests/dist.rs) fails if a trigger other than the button, or a
+# command that sends something out, is added here.
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version to build, without a leading v. Must equal the workspace version."
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # macOS: both builds on the Apple silicon runner; the Intel one is
+          # cross-built there and cannot be started on it.
+          - target: aarch64-apple-darwin
+            os: macos-latest
+            runs_here: true
+          - target: x86_64-apple-darwin
+            os: macos-latest
+            runs_here: false
+          # Linux: static (musl) builds, each on a runner of its own processor,
+          # so one archive runs on any distribution.
+          - target: x86_64-unknown-linux-musl
+            os: ubuntu-latest
+            runs_here: true
+          - target: aarch64-unknown-linux-musl
+            os: ubuntu-24.04-arm
+            runs_here: true
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    env:
+      TARGET: ${{ matrix.target }}
+      VERSION: ${{ inputs.version }}
+      # The C parts (the `ring` package) of the static Linux builds.
+      CC_x86_64_unknown_linux_musl: musl-gcc
+      CC_aarch64_unknown_linux_musl: musl-gcc
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust toolchain (pinned in rust-toolchain.toml) and the target
+        run: |
+          rustup show
+          rustup target add "$TARGET"
+      - name: The requested version is the workspace version
+        run: |
+          actual="$(cargo metadata --locked --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "tenawa") | .version')"
+          if [ "$VERSION" != "$actual" ]; then
+            echo "::error::asked to build $VERSION, but the workspace is at $actual"
+            exit 1
+          fi
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+      - name: C compiler for the static Linux build
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools
+      - name: Build
+        run: cargo build --release --locked --target "$TARGET" -p tenawa
+      - name: What was built
+        run: |
+          ls -l "target/$TARGET/release/tenawa"
+          file "target/$TARGET/release/tenawa"
+      - name: Pack
+        run: sh dist/pack.sh "$TARGET" "target/$TARGET/release/tenawa" out
+      - name: The install script installs this archive and the program reports the version
+        if: matrix.runs_here
+        run: |
+          mkdir -p "$RUNNER_TEMP/releases/download/v$VERSION"
+          cp out/* "$RUNNER_TEMP/releases/download/v$VERSION/"
+          sh dist/install.sh --base-url "file://$RUNNER_TEMP/releases" --version "$VERSION" --install-dir "$RUNNER_TEMP/programs"
+          reported="$("$RUNNER_TEMP/programs/tenawa" --version)"
+          if [ "$reported" != "tenawa $VERSION" ]; then
+            echo "::error::the built program reports '$reported', not 'tenawa $VERSION'"
+            exit 1
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: build-${{ matrix.target }}
+          path: out/
+          if-no-files-found: error
+          retention-days: 14
+
+  # One artifact with everything a release needs: the four archives, their
+  # checksum files and the combined SHA256SUMS.
+  collect:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: build-*
+          path: out
+          merge-multiple: true
+      - name: Check every archive against its checksum and list them together
+        run: |
+          sh dist/checksums.sh out
+          cat out/SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tenawa-${{ inputs.version }}
+          path: out/
+          if-no-files-found: error
+          retention-days: 14

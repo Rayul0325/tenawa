@@ -1,0 +1,24 @@
+# Built-in agent definition: Antigravity CLI (`agy`).
+# Options were read from `agy --help` (Antigravity CLI 1.5.16).
+# The format is described in `definitions/example.toml`.
+
+name = "agy"
+
+# A native program: the OS reports the name `agy`.
+programs = ["agy"]
+
+command = ["agy"]
+
+# `--prompt-interactive`: "Run an initial prompt interactively and continue the
+# session". There is no positional prompt. The value is attached with `=`, so a
+# prompt that starts with `-` or names a subcommand stays the value of this
+# option (`agy --prompt-interactive=changelog --help` prints the help of `agy`,
+# not of `agy changelog`; seen with 1.5.16).
+prompt_args = ["--prompt-interactive={prompt}"]
+
+# "Auto-approve all tool permission requests without prompting".
+bypass_args = ["--dangerously-skip-permissions"]
+
+# The CLI asks the terminal by itself and reports its status (its release
+# notes, 1.4.0: "terminal status reporting over OSC 7501"): nothing to add.
+status_args = []

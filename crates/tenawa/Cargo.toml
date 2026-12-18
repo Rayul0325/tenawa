@@ -1,0 +1,66 @@
+[package]
+name = "tenawa"
+description = "See and steer the terminals and agent sessions on your computers over MCP and the command line"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories = ["command-line-utilities", "development-tools"]
+exclude.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+base64 = "0.23.1"
+bytes = "1.12.1"
+clap = { version = "4.6.8", features = ["string"] }
+form_urlencoded = "1.2.2"
+getrandom = "0.4.3"
+http = "1.5.0"
+http-body-util = "0.1.5"
+hyper = { version = "1.12.0", features = ["http1", "server"] }
+hyper-util = { version = "0.1.21", features = ["tokio"] }
+rmcp = { version = "3.10.0", default-features = false, features = ["server", "transport-io", "transport-streamable-http-server"] }
+serde_json = "1.0.154"
+sha2 = "0.11.1"
+tenawa-agents = { version = "0.1.0", path = "../tenawa-agents" }
+tenawa-alerts = { version = "0.1.0", path = "../tenawa-alerts" }
+tenawa-capture = { version = "0.1.0", path = "../tenawa-capture" }
+tenawa-core = { version = "0.1.0", path = "../tenawa-core" }
+tenawa-engine = { version = "0.1.0", path = "../tenawa-engine" }
+tenawa-link = { version = "0.1.0", path = "../tenawa-link" }
+tenawa-session = { version = "0.1.0", path = "../tenawa-session" }
+tenawa-setup = { version = "0.1.0", path = "../tenawa-setup" }
+tenawa-store = { version = "0.1.0", path = "../tenawa-store" }
+tenawa-tools = { version = "0.1.0", path = "../tenawa-tools" }
+thiserror = "2.0.21"
+tokio = { version = "1.54.1", features = ["full"] }
+
+[[bin]]
+name = "tenawa"
+path = "src/main.rs"
+
+# Windows only: the integrity level of the process (`tenawa-win`, decision 0104), and the flags with
+# which the client opens the service's pipe (`windows-sys`, the version the other crates use).
+[target.'cfg(windows)'.dependencies]
+tenawa-win = { version = "0.1.0", path = "../tenawa-win" }
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
+
+# The tests that make a pipe of their own with a security descriptor of their own.
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization"] }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1.6", features = ["fs", "process", "system"] }
+
+[dev-dependencies]
+filedescriptor = "0.8"
+portable-pty = "0.9.0"
+tenawa-testkit = { path = "../tenawa-testkit" }
+tokio = { version = "1.54.1", features = ["full", "test-util"] }
+toml = "1.2.1"

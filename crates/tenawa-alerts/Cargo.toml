@@ -1,0 +1,33 @@
+[package]
+name = "tenawa-alerts"
+description = "tenawa alerts: outgoing notifications about watched sessions"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+exclude.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls-no-provider"] }
+rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-platform-verifier = "0.7.1"
+serde_json = "1.0.154"
+tenawa-core = { version = "0.1.0", path = "../tenawa-core" }
+tenawa-engine = { version = "0.1.0", path = "../tenawa-engine" }
+tenawa-session = { version = "0.1.0", path = "../tenawa-session" }
+tenawa-store = { version = "0.1.0", path = "../tenawa-store" }
+tenawa-tools = { version = "0.1.0", path = "../tenawa-tools" }
+tokio = { version = "1.54.1", features = ["full"] }
+
+[dev-dependencies]
+tenawa-agents = { path = "../tenawa-agents" }
+tenawa-testkit = { path = "../tenawa-testkit" }
+tokio = { version = "1.54.1", features = ["full", "test-util"] }

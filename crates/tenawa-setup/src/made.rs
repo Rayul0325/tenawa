@@ -1,0 +1,576 @@
+//! What setup itself did, remembered so that taking it away again removes
+//! exactly that.
+//!
+//! A file in tenawa's data folder ([`RECORD_FILE`]) holds one entry per
+//! line, a word and its values separated by tabs:
+//!
+//! | Entry | Means |
+//! |---|---|
+//! | `made <path>` | a start-up file or a folder setup created because it was not there |
+//! | `line <path>` | a start-up file setup put the capture line into |
+//! | `engine-start picked <value>` or `engine-start chosen` | the `engine_start` setup picked from whether the Herdr app is there, or that it was given as an option |
+//! | `funnel <port> <path>` | the Tailscale funnel setup itself turned on: its HTTPS port and path |
+//! | `funnel-to <port> <path> <local port>` | where that funnel forwards to: the local port it was turned on for. It carries the HTTPS port and the path too, and it must directly follow the `funnel` line to belong to it: an earlier binary (read in its code, not run) forgets only the `funnel` line and writes a new one at the end, so a line it leaves behind never directly follows a `funnel` line it wrote, and is read as no local port. An earlier binary leaves the line alone |
+//! | `tunnel <address>` | the Cloudflare tunnel's auto-start entry setup itself wrote, and the address it is for |
+//! | `address none` | "no outside address" was the answer given to setup, and none was made since |
+//! | `loaded service` or `loaded tunnel` | that auto-start entry was loaded (or enabled) by setup, and has not been unloaded since |
+//! | `linger turned-on` | lingering of the person's account was seen off before setup registered the service and on after it waited for it (Linux): setup never turns it on; the engine's own guide says that the engine does. Uninstall says that it stays on and how to turn it off; nothing ever deletes or reverses it. A record without this line (every earlier record) reads as "not seen" |
+//!
+//! - When the capture line or an auto-start entry is taken away, a
+//!   start-up file that is empty now, or a folder that is empty now, is
+//!   deleted **only when it is `made`**. One that was there before stays,
+//!   empty as it may be (an empty `.zshrc` somebody made on purpose, an
+//!   empty `~/Library/LaunchAgents`, an empty `~/.config`).
+//! - Switching capture off looks at every `line` file as well as at the
+//!   files the environment names now, so a `ZDOTDIR` or `XDG_CONFIG_HOME`
+//!   that changed in between does not leave a line behind.
+//! - Only a `funnel` is ever turned off again, exactly that one; a funnel
+//!   that was there before setup is the person's. It is recognised by the
+//!   place it was turned on at (HTTPS port and path) **and** the local port
+//!   it forwards to (`funnel-to`), whatever `[remote] port` says now. A
+//!   record of an earlier version has no local port: a funnel on at that
+//!   place that forwards anywhere but to the present port is then of nobody
+//!   known, and it is left on, with the record ([`RecordedFunnel`]).
+//! - A `funnel` and a `tunnel` are written down the moment setup turns them
+//!   on, before the address is kept in the settings: when that later step
+//!   fails, the record is what lets a later run, or uninstall, turn them
+//!   off again.
+//!
+//! - `loaded` is what tenawa knows about an auto-start entry when the
+//!   service manager cannot be asked. It decides on Linux only, and never
+//!   alone: a unit that setup did not enable (no `loaded` line: not since
+//!   the entry was last taken away) **and** that nothing enables now (no
+//!   link to it in a `*.wants` or `*.requires` folder of the user unit
+//!   folder) has its file deleted; one that setup enabled stays until
+//!   systemd can be told. On macOS an agent file is a standing order that
+//!   launchd loads at the next login, whatever the record says: with
+//!   nobody to ask it always stays. See [`crate::autostart`].
+//!
+//! The record is read, changed and written while a lock is held (a lock
+//! file next to it, [`RECORD_LOCK`]), and written in one step: two commands
+//! at the same time do not lose each other's entries, and what is in the
+//! record is what `uninstall` undoes.
+//!
+//! A path is remembered by its full path, as text; a path that cannot be
+//! one line (it is not text, or holds a line break) is never remembered,
+//! and so never deleted. When the file is lost (the data folder was deleted
+//! by hand), nothing is deleted on its account: an emptied file and an
+//! empty folder stay, and a funnel is left on.
+//!
+//! **A record that cannot be read is not an empty record.** Only a file
+//! that is not there is empty. A file that is there and cannot be read (a
+//! permission, a folder in its place, bytes that are not text) is
+//! [`Unreadable`]: [`update`] writes nothing then (it would replace
+//! everything that is remembered), and every place that would delete, turn
+//! off or forget something because "the record does not say so" leaves it
+//! and reports the failure instead. A reader that decides returns a
+//! `Result`; one that only helps to say something ([`engine_start_picked`],
+//! [`no_address_chosen`], [`made_paths`]) reads an unreadable record as
+//! "no" and says nothing more.
+
+use crate::files::{private_dirs, private_file_options, write_atomic};
+use crate::place::Place;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use tenawa_core::EngineStart;
+
+/// The record, inside tenawa's data folder.
+pub const RECORD_FILE: &str = "setup-made";
+/// The file next to it whose lock is held while the record is changed.
+pub const RECORD_LOCK: &str = "setup-made.lock";
+
+const MADE: &str = "made";
+const LINE: &str = "line";
+const ENGINE_START: &str = "engine-start";
+const FUNNEL: &str = "funnel";
+const FUNNEL_TO: &str = "funnel-to";
+const TUNNEL: &str = "tunnel";
+const ADDRESS: &str = "address";
+const NONE: &str = "none";
+const LOADED: &str = "loaded";
+const LINGER: &str = "linger";
+const TURNED_ON: &str = "turned-on";
+const PICKED: &str = "picked";
+const CHOSEN: &str = "chosen";
+
+fn record(place: &Place<'_>) -> PathBuf {
+    place.dirs.data.join(RECORD_FILE)
+}
+
+/// The setup record is there but cannot be read. It is not an empty record:
+/// nothing is written to it, and nothing is deleted, turned off or forgotten
+/// on its account.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("the setup record (`setup-made` in tenawa's data folder) cannot be read: {0}")]
+pub struct Unreadable(UnreadableWhy);
+
+/// Why a record that is there cannot be read.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum UnreadableWhy {
+    /// The file holds bytes that are no text (UTF-8).
+    #[error("its bytes are not text")]
+    NotText,
+    /// The system would not give it, in its own words.
+    #[error("{0}")]
+    System(String),
+}
+
+impl Unreadable {
+    /// An unreadable record for this reason of the system (what a reader
+    /// found; also what a test of the sentences that say it needs).
+    pub fn because(why: impl Into<String>) -> Unreadable {
+        Unreadable(UnreadableWhy::System(why.into()))
+    }
+
+    /// An unreadable record for this kind of reason.
+    pub fn of(why: UnreadableWhy) -> Unreadable {
+        Unreadable(why)
+    }
+
+    /// Why: the kind of reason, so that each language says it in its own words.
+    pub fn why(&self) -> &UnreadableWhy {
+        &self.0
+    }
+}
+
+impl From<Unreadable> for io::Error {
+    fn from(unreadable: Unreadable) -> io::Error {
+        io::Error::new(io::ErrorKind::InvalidData, unreadable)
+    }
+}
+
+/// The entries, as (word, values). A record that is not there has none; one
+/// that is there and cannot be read (or is not text) is [`Unreadable`].
+fn read(place: &Place<'_>) -> Result<Vec<(String, String)>, Unreadable> {
+    let bytes = match fs::read(record(place)) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(Unreadable(UnreadableWhy::System(error.to_string()))),
+    };
+    let text = String::from_utf8(bytes).map_err(|_| Unreadable(UnreadableWhy::NotText))?;
+    Ok(text
+        .lines()
+        .filter_map(|line| line.split_once('\t'))
+        .map(|(word, values)| (word.to_string(), values.to_string()))
+        .collect())
+}
+
+/// Whether the record can be read: it is there and readable, or not there.
+pub fn check(place: &Place<'_>) -> Result<(), Unreadable> {
+    read(place).map(|_| ())
+}
+
+/// [`check`] for a command that is about to write start-up files and then
+/// remember them: a record that is there as a file and cannot be read stops
+/// it before it writes anything. Something that is no file at all in the
+/// record's place (a folder) is a record that cannot be *written*: that is
+/// left to the write, which fails and is taken back the way it always did.
+pub fn check_before_writing(place: &Place<'_>) -> Result<(), Unreadable> {
+    match fs::metadata(record(place)) {
+        Ok(meta) if meta.is_dir() => Ok(()),
+        _ => check(place),
+    }
+}
+
+/// The entries to change: the one place where [`update`] refuses to go on
+/// over a record that cannot be read (the error is kept as `InvalidData`).
+fn read_to_change(place: &Place<'_>) -> io::Result<Vec<(String, String)>> {
+    Ok(read(place)?)
+}
+
+fn write(place: &Place<'_>, entries: &[(String, String)]) -> io::Result<()> {
+    let file = record(place);
+    if entries.is_empty() {
+        return match fs::remove_file(&file) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+            _ => Ok(()),
+        };
+    }
+    let text: String = entries.iter().map(|(word, values)| format!("{word}\t{values}\n")).collect();
+    write_atomic(&file, text.as_bytes(), 0o600)
+}
+
+/// `folder` and the folders above it that are not there, nearest first.
+pub(crate) fn missing_folders(folder: &Path) -> Vec<PathBuf> {
+    let mut missing = Vec::new();
+    let mut at = Some(folder);
+    while let Some(here) = at.filter(|here| fs::symlink_metadata(here).is_err()) {
+        missing.push(here.to_path_buf());
+        at = here.parent();
+    }
+    missing
+}
+
+/// Change the entries with `change`; written only when they changed, and
+/// never over a record that cannot be read ([`Unreadable`], as an
+/// `io::Error` of kind `InvalidData`).
+///
+/// The record is read again, changed and written while its lock is held:
+/// another command that changes it at the same time waits, and neither
+/// loses what the other wrote. (`change` is looked at once without the
+/// lock first: a change that changes nothing creates nothing, not even the
+/// data folder.)
+fn update(place: &Place<'_>, change: impl Fn(&mut Vec<(String, String)>)) -> io::Result<()> {
+    let before = read_to_change(place)?;
+    let mut entries = before.clone();
+    change(&mut entries);
+    if entries == before {
+        return Ok(());
+    }
+    // The data folder, and what was missing above it, made for the record
+    // are setup's too.
+    let missing = missing_folders(&place.dirs.data);
+    if !missing.is_empty() {
+        if let Some(above) = place.dirs.data.parent() {
+            fs::create_dir_all(above)?;
+        }
+        match private_dirs(false)?.create(&place.dirs.data) {
+            // Another command made it just now.
+            Err(error) if error.kind() != io::ErrorKind::AlreadyExists => return Err(error),
+            _ => {}
+        }
+    }
+    let lock = private_file_options()?
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(place.dirs.data.join(RECORD_LOCK))?;
+    lock.lock()?;
+    let mut entries = read_to_change(place)?;
+    change(&mut entries);
+    for path in missing.iter().filter_map(|path| line(path)) {
+        let entry = (MADE.to_string(), path);
+        if !entries.contains(&entry) {
+            entries.push(entry);
+        }
+    }
+    // (The lock is released when `lock` goes out of scope.)
+    write(place, &entries)
+}
+
+/// A path as the value of an entry. `None` for a path that cannot be one
+/// (it is not a full path, not text, or holds a line break): such a path
+/// is never remembered, and so never deleted.
+fn line(path: &Path) -> Option<String> {
+    path.to_str().filter(|text| path.is_absolute() && !text.contains(['\n', '\r'])).map(str::to_string)
+}
+
+/// The paths of the entries named `word`.
+fn paths(place: &Place<'_>, word: &str) -> Result<Vec<PathBuf>, Unreadable> {
+    Ok(read(place)?
+        .into_iter()
+        .filter(|(listed, _)| listed == word)
+        .map(|(_, path)| PathBuf::from(path))
+        .collect())
+}
+
+fn add(place: &Place<'_>, word: &str, added: &[PathBuf]) -> io::Result<()> {
+    let added: Vec<String> = added.iter().filter_map(|path| line(path)).collect();
+    update(place, |entries| {
+        for path in &added {
+            let entry = (word.to_string(), path.clone());
+            if !entries.contains(&entry) {
+                entries.push(entry);
+            }
+        }
+    })
+}
+
+fn remove(place: &Place<'_>, word: &str, path: &Path) {
+    let Some(path) = line(path) else { return };
+    let _ = update(place, |entries| entries.retain(|(listed, value)| !(listed == word && *value == path)));
+}
+
+/// Remember that setup created these.
+pub(crate) fn remember(place: &Place<'_>, created: &[PathBuf]) -> io::Result<()> {
+    add(place, MADE, created)
+}
+
+/// Whether setup created `path`.
+pub(crate) fn is_made(place: &Place<'_>, path: &Path) -> Result<bool, Unreadable> {
+    let entries = read(place)?;
+    Ok(line(path).is_some_and(|path| entries.iter().any(|(word, value)| word == MADE && *value == path)))
+}
+
+/// Forget that setup created `path`: it is gone, or it is the person's now.
+pub(crate) fn forget(place: &Place<'_>, path: &Path) {
+    remove(place, MADE, path);
+}
+
+/// Every file and folder setup created, as the record says now. Empty when
+/// the record cannot be read: this is for what to say and for tests; code
+/// that decides what to delete uses [`try_made_paths`].
+pub fn made_paths(place: &Place<'_>) -> Vec<PathBuf> {
+    paths(place, MADE).unwrap_or_default()
+}
+
+/// [`made_paths`], or why the record cannot be read.
+pub fn try_made_paths(place: &Place<'_>) -> Result<Vec<PathBuf>, Unreadable> {
+    paths(place, MADE)
+}
+
+/// Remember that `file` holds the capture line.
+pub(crate) fn remember_line(place: &Place<'_>, file: &Path) -> io::Result<()> {
+    add(place, LINE, &[file.to_path_buf()])
+}
+
+/// The start-up files setup put the capture line into.
+pub(crate) fn line_files(place: &Place<'_>) -> Result<Vec<PathBuf>, Unreadable> {
+    paths(place, LINE)
+}
+
+/// Forget that `file` holds the capture line: it no longer does.
+pub(crate) fn forget_line(place: &Place<'_>, file: &Path) {
+    remove(place, LINE, file);
+}
+
+/// The value of `engine_start` setup last picked itself (from whether the
+/// Herdr app is there). `None` when it was given as an option, or setup
+/// never decided it, or the record is lost or cannot be read (the value is
+/// then taken for the person's own and kept).
+pub fn engine_start_picked(place: &Place<'_>) -> Option<EngineStart> {
+    read(place).unwrap_or_default().into_iter().find(|(word, _)| word == ENGINE_START).and_then(|(_, how)| {
+        let (how, value) = how.split_once('\t')?;
+        (how == PICKED).then(|| EngineStart::parse(value)).flatten()
+    })
+}
+
+/// Remember how `engine_start` came about: `Some(value)` picked by setup,
+/// `None` given as an option.
+pub fn remember_engine_start(place: &Place<'_>, picked: Option<EngineStart>) -> io::Result<()> {
+    let how = match picked {
+        Some(value) => format!("{PICKED}\t{}", value.as_str()),
+        None => CHOSEN.to_string(),
+    };
+    update(place, |entries| {
+        entries.retain(|(word, _)| word != ENGINE_START);
+        entries.push((ENGINE_START.to_string(), how.clone()));
+    })
+}
+
+/// The Tailscale funnel setup itself turned on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RecordedFunnel {
+    /// The HTTPS port it is served on.
+    pub https_port: u16,
+    /// The path it is served under.
+    pub path: String,
+    /// The local port it was turned on for (the one it forwards to). `None`
+    /// for a record of an earlier version, which did not write it down.
+    pub local_port: Option<u16>,
+}
+
+/// The Tailscale funnel setup itself turned on, if the record names one.
+///
+/// The local port belongs to the `funnel` line only when the `funnel-to`
+/// line **directly follows it** and carries the same HTTPS port and path.
+/// This version writes the two lines in one step, one after the other, and
+/// forgets them together. An earlier version (read in its code, not run)
+/// forgets only the `funnel` line and writes a new one at the **end**, so a
+/// `funnel-to` line it leaves behind never directly follows a `funnel` line
+/// it wrote: it is stale, and is read as no local port (and is dropped when
+/// the funnel record is written next).
+pub(crate) fn funnel(place: &Place<'_>) -> Result<Option<RecordedFunnel>, Unreadable> {
+    let entries = read(place)?;
+    let Some((at, https_port, path)) = entries.iter().enumerate().find_map(|(at, (word, values))| {
+        if word != FUNNEL {
+            return None;
+        }
+        let (port, path) = values.split_once('\t')?;
+        Some((at, port.parse::<u16>().ok()?, path.to_string()))
+    }) else {
+        return Ok(None);
+    };
+    let local_port = entries.get(at + 1).filter(|(word, _)| word == FUNNEL_TO).and_then(|(_, values)| {
+        // The local port is the last value: a path may hold a tab.
+        let (rest, local) = values.rsplit_once('\t')?;
+        let (port, there) = rest.split_once('\t')?;
+        (port.parse::<u16>().ok()? == https_port && there == path)
+            .then(|| local.parse::<u16>().ok())
+            .flatten()
+    });
+    Ok(Some(RecordedFunnel { https_port, path, local_port }))
+}
+
+/// Remember the funnel setup turned on (in place of one remembered before):
+/// where it is served and the local port it forwards to.
+pub(crate) fn remember_funnel(
+    place: &Place<'_>,
+    https_port: u16,
+    path: &str,
+    local_port: u16,
+) -> io::Result<()> {
+    if path.contains(['\n', '\r']) {
+        return Ok(());
+    }
+    update(place, |entries| {
+        entries.retain(|(word, _)| word != FUNNEL && word != FUNNEL_TO);
+        entries.push((FUNNEL.to_string(), format!("{https_port}\t{path}")));
+        entries.push((FUNNEL_TO.to_string(), format!("{https_port}\t{path}\t{local_port}")));
+    })
+}
+
+/// Forget the funnel (both lines): it is off, or it is no longer setup's.
+pub(crate) fn forget_funnel(place: &Place<'_>) {
+    let _ = update(place, |entries| entries.retain(|(word, _)| word != FUNNEL && word != FUNNEL_TO));
+}
+
+/// The funnel and the tunnel the record names, read in one look.
+pub(crate) fn funnel_and_tunnel(
+    place: &Place<'_>,
+) -> Result<(Option<RecordedFunnel>, Option<String>), Unreadable> {
+    Ok((funnel(place)?, tunnel(place)?))
+}
+
+/// The address of the Cloudflare tunnel whose auto-start entry setup wrote.
+pub(crate) fn tunnel(place: &Place<'_>) -> Result<Option<String>, Unreadable> {
+    Ok(read(place)?.into_iter().find(|(word, _)| word == TUNNEL).map(|(_, address)| address))
+}
+
+/// Remember that setup writes the Cloudflare tunnel's auto-start entry, for
+/// `address` (in place of one remembered before). (`address` is what
+/// [`crate::outside_address`] gave: it holds no line break.)
+pub(crate) fn remember_tunnel(place: &Place<'_>, address: &str) -> io::Result<()> {
+    update(place, |entries| {
+        entries.retain(|(word, _)| word != TUNNEL);
+        entries.push((TUNNEL.to_string(), address.to_string()));
+    })
+}
+
+/// Forget the tunnel's entry: it is unloaded and gone.
+pub(crate) fn forget_tunnel(place: &Place<'_>) {
+    let _ = update(place, |entries| entries.retain(|(word, _)| word != TUNNEL));
+}
+
+/// Whether the auto-start entry `entry` (`service` or `tunnel`) was loaded
+/// or enabled by setup, and has not been unloaded since.
+pub(crate) fn was_loaded(place: &Place<'_>, entry: &str) -> Result<bool, Unreadable> {
+    Ok(read(place)?.iter().any(|(word, value)| word == LOADED && value == entry))
+}
+
+/// Remember that the auto-start entry `entry` is loaded (or enabled).
+pub(crate) fn remember_loaded(place: &Place<'_>, entry: &str) -> io::Result<()> {
+    update(place, |entries| {
+        let loaded = (LOADED.to_string(), entry.to_string());
+        if !entries.contains(&loaded) {
+            entries.push(loaded);
+        }
+    })
+}
+
+/// Forget that: the entry is unloaded, or gone.
+pub(crate) fn forget_loaded(place: &Place<'_>, entry: &str) {
+    let _ = update(place, |entries| entries.retain(|(word, value)| !(word == LOADED && value == entry)));
+}
+
+/// Remember that lingering was seen off before setup registered the service
+/// and on after it waited for it. Never forgotten by a command: `uninstall`
+/// says it, `--purge` says it before the record goes with the folder.
+pub fn remember_linger_turned_on(place: &Place<'_>) -> io::Result<()> {
+    update(place, |entries| {
+        let seen = (LINGER.to_string(), TURNED_ON.to_string());
+        if !entries.contains(&seen) {
+            entries.push(seen);
+        }
+    })
+}
+
+/// Whether the record says that lingering was seen turned on while setup
+/// ran. (`false` when the record cannot be read: this only helps to say
+/// something, nothing is decided by it.)
+pub fn linger_turned_on(place: &Place<'_>) -> bool {
+    read(place).unwrap_or_default().iter().any(|(word, value)| word == LINGER && value == TURNED_ON)
+}
+
+/// Whether "no outside address" was the answer given to setup, and none
+/// was made since: a later run that is given no answer keeps it. (`false`
+/// when the record cannot be read: the answer is then asked for again.)
+pub fn no_address_chosen(place: &Place<'_>) -> bool {
+    read(place).unwrap_or_default().iter().any(|(word, value)| word == ADDRESS && value == NONE)
+}
+
+/// Remember that "no outside address" was the answer given to setup.
+pub fn remember_no_address(place: &Place<'_>) -> io::Result<()> {
+    update(place, |entries| {
+        entries.retain(|(word, _)| word != ADDRESS);
+        entries.push((ADDRESS.to_string(), NONE.to_string()));
+    })
+}
+
+/// Forget that answer: there is an outside address now.
+pub fn forget_no_address(place: &Place<'_>) {
+    let _ = update(place, |entries| entries.retain(|(word, _)| word != ADDRESS));
+}
+
+/// Create `folder` and the folders above it that are not there, and
+/// remember each one that was created.
+pub(crate) fn create_folders(place: &Place<'_>, folder: &Path) -> io::Result<()> {
+    let missing = missing_folders(folder);
+    if missing.is_empty() {
+        return Ok(());
+    }
+    fs::create_dir_all(folder)?;
+    remember(place, &missing)
+}
+
+/// Create tenawa's own two folders (owner-only) and the folders above them
+/// that are not there yet, and remember each one that was created: what
+/// setup made for tenawa's files is taken away again by `uninstall --purge`,
+/// a folder that was there before (`~/.config`, `~/.local/share`) never.
+/// (The data folder first: the record is kept in it.)
+pub fn create_own_folders(place: &Place<'_>) -> io::Result<()> {
+    // A folder made and not remembered would be nobody's to take away.
+    check(place)?;
+    for folder in [&place.dirs.data, &place.dirs.config] {
+        let missing = missing_folders(folder);
+        if missing.is_empty() {
+            continue;
+        }
+        if let Some(above) = folder.parent() {
+            fs::create_dir_all(above)?;
+        }
+        private_dirs(false)?.create(folder)?;
+        remember(place, &missing)?;
+    }
+    Ok(())
+}
+
+/// Remove `folder` and the folders above it, for as long as setup created
+/// them and they are empty.
+///
+/// `Err` when the record cannot be read: no folder is removed then.
+pub(crate) fn remove_folders(place: &Place<'_>, folder: &Path) -> Result<(), Unreadable> {
+    let mut at = Some(folder);
+    while let Some(here) = at {
+        if !is_made(place, here)? || fs::remove_dir(here).is_err() {
+            return Ok(());
+        }
+        forget(place, here);
+        at = here.parent();
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[cfg(unix)]
+mod tests {
+    use super::*;
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    #[test]
+    fn only_a_full_path_that_is_one_line_of_text_is_ever_remembered() {
+        assert_eq!(line(Path::new("/home/me/.config")), Some("/home/me/.config".to_string()));
+        // Not a full path: where it leads depends on the folder a later run is started in,
+        // and what is remembered is deleted when it is empty.
+        for relative in ["made/here", ".config", "./x", "~/.config"] {
+            assert_eq!(line(Path::new(relative)), None, "{relative}");
+        }
+        // More than one line: it would add entries of its own to the record.
+        assert_eq!(line(Path::new("/home/me/x\nmade\t/home/me/keep")), None);
+        assert_eq!(line(Path::new("/home/me/x\r")), None);
+        // Not text.
+        assert_eq!(line(Path::new(OsStr::from_bytes(b"/home/\xff"))), None);
+    }
+}

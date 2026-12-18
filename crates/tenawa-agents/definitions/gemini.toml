@@ -1,0 +1,69 @@
+# Built-in agent definition: Gemini CLI (`gemini`).
+# Options were read from `gemini --help` (Gemini CLI 0.56.0) on 2026-12-16.
+# On 2026-12-17 it was started for real through tenawa in an isolated lab
+# (0.56.0, one run on one Mac), but it was never signed in: with a copy of one
+# credential file it asked "How would you like to authenticate for this
+# project?" and said "Authentication consent could not be obtained", and
+# with the lab's keychain link and `NO_BROWSER=true` it asked for an
+# authorization code. 0.56.0 reads its sign-in from a keychain item or an
+# encrypted file (the legacy `oauth_creds.json` is read only by a migration
+# step, in the installed files), so a copied credential file did not sign it
+# in; only a browser sign-in or an API key would (neither was allowed). So
+# nothing that needs a model turn was seen: whether the prompt arrives as the
+# first message, how a permission question looks and what the status says
+# after the first turn are NOT seen.
+# The format is described in `definitions/example.toml`.
+
+name = "gemini"
+
+# A node script (`#!/usr/bin/env node`), so the OS reports the interpreter
+# `node` and the script it runs says `gemini`. Seen on 2026-12-17 (0.56.0,
+# installed with npm): the launcher process was `node <path>/gemini ...` and a
+# child `node --max-old-space-size=18432 <same script> ...` ran below it, so
+# two node processes carry the script name. The row said `agent: gemini`,
+# `program: node` (for the first second `agent: null`, `state: none`).
+programs = ["gemini"]
+interpreters = ["node"]
+
+command = ["gemini"]
+
+# `-i, --prompt-interactive`: "Execute the provided prompt and continue in
+# interactive mode". The help also lists a positional `[query..]` ("Initial
+# prompt. Runs in interactive mode by default"), but the value of an option
+# stays one argument whatever it starts with, so the prompt is attached to the
+# option with `=`, as for `agy` (`agy.toml`). That the `=` form is read so by
+# this program was NOT probed: it was not started, and the help shows no
+# example of it. A prompt that names one of its subcommands (`mcp`,
+# `extensions`, `skills`, `hooks`, `gemma`, and the aliases `extension`,
+# `skill`, `hook`) is believed to stay the value of the option, which is also
+# not probed.
+# Read in the files of the installed program, not run: the argument parser these
+# programs ship strips a pair of quotes that wraps the whole value of an option,
+# so a prompt that is entirely inside one pair of quotes arrives without them.
+# Nothing is run because of it; the prompt only loses its outer quotes.
+# Seen on 2026-12-17 (0.56.0): the argv was built as written here and the
+# program started with it (`prompt_sent: true`). Whether it took the `=` form
+# as the first message was NOT seen: the folder trust question (and then the
+# sign-in question) stood on the screen and the prompt did not.
+prompt_args = ["--prompt-interactive={prompt}"]
+
+# `-y, --yolo`: "Automatically accept all actions". (`--approval-mode yolo`
+# says the same.)
+# Seen on 2026-12-17 (0.56.0): the program accepted it (it started, with
+# `--yolo` before `--prompt-interactive=...` in the argv). What it does to a
+# permission question was NOT seen: no model turn happened.
+bypass_args = ["--yolo"]
+
+# No option that would make the program report its status was found in its
+# help. Seen on 2026-12-17 (0.56.0): the row said `unknown` from the second
+# second on and never anything else, but no model turn ran, so what it says
+# after a turn is not known. The installed files do not emit the sequence the
+# engine reads (no file holds the string `]7501`). The program sets symbols in the
+# terminal title instead: its settings schema describes "Ready: ◇, Action
+# Required: ✋, Working: ✦"; only "◇  Ready (<folder>)" was seen (in the
+# row's `title`, at the trust question). Nothing here reads a title.
+# The first question of a new folder is "Do you trust the files in this
+# folder?" (1. Trust folder, 2. Trust parent folder, 3. Don't trust), and
+# signed out the sign-in question follows it; both keep the row `unknown`
+# and a prompt handed over at the start does not appear while they are open.
+status_args = []

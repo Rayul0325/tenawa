@@ -1,0 +1,26 @@
+# Built-in agent definition: Grok Build (`grok`).
+# Options were read from `grok --help` (grok 1.0.70).
+# The format is described in `definitions/example.toml`.
+
+name = "grok"
+
+# `grok` is a link to a file named after its version and platform, so the OS
+# reports that file's name; the name it was started under still says `grok`.
+programs = ["grok"]
+
+command = ["grok"]
+
+# `grok [OPTIONS] [PROMPT] [COMMAND]`: after `--` nothing is read as an option
+# or as a subcommand, so a prompt that starts with `-` or names a subcommand
+# stays a prompt (`grok -- version` starts Grok Build; seen with grok 1.0.70,
+# signed out and without a network).
+prompt_args = ["--", "{prompt}"]
+
+# "Auto-approve all tool executions".
+bypass_args = ["--always-approve"]
+
+# By its own documentation Grok Build asks the terminal by itself and reports
+# its status (its setting `program_status`, "auto" unless the person changed
+# it). Seen once: its sign-in screen and a question at its start arrived as
+# `blocked`; its `working` and `done` were not seen. Nothing to add.
+status_args = []

@@ -1,0 +1,457 @@
+//! This computer, as the setup commands (`setup`, `capture on|off`,
+//! `address set`, `uninstall`) hand it to `tenawa-setup`: the home folder,
+//! the program file, the kind of computer, and the real boundary.
+//!
+//! Also the few things those commands say in the same words.
+
+use super::{App, said};
+use crate::lang::Lang;
+use crate::process::Process;
+use std::path::{Path, PathBuf};
+use tenawa_core::names::PROGRAM;
+use tenawa_setup::made::RECORD_FILE;
+use tenawa_setup::{
+    Change, FileChange, Forwards, LeftOn, Place, Platform, System, TurnedOff, Unreadable, find_program,
+};
+use tenawa_store::{AddressSource, Settings, Store, StoreError};
+
+/// What the setup commands need to know about this computer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Here {
+    pub home: PathBuf,
+    /// The full path of the tenawa program, as other things should call it.
+    pub program: PathBuf,
+    pub platform: Platform,
+}
+
+impl Here {
+    /// This computer, or a sentence saying what is not known about it, in
+    /// the language of the settings.
+    pub(crate) fn of(app: &App<'_>) -> Result<Here, String> {
+        Here::of_in(app, app.lang)
+    }
+
+    /// The same, with every sentence in `lang` (`setup` says the language it
+    /// decided for its run; that includes the one about `HOME`: setup has
+    /// read `--language` and the settings by then).
+    pub(crate) fn of_in(app: &App<'_>, lang: Lang) -> Result<Here, String> {
+        let home = app.process.home().ok_or_else(|| {
+            lang.pick(
+                "cannot tell where the home folder is: HOME is not set",
+                "홈 폴더 위치를 알 수 없습니다: HOME 이 설정되어 있지 않습니다",
+            )
+            .to_string()
+        })?;
+        let program = program_path(app.process).ok_or_else(|| {
+            lang.pick(
+                "cannot tell where the tenawa program file is",
+                "tenawa 프로그램 파일의 위치를 알 수 없습니다",
+            )
+            .to_string()
+        })?;
+        let platform = Platform::of(std::env::consts::OS, std::env::consts::ARCH).ok_or_else(|| {
+            lang.pick(
+                "this kind of computer is not supported: tenawa runs on macOS and Linux",
+                "지원하지 않는 컴퓨터입니다: tenawa 는 macOS 와 Linux 에서 동작합니다",
+            )
+            .to_string()
+        })?;
+        Ok(Here { home, program, platform })
+    }
+
+    /// Run `work` on this computer.
+    pub(crate) fn with<T>(&self, app: &App<'_>, work: impl FnOnce(&Place<'_>) -> T) -> T {
+        let lookup = app.process.lookup();
+        let place = Place {
+            home: self.home.clone(),
+            env: &lookup,
+            dirs: app.dirs.clone(),
+            program: self.program.clone(),
+            platform: self.platform,
+            uid: app.process.uid,
+            apps_root: PathBuf::from("/"),
+            boundary: &System,
+        };
+        work(&place)
+    }
+}
+
+/// The path under which other things (the capture line, the auto-start
+/// entry) call tenawa: the `tenawa` found on `PATH` when that is this very
+/// program (a link that stays the same when the program is updated), else
+/// the program file itself.
+pub(crate) fn program_path(process: &Process) -> Option<PathBuf> {
+    let running = process.program.clone().filter(|path| path.is_absolute())?;
+    let same_file = |found: &Path| match (std::fs::canonicalize(found), std::fs::canonicalize(&running)) {
+        (Ok(found), Ok(running)) => found == running,
+        _ => false,
+    };
+    let on_path = find_program(&process.var("PATH").unwrap_or_default(), PROGRAM);
+    Some(on_path.filter(|found| same_file(found)).unwrap_or(running))
+}
+
+/// Whether tenawa has kept anything on this computer yet: its data folder
+/// or its settings file is there. A command that only takes things away
+/// does not create them.
+pub(crate) fn has_files(app: &App<'_>) -> bool {
+    app.dirs.data.is_dir() || app.dirs.config.join(tenawa_store::SETTINGS_FILE).is_file()
+}
+
+/// Change the settings as one step.
+pub(crate) fn update_settings(
+    app: &App<'_>,
+    change: impl FnOnce(&mut Settings),
+) -> Result<Settings, StoreError> {
+    Store::open(&app.dirs)?.update_settings(change)
+}
+
+/// One line per start-up file, saying what happened to it.
+pub(crate) fn files_text(lang: Lang, place: &Place<'_>, files: &[FileChange]) -> String {
+    let mut text = String::new();
+    for file in files {
+        let what = match file.change {
+            Change::Created => {
+                lang.pick("created with the capture line", "붙잡기 줄을 넣어 새로 만들었습니다")
+            }
+            Change::Changed => lang.pick("changed", "바꿨습니다"),
+            Change::Unchanged => lang.pick("already as it should be", "이미 그대로입니다"),
+            Change::Deleted => lang.pick(
+                "deleted (it held nothing but the capture line)",
+                "지웠습니다 (붙잡기 줄만 있었습니다)",
+            ),
+        };
+        text.push_str(&format!("  {}: {what}\n", place.shown(&file.file)));
+    }
+    text
+}
+
+/// What made an outside address, as it is named to a person.
+pub(crate) fn maker_word(made_by: AddressSource) -> &'static str {
+    match made_by {
+        AddressSource::Tailscale => "Tailscale Funnel",
+        AddressSource::Cloudflare => "Cloudflare Tunnel",
+        AddressSource::Manual => "manual",
+    }
+}
+
+/// What is said when the settings file cannot be used (it has a mistake).
+pub(crate) fn settings_unusable(lang: Lang, problem: &dyn std::fmt::Display) -> String {
+    match lang {
+        Lang::En => format!("the settings cannot be used: {problem}"),
+        Lang::Ko => format!("설정을 쓸 수 없습니다: {problem}"),
+    }
+}
+
+/// What is said when the settings could not be written.
+pub(crate) fn settings_not_written(lang: Lang, error: &dyn std::fmt::Display) -> String {
+    match lang {
+        Lang::En => format!("the settings could not be written: {error}"),
+        Lang::Ko => format!("설정을 쓰지 못했습니다: {error}"),
+    }
+}
+
+/// What is said when the setup record could not be written.
+pub(crate) fn record_not_written(lang: Lang, error: &dyn std::fmt::Display) -> String {
+    match lang {
+        Lang::En => format!("the setup record could not be written: {error}"),
+        Lang::Ko => format!("준비 기록을 쓰지 못했습니다: {error}"),
+    }
+}
+
+/// What is said when the outside address could not be written to the settings.
+pub(crate) fn address_not_written(lang: Lang, error: &dyn std::fmt::Display) -> String {
+    match lang {
+        Lang::En => format!("the outside address could not be written to the settings: {error}"),
+        Lang::Ko => format!("바깥 주소를 설정에 적지 못했습니다: {error}"),
+    }
+}
+
+/// What is said when the outside address could not be taken out of the settings.
+pub(crate) fn address_not_taken_out(lang: Lang, error: &dyn std::fmt::Display) -> String {
+    match lang {
+        Lang::En => format!("the outside address could not be taken out of the settings: {error}"),
+        Lang::Ko => format!("바깥 주소를 설정에서 빼지 못했습니다: {error}"),
+    }
+}
+
+/// What is said when the setup record cannot be read, so that what setup
+/// turned on is not known: nothing was turned off, forgotten or changed.
+pub(crate) fn record_unreadable_sentence(lang: Lang, place: &Place<'_>, record: &Unreadable) -> String {
+    let why = said::unreadable(lang, record);
+    let file = place.shown(&place.dirs.data.join(RECORD_FILE));
+    match lang {
+        Lang::En => format!(
+            "{why}. So whether setup turned something on is not known, and nothing was turned off, forgotten or changed. The record is the file {file}. Repair that file, or remove it by hand: removing it means that tenawa no longer knows what setup made, so what setup turned on (a Tailscale funnel, a tunnel and its auto-start entry, the capture line in your start-up files, the auto-start entry of the service) then has to be taken away by hand. Then run this again."
+        ),
+        Lang::Ko => format!(
+            "{why}. 그래서 준비 명령이 켠 것이 있는지 알 수 없고, 아무것도 끄거나 잊거나 바꾸지 않았습니다. 준비 기록은 {file} 파일입니다. 그 파일을 고치거나 직접 지우세요. 지우면 준비 명령이 무엇을 만들었는지 tenawa 가 더는 알지 못하므로, 준비 명령이 켠 것(Tailscale funnel, 터널과 그 자동 시작 등록, 시작 파일의 붙잡기 줄, 서비스의 자동 시작 등록)은 그때 직접 걷어 내야 합니다. 그런 다음 다시 실행하세요."
+        ),
+    }
+}
+
+/// Whether the place a funnel forwards to may be printed as the status of
+/// Tailscale gives it: `http://127.0.0.1:<port>` or `http://localhost:<port>`
+/// (the two forms `funnels_of_ours` takes for tenawa's own port), with at
+/// most a path of the characters `outside_parts` allows in one. A user part,
+/// a query or a fragment can carry a secret; they and any other host are not
+/// printed.
+fn plain_local_target(target: &str) -> bool {
+    let Some(rest) = target.strip_prefix("http://") else { return false };
+    let Some(rest) = rest.strip_prefix("127.0.0.1:").or_else(|| rest.strip_prefix("localhost:")) else {
+        return false;
+    };
+    let (port, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+    !port.is_empty()
+        && port.len() <= 5
+        && port.bytes().all(|byte| byte.is_ascii_digit())
+        && path
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'-' | b'.' | b'_' | b'~'))
+        && !path.contains("//")
+        && !path.split('/').any(|part| part == "." || part == "..")
+}
+
+/// What is told of a funnel that was left on because nobody can tell whether
+/// it is the one setup turned on (the record of an earlier version carried
+/// no port): exactly what is known, and a way off worded as a condition.
+pub(crate) fn left_on_sentence(lang: Lang, left: &LeftOn) -> String {
+    let LeftOn { https_port, path, forwards, by_hand } = left;
+    match lang {
+        Lang::En => {
+            let what = match forwards {
+                Forwards::To(address) if plain_local_target(address) => format!("it forwards to {address}"),
+                Forwards::To(_) => "it forwards somewhere tenawa does not show".to_string(),
+                Forwards::NotAForward => "it is not a forward to a local port".to_string(),
+            };
+            format!(
+                "A Tailscale funnel is on at https port {https_port}, path `{path}`, and {what}. tenawa's record of a funnel there carried no port (it was written by an earlier version), so tenawa cannot tell whether it is the one setup turned on. It was left on, and tenawa has forgotten the record. If you did not put it there yourself, this command turns it off: `{by_hand}`."
+            )
+        }
+        Lang::Ko => {
+            let what = match forwards {
+                Forwards::To(address) if plain_local_target(address) => {
+                    format!("{address} 로 넘기고 있습니다")
+                }
+                Forwards::To(_) => "tenawa 가 보여 주지 않는 곳으로 넘기고 있습니다".to_string(),
+                Forwards::NotAForward => "로컬 포트로 넘기는 것이 아닙니다".to_string(),
+            };
+            format!(
+                "Tailscale funnel 이 https 포트 {https_port}, 경로 `{path}` 에 켜져 있고 {what}. 그 자리의 funnel 에 대한 tenawa 의 기록에는 포트가 적혀 있지 않아서(이전 버전이 쓴 기록입니다) 준비 명령이 켠 것인지 tenawa 는 알 수 없습니다. 그대로 켜 두었고, tenawa 는 그 기록을 잊었습니다. 직접 거기에 켜 둔 것이 아니라면 이 명령이 끕니다: `{by_hand}`."
+            )
+        }
+    }
+}
+
+/// How something is taken away by hand, to end a sentence with: one
+/// command, or several, each on a line of its own (each can be run alone),
+/// with what holds where the first cannot be run (an auto-start entry
+/// whose service manager is not there: its file alone is what loads it).
+pub(crate) fn by_hand_text(lang: Lang, commands: &[String]) -> String {
+    match commands {
+        [] => String::new(),
+        [one] => format!("`{one}`."),
+        several => {
+            let lines: String = several.iter().map(|command| format!("\n  {command}")).collect();
+            match lang {
+                Lang::En => format!(
+                    "run each command on its own:{lines}\nWhere the first cannot be run on this computer, the last alone removes the entry: it is then gone at the next login."
+                ),
+                Lang::Ko => format!(
+                    "명령을 하나씩 따로 실행하세요:{lines}\n이 컴퓨터에서 첫 명령을 실행할 수 없다면 마지막 명령만으로 등록이 지워지고, 다음 로그인 때 사라집니다."
+                ),
+            }
+        }
+    }
+}
+
+/// What stays in the person's Cloudflare account after the tunnel is off
+/// (`left` is the library's own, English, sentence).
+pub(crate) fn left_in_account(lang: Lang, left: &str) -> String {
+    match lang {
+        Lang::En => left.to_string(),
+        Lang::Ko => format!(
+            "터널 `{PROGRAM}` 과 그 DNS 레코드는 Cloudflare 계정에 남아 있습니다. `cloudflared tunnel delete {PROGRAM}` 로 지우고, 레코드도 거기서 지우세요."
+        ),
+    }
+}
+
+/// What turning an outside address off did, in one sentence. `None` when
+/// there was nothing of setup's to turn off.
+pub(crate) fn turned_off_sentence(lang: Lang, turned: &TurnedOff) -> Option<String> {
+    match turned {
+        TurnedOff::NothingOfOurs => None,
+        TurnedOff::Off { left } => Some(format!(
+            "{}{}",
+            lang.pick("The tunnel setup had turned on is off.", "준비 명령이 켠 터널을 껐습니다."),
+            left.as_ref().map(|left| format!(" {}", left_in_account(lang, left))).unwrap_or_default()
+        )),
+        TurnedOff::LeftAlone => Some(
+            lang.pick(
+                "The tunnel was left as it is (Tailscale no longer forwards that funnel to tenawa, so nothing of it was changed).",
+                "터널은 그대로 두었습니다 (Tailscale 이 그 funnel 을 더는 tenawa 로 넘겨 주지 않아 아무것도 바꾸지 않았습니다).",
+            )
+            .to_string(),
+        ),
+        // Several commands (one per line): the person's hand-made set of
+        // three Tailscale lines.
+        TurnedOff::NotSetups { how } if how.contains('\n') => {
+            let lines: String = how.lines().map(|command| format!("\n  {command}")).collect();
+            Some(match lang {
+                Lang::En => format!(
+                    "Setup has no record of turning the three Tailscale lines on, so they were left on; to turn them off yourself, run each on its own:{lines}"
+                ),
+                Lang::Ko => format!(
+                    "그 Tailscale 줄 셋은 준비 명령이 켠 것으로 기록돼 있지 않아 그대로 켜 두었습니다. 직접 끄려면 하나씩 따로 실행하세요:{lines}"
+                ),
+            })
+        }
+        TurnedOff::NotSetups { how } => Some(match lang {
+            Lang::En => format!(
+                "The tunnel was there before setup, so it is yours and was left on; to turn it off yourself: `{how}`."
+            ),
+            Lang::Ko => {
+                format!("그 터널은 준비 명령 전부터 있던 것이라 그대로 켜 두었습니다. 직접 끄려면: `{how}`.")
+            }
+        }),
+        TurnedOff::LeftOnUnknown(left) => Some(left_on_sentence(lang, left)),
+        TurnedOff::Failed(why) => Some(format!(
+            "{} ({}).",
+            lang.pick("The tunnel could not be turned off", "터널을 끄지 못했습니다"),
+            said::off_failure(lang, why)
+        )),
+    }
+}
+
+#[cfg(test)]
+#[cfg(unix)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_address_that_was_there_before_setup_names_one_command_or_all_three_of_a_set() {
+        let one = TurnedOff::NotSetups { how: "tailscale funnel off".to_string() };
+        let three =
+            TurnedOff::NotSetups { how: "tailscale a off\ntailscale b off\ntailscale c off".to_string() };
+        for lang in [Lang::En, Lang::Ko] {
+            let said = turned_off_sentence(lang, &one).unwrap();
+            assert!(said.contains("`tailscale funnel off`") && !said.contains('\n'), "{said}");
+            let said = turned_off_sentence(lang, &three).unwrap();
+            assert!(said.contains("\n  tailscale a off\n  tailscale b off\n  tailscale c off"), "{said}");
+            assert!(!said.contains('`'), "no command is run together in one quote: {said}");
+        }
+    }
+
+    #[test]
+    fn a_funnel_that_was_left_on_is_said_for_what_is_known_and_never_as_tenawas() {
+        let left = LeftOn {
+            https_port: 443,
+            path: "/".to_string(),
+            forwards: Forwards::To("http://127.0.0.1:3000".to_string()),
+            by_hand: "tailscale funnel --https=443 off".to_string(),
+        };
+        for lang in [Lang::En, Lang::Ko] {
+            let said = left_on_sentence(lang, &left);
+            for word in ["443", "`/`", "http://127.0.0.1:3000", "`tailscale funnel --https=443 off`"] {
+                assert!(said.contains(word), "{lang:?} lacks {word}: {said}");
+            }
+            assert_eq!(said.chars().any(|c| ('가'..='힣').contains(&c)), lang == Lang::Ko, "{said}");
+            // It says what it does not know, and that the record is gone ...
+            let (record, left_on, forgotten) = match lang {
+                Lang::En => ("carried no port", "left on", "forgotten the record"),
+                Lang::Ko => ("포트가 적혀 있지 않아", "켜 두었고", "잊었습니다"),
+            };
+            for word in [record, left_on, forgotten] {
+                assert!(said.contains(word), "{lang:?} lacks {word}: {said}");
+            }
+        }
+        // ... and the way off is worded as a condition, never as a thing tenawa made.
+        let en = left_on_sentence(Lang::En, &left);
+        assert!(en.contains("If you did not put it there yourself"), "{en}");
+        assert!(!en.contains("tenawa's funnel") && !en.contains("setup's funnel"), "{en}");
+    }
+
+    #[test]
+    fn a_forward_that_is_not_a_plain_local_address_is_not_printed_as_it_stands() {
+        for target in [
+            "http://user:fake-pass-word@127.0.0.1:3000",
+            "http://127.0.0.1:3000/?token=fake-word",
+            "http://localhost:3000/#fake-word",
+            "https://elsewhere.example:3000",
+            "http://127.0.0.1.example:3000",
+            "http://127.0.0.1:3000/../up",
+        ] {
+            let left = LeftOn {
+                https_port: 443,
+                path: "/".to_string(),
+                forwards: Forwards::To(target.to_string()),
+                by_hand: "tailscale funnel --https=443 off".to_string(),
+            };
+            for (lang, words) in [
+                (Lang::En, "it forwards somewhere tenawa does not show"),
+                (Lang::Ko, "보여 주지 않는 곳으로 넘기고"),
+            ] {
+                let said = left_on_sentence(lang, &left);
+                assert!(said.contains(words), "{target}: {said}");
+                assert!(
+                    !said.contains("fake") && !said.contains("example") && !said.contains("3000"),
+                    "{target}: {said}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_funnel_that_is_no_forward_is_said_as_such_and_nothing_is_said_of_what_it_serves() {
+        let left = LeftOn {
+            https_port: 443,
+            path: "/".to_string(),
+            forwards: Forwards::NotAForward,
+            by_hand: "tailscale funnel --https=443 off".to_string(),
+        };
+        let en = left_on_sentence(Lang::En, &left);
+        assert!(en.contains("it is not a forward to a local port"), "{en}");
+        assert!(!en.contains("forwards to"), "{en}");
+        let ko = left_on_sentence(Lang::Ko, &left);
+        assert!(
+            ko.contains("로컬 포트로 넘기는 것이 아닙니다")
+                && ko.contains("`tailscale funnel --https=443 off`"),
+            "{ko}"
+        );
+        // The rest of the sentence is the same, and no English phrase of tenawa's is in the Korean.
+        for english in ["not a forward", "forwards to", "something that"] {
+            assert!(!ko.contains(english), "`{english}` in the Korean sentence: {ko}");
+        }
+        assert!(en.contains("carried no port") && ko.contains("포트가 적혀 있지 않아"), "{en} {ko}");
+    }
+
+    #[test]
+    fn the_program_is_called_by_its_name_on_path_when_that_is_the_same_file() {
+        let root = std::env::temp_dir().join(format!("tenawa-here-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (real, bin, other) = (root.join("cellar"), root.join("bin"), root.join("other"));
+        for folder in [&real, &bin, &other] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        let program = real.join("tenawa");
+        std::fs::write(&program, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&program, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        std::os::unix::fs::symlink(&program, bin.join("tenawa")).unwrap();
+        std::fs::copy(&program, other.join("tenawa")).unwrap();
+
+        let process = |path: &Path, running: Option<&Path>| Process {
+            env: vec![("PATH".to_string(), path.display().to_string())],
+            program: running.map(Path::to_path_buf),
+            ..Process::default()
+        };
+        // The link on PATH leads to this program: the link is what is written down.
+        assert_eq!(program_path(&process(&bin, Some(&program))), Some(bin.join("tenawa")));
+        // Another tenawa on PATH is not this program.
+        assert_eq!(program_path(&process(&other, Some(&program))), Some(program.clone()));
+        // Nothing on PATH: the program file itself.
+        assert_eq!(program_path(&process(&root, Some(&program))), Some(program.clone()));
+        // Without a full path there is nothing to write down.
+        assert_eq!(program_path(&process(&bin, None)), None);
+        assert_eq!(program_path(&process(&bin, Some(Path::new("tenawa")))), None);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}

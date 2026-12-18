@@ -60,8 +60,9 @@ pub enum EngineError {
     /// The engine sent something that is not the documented protocol.
     #[error("unexpected engine answer: {0}")]
     Protocol(String),
-    /// Something that cannot work on this operating system yet (Windows:
-    /// how to talk to the engine there is not decided). Nothing was done.
+    /// Something that cannot work on this operating system yet. Nothing was done. (Nothing in this
+    /// crate makes it any more: talking to the engine and starting it both work on Windows. The
+    /// variant stays for the tool-facing mapping below.)
     #[error("{what} is not supported on Windows yet")]
     Unsupported { what: String },
 }
@@ -69,12 +70,6 @@ pub enum EngineError {
 impl EngineError {
     pub(crate) fn down(reason: impl Into<String>) -> EngineError {
         EngineError::Down { reason: reason.into() }
-    }
-
-    /// The answer of an operation that has no Windows counterpart yet.
-    #[cfg(windows)]
-    pub(crate) fn unsupported(what: impl Into<String>) -> EngineError {
-        EngineError::Unsupported { what: what.into() }
     }
 
     /// The engine's stable `data.kind` of a refusal, unchanged.

@@ -354,11 +354,27 @@ async fn serve_as<S: Seam>(
     }
     // What the service itself would do about a stopped engine is decided per
     // round from the settings; the configuration only says where and how.
-    let engine_config = EngineConfig::from_env(process.engine_lookup(), EngineStart::External)
-        .ok_or(ServeError::NoEngineLocation)?;
+    let engine_config = engine_configuration(process).ok_or(ServeError::NoEngineLocation)?;
     // The one place that makes the engine handle (the shape may put a fence around it).
     let engine: Arc<dyn Engine> = Arc::new(SocketEngine::new(engine_config.socket.clone()));
     run_as(seam, context, signals, place, kept, engine, engine_config).await
+}
+
+/// Where the engine is and how it is started, for this process. On Unix the engine gets what the
+/// login shell gives it, so only the variables that locate it are read ([`EngineConfig::from_env`]).
+/// Windows has no login shell: the engine is given the whole environment of this process, less what
+/// is tenawa's own and a terminal's ([`EngineConfig::for_windows`]), which is why that
+/// constructor is handed the whole of it here, by the one place that holds it.
+fn engine_configuration(process: &Process) -> Option<EngineConfig> {
+    #[cfg(windows)]
+    {
+        let whole = process.env.iter().cloned().collect();
+        Some(EngineConfig::for_windows(&whole, EngineStart::External))
+    }
+    #[cfg(not(windows))]
+    {
+        EngineConfig::from_env(process.engine_lookup(), EngineStart::External)
+    }
 }
 
 /// What [`serve_as`] does once it has the engine: put the service together for `place` as the
@@ -1534,6 +1550,17 @@ mod handed_in {
     /// Start the body of a service of `profile` (as `serve_as` does after it made the engine,
     /// which here is a fake) in a folder of its own. `prepare` sets up the store and the engine.
     async fn running(profile: Profile, name: &str, prepare: impl FnOnce(&Store, &FakeEngine)) -> Running {
+        running_with(profile, name, |_, _| {}, prepare).await
+    }
+
+    /// [`running`], and `configure` changes the configuration of the engine (it is handed the folder of the
+    /// test) before the service gets it.
+    async fn running_with(
+        profile: Profile,
+        name: &str,
+        configure: impl FnOnce(&Path, &mut EngineConfig),
+        prepare: impl FnOnce(&Store, &FakeEngine),
+    ) -> Running {
         let folder = Folder(scratch(name));
         let dirs = Dirs { config: folder.0.join("config"), data: folder.0.join("data") };
         let store = Store::open(&dirs).unwrap();
@@ -1541,13 +1568,14 @@ mod handed_in {
         prepare(&store, &fake);
         let process = process_in(&folder.0);
         let place = Place::read(&store, &process).unwrap();
-        let engine_config = EngineConfig {
+        let mut engine_config = EngineConfig {
             socket: folder.0.join("engine.sock"),
             program: PathBuf::from("hc"),
             login_shell: PathBuf::from("/bin/sh"),
             env: Default::default(),
             start: EngineStart::External,
         };
+        configure(&folder.0, &mut engine_config);
         let (seam, connections, stop) = handed_in();
         let said = Said::default();
         let log = Log::to(said.clone(), Arc::new(SystemClock));
@@ -1930,27 +1958,151 @@ mod handed_in {
         service.stopped().await.unwrap();
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn under_the_local_profile_the_engine_is_never_started() {
-        // The settings say the service starts the engine, and the engine is down.
-        let service = running(Profile::LocalReadOnly, "never-start", |store, fake| {
-            store.update_settings(|settings| settings.engine_start = Some(EngineStart::Own)).unwrap();
-            fake.set_down(true);
-        })
-        .await;
-        service.let_the_jobs_run().await;
+    /// A configuration whose start can only fail, and that shows when it was tried: on Unix the program
+    /// is a script that leaves a line in the file `tries` of the folder and fails (the login shell has the
+    /// folder for a home, so that it reads nobody's profile, and no engine program of the computer is
+    /// ever run); on Windows the socket of the configuration is not the path of a pipe, which the start refuses
+    /// before it looks for a program, so that nothing is run at all.
+    fn engine_that_cannot_start(folder: &Path, config: &mut EngineConfig) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let program = folder.join("engine");
+            let script = format!("#!/bin/sh\necho tried >> '{}'\nexit 1\n", folder.join("tries").display());
+            fs::write(&program, script).unwrap();
+            fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+            config.program = program;
+            config.env = [("HOME".to_string(), folder.display().to_string())].into();
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (folder, config);
+        }
+    }
+
+    /// How many times the program of [`engine_that_cannot_start`] was run (always 0 where it cannot be).
+    fn starts_tried(service: &Running) -> usize {
+        fs::read_to_string(service._folder.0.join("tries")).map_or(0, |tries| tries.lines().count())
+    }
+
+    #[tokio::test]
+    async fn under_the_local_profile_the_engine_is_started_when_and_only_when_the_setting_says_self() {
+        // The setting says the service starts the engine, and the engine is down. The first round of the
+        // engine job runs before the service listens, so by the time it is ready the start was tried (and
+        // here it fails, which is how it is seen).
+        let service =
+            running_with(Profile::LocalReadOnly, "start-self", engine_that_cannot_start, |store, fake| {
+                store.update_settings(|settings| settings.engine_start = Some(EngineStart::Own)).unwrap();
+                fake.set_down(true);
+            })
+            .await;
         let said = service.said.text();
-        assert!(!said.contains("could not be started") && !said.contains("started the engine"), "{said}");
-        // It says so, once, and it is the last error for as long as the engine is away.
-        assert_eq!(said.matches("does not start an engine").count(), 1, "{said}");
+        assert_eq!(said.matches("The engine could not be started: ").count(), 1, "{said}");
+        // Where the program can be run, it was run: the start was really tried, not only said.
+        #[cfg(unix)]
+        assert!(starts_tried(&service) >= 1, "the start command was not run: {said}");
+        // The sentence of where to choose belongs to an engine that nobody was asked about.
+        assert!(!said.contains("nothing was chosen"), "{said}");
+        // It is the last error, with the engine's own words.
         let status = service.ask("status", json!({})).await;
         assert!(
             status["result"]["last_error"]["message"]
                 .as_str()
-                .is_some_and(|words| words.contains("does not start")),
+                .is_some_and(|words| words.starts_with("The engine could not be started: ")),
             "{status}"
         );
         service.stopped().await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn nothing_is_started_when_no_choice_or_the_choice_external_was_made() {
+        // (shape, what the settings say, whether the sentence of where to choose is said)
+        let cases = [
+            (Profile::LocalReadOnly, None, true),
+            (Profile::LocalReadOnly, Some(EngineStart::External), false),
+            (Profile::Full, None, false),
+            (Profile::Full, Some(EngineStart::External), false),
+        ];
+        for (number, (profile, setting, says_where)) in cases.into_iter().enumerate() {
+            let service = running_with(
+                profile,
+                &format!("start-not-chosen-{number}"),
+                engine_that_cannot_start,
+                |store, fake| {
+                    store.update_settings(|settings| settings.engine_start = setting).unwrap();
+                    fake.set_down(true);
+                },
+            )
+            .await;
+            // Hours of rounds, one every few seconds: nothing is tried in any of them.
+            service.let_the_jobs_run().await;
+            let said = service.said.text();
+            assert!(
+                !said.contains("could not be started") && !said.contains("started the engine"),
+                "{profile:?} {setting:?}: {said}"
+            );
+            assert_eq!(starts_tried(&service), 0, "{profile:?} {setting:?}: a start command was run");
+            // The sentence is the one thing that is said, and only once, for as long as the engine is away.
+            let sentence = crate::upkeep::where_to_choose(&service.store.settings_path());
+            assert_eq!(
+                said.matches(&sentence).count(),
+                usize::from(says_where),
+                "{profile:?} {setting:?}: {said}"
+            );
+            let status = service.ask("status", json!({})).await;
+            assert_eq!(
+                status["result"]["last_error"]["message"].as_str() == Some(sentence.as_str()),
+                says_where,
+                "{profile:?} {setting:?}: {status}"
+            );
+            service.stopped().await.unwrap();
+        }
+    }
+
+    /// The one function that runs a start (`upkeep::engine_round`) starts nothing unless the setting says `self`,
+    /// whoever calls it, and runs the start when it does (the program of the configuration can only fail).
+    #[tokio::test]
+    async fn the_start_of_the_engine_is_run_only_when_the_setting_says_self() {
+        let folder = Folder(scratch("start-by-setting"));
+        fs::create_dir_all(&folder.0).unwrap();
+        let mut config = EngineConfig {
+            socket: folder.0.join("engine.sock"),
+            program: PathBuf::from("hc"),
+            login_shell: PathBuf::from("/bin/sh"),
+            env: Default::default(),
+            start: EngineStart::External,
+        };
+        engine_that_cannot_start(&folder.0, &mut config);
+        let tries = || fs::read_to_string(folder.0.join("tries")).map_or(0, |tries| tries.lines().count());
+        for setting in [None, Some(EngineStart::External)] {
+            let started = crate::upkeep::engine_round(&config, setting, Duration::from_secs(20)).await;
+            assert!(matches!(started, Ok(None)), "{setting:?}: {started:?}");
+            assert_eq!(tries(), 0, "{setting:?}: a start command was run");
+        }
+        let started =
+            crate::upkeep::engine_round(&config, Some(EngineStart::Own), Duration::from_secs(20)).await;
+        assert!(started.is_err(), "{started:?}");
+        // (Windows refuses the socket of this configuration, which is not the path of a pipe, before it looks for
+        // a program: nothing is run there, and the start is an error all the same.)
+        #[cfg(unix)]
+        assert_eq!(tries(), 1);
+    }
+
+    #[test]
+    fn the_sentences_of_the_engine_job_say_what_the_code_knows() {
+        use crate::upkeep::{started_line, where_to_choose};
+        assert_eq!(
+            where_to_choose(Path::new("a-folder").join("settings.toml").as_path()),
+            format!(
+                "The engine is not running and nothing was chosen about starting it: tenawa starts the engine only when `engine_start` is set to `\"self\"` in the settings file {} (add the line `engine_start = \"self\"` if there is none; the line stands at the top of the file, before any `[section]`). Nothing was started.",
+                Path::new("a-folder").join("settings.toml").display()
+            )
+        );
+        assert_eq!(started_line(None), "started the engine (engine_start is `self`)");
+        assert_eq!(
+            started_line(Some(Path::new("a-folder"))),
+            "started the engine (engine_start is `self`): `herdr-core.exe` was found in a-folder on PATH"
+        );
     }
 
     #[tokio::test]
@@ -2052,9 +2204,8 @@ mod handed_in {
         assert_eq!(ops, ["call", "hide", "unhide", "status", "leave", "channel_next", "channel_ack"]);
         assert!(!assembly.dispatcher.local_read_only());
         // The rules of the shape: today's.
-        assert!(Profile::Full.serves_a_joined_computer() && Profile::Full.may_start_the_engine());
+        assert!(Profile::Full.serves_a_joined_computer());
         assert!(!Profile::LocalReadOnly.serves_a_joined_computer());
-        assert!(!Profile::LocalReadOnly.may_start_the_engine());
         // The full profile asks the operating system whether a holder is there.
         #[cfg(unix)]
         {

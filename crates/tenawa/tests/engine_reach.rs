@@ -3,7 +3,14 @@
 //! platform: on Windows the only command that talks to the engine by itself is `status` (and
 //! `doctor`, through it), and it sends `hello` and nothing else. Every other place that makes a
 //! direct client belongs to a command that Windows refuses up front (`NEEDS_UNIX`) or to the
-//! service, which Windows does not start. A new place fails here until it is decided.
+//! service, which runs on Windows in the shape that only reads (decision 0102). A new place fails
+//! here until it is decided.
+//!
+//! Starting the engine on Windows (`tenawa_engine::ensure_running` finds `herdr-core.exe` on `PATH` and
+//! runs it without a window) was run on a runner (runs 50213799200 and 50223389444: throwaway Windows
+//! computers of GitHub, never a person's computer). The one place that may call it is the upkeep of the
+//! service: no command starts an engine. The service calls it on every shape, when the setting
+//! `engine_start` is `self` (the service did so on a runner in run 50223389444).
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -94,4 +101,35 @@ fn status_sends_hello_and_nothing_else() {
     for refused in [".call(", ".list(", ".run(", ".send(", ".read(", ".describe(", "ensure_running"] {
         assert!(!code.iter().any(|line| line.contains(refused)), "status uses `{refused}`");
     }
+}
+
+#[test]
+fn the_only_place_that_starts_the_engine_is_the_upkeep_of_the_service() {
+    // `ensure_running` exists for Windows as well as for Unix; no command and no other part of the product
+    // starts an engine: a place that calls it fails here until it is decided, whatever the system.
+    let mut files = Vec::new();
+    for entry in fs::read_dir(root().join("crates")).unwrap() {
+        let source = entry.unwrap().path().join("src");
+        if source.is_dir() && !source.to_string_lossy().contains("tenawa-testkit") {
+            rust_files(&source, &mut files);
+        }
+    }
+    let mut callers: Vec<String> = files
+        .iter()
+        .filter(|path| !path.to_string_lossy().contains("tenawa-engine"))
+        .filter(|path| {
+            fs::read_to_string(path)
+                .unwrap()
+                .lines()
+                .filter(|line| !line.trim_start().starts_with("//"))
+                .any(|line| line.contains("ensure_running("))
+        })
+        .map(|path| path.strip_prefix(root()).unwrap().to_string_lossy().replace('\\', "/"))
+        .collect();
+    callers.sort();
+    assert_eq!(
+        callers,
+        ["crates/tenawa/src/upkeep.rs"],
+        "a place that starts the engine was added or removed: only the upkeep of the service may"
+    );
 }

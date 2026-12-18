@@ -1970,6 +1970,7 @@ fn the_windows_job_of_the_check_builds_the_guard_runs_the_engine_tests_and_count
             "crates/tenawa-engine/tests/windows_medium.rs",
             "crates/tenawa-store/tests/windows_medium.rs",
             "crates/tenawa-engine/tests/windows_job.rs",
+            "crates/tenawa-engine/tests/windows_start.rs",
             "crates/tenawa-testkit/tests/windows_job.rs",
         ]
         .iter()
@@ -2269,7 +2270,7 @@ fn the_windows_job_runs_the_body_and_the_shapes_of_the_service_and_counts_what_r
     let cli = "crates/tenawa/src/cli/mod.rs";
     let serve = "crates/tenawa/src/cli/serve.rs";
     let mcp = "crates/tenawa/src/cli/mcp.rs";
-    let named: [(&str, &str, &str); 28] = [
+    let named: [(&str, &str, &str); 31] = [
         ("the_service_body_runs_over_a_listener_that_is_handed_in", body, "mod handed_in {"),
         ("the_local_read_only_profile_runs_three_jobs_and_four_ops", body, "mod handed_in {"),
         ("a_windows_service_sends_only_reading_methods_and_rm", body, "mod handed_in {"),
@@ -2288,7 +2289,14 @@ fn the_windows_job_runs_the_body_and_the_shapes_of_the_service_and_counts_what_r
         ("a_named_other_host_is_host_unknown_under_the_local_profile", body, "mod handed_in {"),
         ("a_joined_place_does_not_serve_under_the_local_profile", body, "mod handed_in {"),
         ("the_full_profile_is_what_unix_serves_today", body, "mod handed_in {"),
-        ("under_the_local_profile_the_engine_is_never_started", body, "mod handed_in {"),
+        (
+            "under_the_local_profile_the_engine_is_started_when_and_only_when_the_setting_says_self",
+            body,
+            "mod handed_in {",
+        ),
+        ("nothing_is_started_when_no_choice_or_the_choice_external_was_made", body, "mod handed_in {"),
+        ("the_start_of_the_engine_is_run_only_when_the_setting_says_self", body, "mod handed_in {"),
+        ("the_sentences_of_the_engine_job_say_what_the_code_knows", body, "mod handed_in {"),
         ("the_declarations_are_the_registered_tools_in_table_order", assembly, "mod tests {"),
         ("on_every_system_but_windows_the_stdio_list_is_the_whole_list_unchanged", assembly, "mod tests {"),
         (
@@ -2346,10 +2354,10 @@ fn the_windows_job_runs_the_body_and_the_shapes_of_the_service_and_counts_what_r
         let module_head = module_head.trim_end().trim_end_matches("#[cfg(test)]").trim_end();
         assert!(!module_head.ends_with("#[cfg(unix)]"), "the module of `{name}` is for Unix only");
     }
-    // The module `handed_in` holds the eleven tests (a test added to it that is not counted by name is seen).
+    // The module `handed_in` holds the fourteen tests (a test added to it that is not counted by name is seen).
     let text = fs::read_to_string(root().join(body)).unwrap();
     let module = &text[text.find("mod handed_in {").unwrap()..];
-    assert_eq!(module.matches("#[tokio::test").count() + module.matches("#[test]").count(), 11);
+    assert_eq!(module.matches("#[tokio::test").count() + module.matches("#[test]").count(), 14);
     // The modules of the command line hold four, two and one tests (the last is the stdio server's), which the job names (a test added to one of them that
     // is not counted by name is seen).
     for (file, module, tests) in
@@ -2484,8 +2492,129 @@ fn the_finder_of_tests_sees_every_test_of_a_file_also_in_an_inline_module_and_wi
     assert!(bodies[1].1.contains("{}") && !bodies[1].1.contains("fn c"), "{:?}", bodies[1]);
 }
 
-/// The real `tenawa.exe serve`, through the rig, at the ordinary level: the nineteen tests of `windows_serve.rs`
-/// (fourteen of the service, two of the command line at the ordinary level and three building blocks that they stand on) and the
+/// The start of the engine on Windows (`crates/tenawa-engine/tests/windows_start.rs`): the eight
+/// tests are counted by name, each says its fixed line (the job DEMANDS it, with its value), each says it only after
+/// its last assertion, every child is an ignored test, and the file names no folder of its own. The job itself never
+/// starts an engine (its steps hold no `herdr-core.exe server`): only these tests do, through the guard of the test
+/// space.
+#[test]
+fn the_windows_job_counts_the_eight_tests_of_the_start_of_the_engine_and_demands_their_lines() {
+    let (_, windows) = check_jobs();
+    let list_of = |marker: &str| {
+        let from = windows.find(marker).unwrap_or_else(|| panic!("the job has no `{marker}`"));
+        windows[from..from + windows[from..].find("\n          )").unwrap()].to_string()
+    };
+    let names = list_of("$names = @(");
+    let start_names = list_of("$startNames = @(");
+    let demanded_from = windows.find("$demanded = @{").expect("the table of the demanded lines");
+    let demanded =
+        &windows[demanded_from..demanded_from + windows[demanded_from..].find("\n          }").unwrap()];
+    let text = fs::read_to_string(root().join("crates/tenawa-engine/tests/windows_start.rs")).unwrap();
+    let tests: Vec<(String, String)> =
+        test_functions(&text).into_iter().filter(|(name, _)| !name.starts_with("rig_child_")).collect();
+    let said: [(&str, &str); 8] = [
+        (
+            "ensure_running_starts_an_engine_and_its_pipe_is_the_accounts",
+            "ENGINE-STARTED=by-tenawa pipe=owner-me",
+        ),
+        ("the_engine_outlives_the_process_that_started_it", "ENGINE-OUTLIVES-STARTER=yes"),
+        ("a_ctrl_break_to_the_starter_does_not_reach_the_engine", "ENGINE-SURVIVES-CTRL-BREAK=yes"),
+        (
+            "ensure_running_on_a_running_engine_is_already_running_and_starts_nothing",
+            "ALREADY-RUNNING=started-nothing",
+        ),
+        ("what_a_second_server_start_of_a_running_session_does", "SECOND-SERVER-START=exit="),
+        ("no_program_on_the_path_is_said_and_nothing_is_started", "NO-PROGRAM=said started-nothing"),
+        (
+            "a_name_taken_by_another_pipe_is_a_failed_start_and_gets_no_byte",
+            "START-NAME-TAKEN=failed planted=0-bytes",
+        ),
+        (
+            "what_tenawa_keeps_for_itself_does_not_reach_the_engine",
+            "ENGINE-ENVIRONMENT=tenawa-names-withheld",
+        ),
+    ];
+    // Every test of the file is one of the eight, and the other way round.
+    assert_eq!(
+        tests.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>(),
+        said.iter().map(|(name, _)| *name).collect::<Vec<_>>(),
+        "the tests of windows_start.rs are not the eight that the job names, in that order"
+    );
+    for (name, line) in said {
+        assert!(names.contains(&format!("'{name}'")), "the job does not count `{name}`");
+        assert!(start_names.contains(&format!("'{name}'")), "the job does not look for the line of `{name}`");
+        assert!(
+            demanded.contains(&format!("'{name}' = @('{line}")),
+            "the job does not demand `{line}` of `{name}`"
+        );
+        let body = &tests.iter().find(|(found, _)| found == name).unwrap().1;
+        // The start of the line as the test prints it: the whole fixed part (the report line prints its numbers).
+        let printed = format!("println!(\"{line}");
+        assert_eq!(body.matches(&printed).count(), 1, "`{name}` does not say `{line}` exactly once");
+        let said_at = body.find(&printed).unwrap();
+        // The line is said after the last assertion of the test.
+        assert!(
+            body.rfind("assert").is_none_or(|last| last < said_at),
+            "`{name}` asserts after it said its line"
+        );
+        // A failure starts with the test's own word, and nothing says `unknown`: only the report line tells what was
+        // seen, and that test fails when nothing could be seen.
+        let word = line.split('=').next().unwrap();
+        assert!(body.contains(&format!("Scene::new(\"{word}\")")), "`{name}` has not the scene of `{word}`");
+        assert!(!body.contains("=unknown"), "`{name}` says `unknown`");
+    }
+    // The test that reports asserts nothing about the values it reports (the engine may do what it likes), but fails
+    // when the engine could not be started or the command could not be run.
+    let report = &tests[4].1;
+    assert!(
+        report.contains("could not be started") && report.contains("could not be run"),
+        "the test that reports does not fail when nothing could be seen"
+    );
+    assert!(!report.contains("assert"), "the test that reports asserts what it reports");
+    // The children are ignored tests that do nothing without the rig of a parent in their scratch folder.
+    let lines: Vec<&str> = text.lines().collect();
+    let children: Vec<usize> = lines
+        .iter()
+        .enumerate()
+        .filter(|(_, line)| line.contains("async fn rig_child_"))
+        .map(|(at, _)| at)
+        .collect();
+    assert_eq!(children.len(), 3, "the file has {} children, not the three that it needs", children.len());
+    for at in children {
+        let before = lines[at.saturating_sub(4)..at].join("\n");
+        assert!(
+            before.contains("#[ignore"),
+            "a child test of windows_start.rs is not ignored: {}",
+            lines[at]
+        );
+        assert!(
+            lines[at + 1].contains("start_as_a_child("),
+            "a child test of windows_start.rs does not ask for its parent first: {}",
+            lines[at + 1]
+        );
+    }
+    // The folders are the space's, nothing is ended by a number, and the file starts no engine program itself.
+    let code: String =
+        text.lines().filter(|line| !line.trim_start().starts_with("//")).collect::<Vec<_>>().join("\n");
+    assert!(
+        !code.contains("TENAWA_DATA_DIR") && !code.contains("LOCALAPPDATA") && !code.contains("temp_dir()"),
+        "a test names a folder of its own: the folders are the space's"
+    );
+    for forbidden in ["taskkill", "TerminateProcess", "Command::new(\"herdr", "Command::new(\"hc"] {
+        assert!(
+            !code.contains(forbidden),
+            "windows_start.rs says `{forbidden}`: it never ends or starts an engine itself"
+        );
+    }
+    // The job does not start an engine itself.
+    assert!(
+        !windows.to_lowercase().contains("herdr-core.exe server"),
+        "the Windows job starts the engine itself"
+    );
+}
+
+/// The real `tenawa.exe serve`, through the rig, at the ordinary level: the twenty-two tests of `windows_serve.rs`
+/// (seventeen of the service, two of the command line at the ordinary level and three building blocks that they stand on) and the
 /// tests of the client and of the pipe that came before them are counted by name, and each of them says its fixed
 /// lines, which the counting step DEMANDS (a test that ran to `ok` without one of them fails the step). The lines that
 /// may say `unknown` are five, and no other test of the file says it. The commands that run the three files are the
@@ -2531,7 +2660,13 @@ fn the_windows_job_runs_the_real_service_and_demands_the_lines_of_its_tests() {
                 ("no_service_is_server_unreachable_and_nothing_is_made", &["NO-SERVICE="]),
                 ("the_service_pipe_refuses_a_remote_client", &["REMOTE="]),
                 ("serve_ends_on_ctrl_break_and_a_new_serve_starts", &["SERVE-SHUTDOWN="]),
-                ("engine_start_self_is_answered_with_a_message_and_starts_nothing", &["ENGINE-START-SELF="]),
+                (
+                    "serve_with_engine_start_self_starts_the_engine_and_overview_lists_its_session",
+                    &["ENGINE-START-SELF="],
+                ),
+                ("the_engine_that_serve_started_answers_after_serve_ended", &["ENGINE-AFTER-SERVE="]),
+                ("serve_without_a_choice_starts_nothing_and_says_where_to_choose", &["ENGINE-START-NONE="]),
+                ("serve_says_once_that_the_engine_program_is_not_on_the_path", &["ENGINE-NO-PROGRAM="]),
                 ("nothing_listens_on_tcp_or_udp_while_serve_runs", &["NO-LISTENER="]),
                 ("the_serve_command_refuses_in_an_elevated_window_and_makes_nothing", &["SERVE-AT-HIGH="]),
                 ("stdio_mcp_lists_only_the_reading_tools_and_look_answers", &["STDIO-MCP="]),
@@ -2763,7 +2898,7 @@ fn the_windows_job_runs_the_real_service_and_demands_the_lines_of_its_tests() {
     // the `fn`), so a test of the other kind is seen too.
     let text = fs::read_to_string(root().join("crates/tenawa/tests/windows_serve.rs")).unwrap();
     let in_file = test_functions(&text);
-    assert_eq!(in_file.len(), 19, "{:?}", in_file.iter().map(|(name, _)| name).collect::<Vec<_>>());
+    assert_eq!(in_file.len(), 22, "{:?}", in_file.iter().map(|(name, _)| name).collect::<Vec<_>>());
     for (name, _) in &in_file {
         assert!(demanded.contains(&format!("'{name}' = @(")), "`{name}` has no demanded line");
     }
@@ -2841,14 +2976,16 @@ fn the_windows_job_runs_the_real_service_and_demands_the_lines_of_its_tests() {
     );
     // The job has the time for the serial tests of the real service when each of them runs into the limits of 90 s
     // twice (the service is not ready, then a command does not answer), which is 3.5 minutes apiece. The file has
-    // nineteen tests (the stdio MCP test and the doctor test among them wait at most 90 s for each answer, so they
-    // too are two limits of 90 s at the worst): 19 x 3.5 = 66.5, rounded up to 67
-    // minutes. A cold build and the steps before the tests of the service take up to 30 more: 97. The floor is 100
-    // (three minutes of what the sum does not know), and the limit of the job is 110, ten more than the floor, so
-    // that a run that is red from end to end still ends with a summary instead of being cut off by the limit.
-    const PLANNED_TESTS: u32 = 19;
+    // twenty-two tests (the stdio MCP test and the doctor test among them wait at most 90 s for each answer, so they
+    // too are two limits of 90 s at the worst), and the eight tests of the start of the engine
+    // (`crates/tenawa-engine/tests/windows_start.rs`) are weighed the same although their longest
+    // waits are far shorter: 30 x 3.5 = 105 minutes. A cold build and the steps before the tests take up to 30 more:
+    // 135. The floor is 138 (three minutes of what the sum does not know), and the limit of the job is 148, ten more
+    // than the floor (it was 134 for 121 before), so that a run that is red from end to end still ends with a summary
+    // instead of being cut off by the limit.
+    const PLANNED_TESTS: u32 = 22 + 8;
     let worst_minutes = (PLANNED_TESTS * 7).div_ceil(2) + 30;
-    assert_eq!(worst_minutes, 97, "the arithmetic of the time of the Windows job changed");
+    assert_eq!(worst_minutes, 135, "the arithmetic of the time of the Windows job changed");
     let limit: u32 = windows
         .lines()
         .find_map(|line| line.trim().strip_prefix("timeout-minutes:"))
@@ -3304,8 +3441,9 @@ fn every_wait_of_the_tests_of_the_real_service_says_its_tries_and_its_last_answe
             "`{name}` waits and does not say its last answer when it runs out"
         );
         // What the last try saw is kept by the wait itself (`last = ...` in the closure, after the declaration), and
-        // for the service, whose last answer is what it said by then, it is made after the wait from what it said.
-        if name == "serve" {
+        // for the service, whose last answer is what it said by then, it is made after the wait from what it said
+        // (the wait of the service is in `serve_with`, which `serve` hands its own environment to).
+        if name == "serve" || name == "serve_with" {
             assert!(
                 function.contains("let last = format!(") && function.contains("stderr=["),
                 "`serve` waits and does not say what the service said"
@@ -3447,9 +3585,9 @@ fn the_tests_of_the_command_line_at_high_and_of_the_changing_tools_ask_what_they
 fn the_summary_of_the_windows_job_copies_the_rig_lines_and_the_retry_line() {
     let (_, windows) = check_jobs();
     for needed in [
-        "if (($line -match '^(RIG|RETRY|INHERITED|JOB|GRANDCHILD|PIPE-AT-MEDIUM|ENGINE-AT-MEDIUM|SHUTDOWN)=') -or ($line -match '^RIG-TOKENS ') -or ($line -match '^(SERVE-STATUS|OVERVIEW-LOOK|CHANGING-TOOLS|HIDE|CLI-AT-HIGH|SERVICE-PIPE|NAME-TAKEN|SECOND-SERVE|NO-SERVICE|REMOTE|SERVE-SHUTDOWN|ENGINE-START-SELF|NO-LISTENER|SERVE-AT-HIGH|STORE-AT-MEDIUM|VALUE-AT-HIGH|SETTINGS-AT-MEDIUM|STDIO-MCP|DOCTOR-AT-MEDIUM|SERVE-REFUSAL|MASKS|WEDGE|RESTART-WITH-CLIENT|LARGE-ANSWER|LARGE-ANSWER-WAITS|LARGE-ANSWER-UNREAD-AT-RETURN|SETTLE-SENDS-NOTHING|CARRIES|BUSY|PIPE-LOST|STOP-REQUEST)=') -or ($line -match 'failed: (SETTLE-SENDS-NOTHING|CARRIES|LARGE-ANSWER|LARGE-ANSWER-WAITS|BUSY|PIPE-LOST|STOP-REQUEST)=') -or ($line -match '^(CLIENT-TALKS|CLIENT-REFUSES|NO-VALUE|NO-PIPE|BUSY-FREED|BUSY-STAYS|CASE-NOT-BUILT) ')) {",
+        "if (($line -match '^(RIG|RETRY|INHERITED|JOB|GRANDCHILD|PIPE-AT-MEDIUM|ENGINE-AT-MEDIUM|SHUTDOWN)=') -or ($line -match '^RIG-TOKENS ') -or ($line -match '^(SERVE-STATUS|OVERVIEW-LOOK|CHANGING-TOOLS|HIDE|CLI-AT-HIGH|SERVICE-PIPE|NAME-TAKEN|SECOND-SERVE|NO-SERVICE|REMOTE|SERVE-SHUTDOWN|ENGINE-START-SELF|ENGINE-AFTER-SERVE|ENGINE-START-NONE|ENGINE-NO-PROGRAM|NO-LISTENER|SERVE-AT-HIGH|STORE-AT-MEDIUM|VALUE-AT-HIGH|SETTINGS-AT-MEDIUM|STDIO-MCP|DOCTOR-AT-MEDIUM|SERVE-REFUSAL|MASKS|WEDGE|RESTART-WITH-CLIENT|LARGE-ANSWER|LARGE-ANSWER-WAITS|LARGE-ANSWER-UNREAD-AT-RETURN|SETTLE-SENDS-NOTHING|CARRIES|BUSY|PIPE-LOST|STOP-REQUEST)=') -or ($line -match 'failed: (SETTLE-SENDS-NOTHING|CARRIES|LARGE-ANSWER|LARGE-ANSWER-WAITS|BUSY|PIPE-LOST|STOP-REQUEST)=') -or ($line -match '^(CLIENT-TALKS|CLIENT-REFUSES|NO-VALUE|NO-PIPE|BUSY-FREED|BUSY-STAYS|CASE-NOT-BUILT) ') -or ($line -match '^(ENGINE-STARTED|ENGINE-OUTLIVES-STARTER|ENGINE-SURVIVES-CTRL-BREAK|ALREADY-RUNNING|SECOND-SERVER-START|NO-PROGRAM|START-NAME-TAKEN|ENGINE-ENVIRONMENT)=')) {",
         "$retryNames = @('a_file_held_open_is_replaced_after_a_retry')",
-        "$lineNames = @($rigNames) + @($retryNames) + @($serviceNames) + @($serveNames)",
+        "$lineNames = @($rigNames) + @($retryNames) + @($serviceNames) + @($serveNames) + @($startNames)",
         "$infoNames = @('an_administrators_owned_file_with_the_exact_list_is_taken_back')",
         "$shownNames = @($firstNames) + @(@($lineNames) + @($infoNames) | Where-Object { $firstNames -notcontains $_ })",
         "foreach ($name in $shownNames) {",

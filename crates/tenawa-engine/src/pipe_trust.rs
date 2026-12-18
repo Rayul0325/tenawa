@@ -21,6 +21,7 @@
 //! without a byte. Another administrator can forge the Administrators-owner
 //! case; that is accepted, an administrator can already do anything.
 
+use tenawa_core::EngineStart;
 use tenawa_core::descriptor::read_descriptor;
 pub use tenawa_core::descriptor::{
     Caller, Who, elevated_from_token_elevation, sid_from_token_user, sid_to_string,
@@ -253,7 +254,7 @@ pub enum Choice {
 /// phrases that [`is_access_denied_reason`] looks for. The sentences below are built from them, so what says it
 /// and what reads it cannot drift apart (a test builds each sentence and asks the reader).
 const DENIED_EXACT: &str = "may not open it";
-const DENIED_AMONG: &str = "may not be opened by this account";
+pub(crate) const DENIED_AMONG: &str = "may not be opened by this account";
 
 /// The reason when the pipe that `HC_SOCKET` names exists and Windows refused to open it.
 pub fn exact_pipe_denied_reason(name: &str) -> String {
@@ -289,6 +290,113 @@ pub fn is_access_denied_reason(reason: &str) -> bool {
     reason.contains(DENIED_EXACT) || reason.contains(DENIED_AMONG)
 }
 
+/// Why a pipe that holds the engine's name cannot be used, in kinds and counts and the words of the rule (never a
+/// pipe name, an account or a value), so that what is said of it to a person is built from this and cannot carry a
+/// name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PipeRefusal {
+    /// More than one pipe of this account passes the rule: which one is the engine's is not known.
+    Ambiguous,
+    /// No pipe can be used: how many opened and fail the rule (`first` is the reason of the first), how many
+    /// Windows refused to open for this account, and, when both counts are nought, `first` is what else is so.
+    Unusable { not_the_engine: usize, denied: usize, first: String },
+    /// Something else, in words that name nothing (the pipes cannot be listed, a pipe cannot be opened).
+    Other(String),
+}
+
+/// The refusal that a choice that could not use any pipe comes to (`None` for a choice that uses one or is
+/// undecided because a pipe is busy). `first_refusal` is the reason of the first pipe that failed the rule.
+pub fn refusal_of_choice(choice: Choice, first_refusal: &str) -> Option<PipeRefusal> {
+    match choice {
+        Choice::Use(_) | Choice::Busy { .. } => None,
+        Choice::Ambiguous => Some(PipeRefusal::Ambiguous),
+        Choice::NoneUsable { not_the_engine, denied } => {
+            Some(PipeRefusal::Unusable { not_the_engine, denied, first: first_refusal.to_string() })
+        }
+    }
+}
+
+/// What looking at the engine's pipe once came to (nothing is ever sent by a look).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PipeLook {
+    /// The pipe is there and passes the rule: it is the engine of this account.
+    Trusted,
+    /// No pipe of the engine's name is there.
+    Absent,
+    /// A pipe is there and every instance of it is in use, so it could not be judged.
+    Busy,
+    /// A pipe holds the name and cannot be used.
+    Refused(PipeRefusal),
+}
+
+/// What to do about starting the engine after the first look.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BeforeStart {
+    /// The engine is there: nothing is run.
+    AlreadyRunning,
+    /// Nothing is run, and this is what is so (it names no pipe).
+    Refuse(String),
+    /// No pipe holds the name and the choice allows it: the engine program is run.
+    Start,
+}
+
+/// The decision after the first look. A pipe that holds the engine's name and is not the engine of this account (or
+/// is busy, or may not be opened, or is one of several) stops the start whatever `engine_start` is, and is said as
+/// what it is: only with no pipe at all does a choice other than `self` say that the engine is not running.
+pub fn before_start(seen: &PipeLook, start: EngineStart) -> BeforeStart {
+    match seen {
+        PipeLook::Trusted => BeforeStart::AlreadyRunning,
+        PipeLook::Busy => BeforeStart::Refuse(
+            "no engine was started: a pipe of the engine's name shape is there and every instance of it is in use, so \
+             which engine it is is not known (nothing was sent)"
+                .to_string(),
+        ),
+        PipeLook::Refused(refusal) => {
+            BeforeStart::Refuse(format!("no engine was started: {}", refusal_in_words(refusal)))
+        }
+        PipeLook::Absent if start != EngineStart::Own => {
+            BeforeStart::Refuse("the engine is not running and `engine_start` is `external`".to_string())
+        }
+        PipeLook::Absent => BeforeStart::Start,
+    }
+}
+
+/// What is so of a pipe that holds the name and cannot be used, for the person who reads a failed start: one
+/// sentence part, without a pipe name. A pipe this account may not open says what can be done about it.
+pub fn refusal_in_words(refusal: &PipeRefusal) -> String {
+    match refusal {
+        PipeRefusal::Ambiguous => "more than one pipe of this account passes the check for this session, so which \
+             one is the engine is not known (nothing was sent to any of them); name the one you mean in `HC_SOCKET`"
+            .to_string(),
+        PipeRefusal::Unusable { not_the_engine: 0, denied: 0, first } => {
+            format!("a pipe of the engine's name shape could not be used: {first}")
+        }
+        PipeRefusal::Unusable { not_the_engine, denied, first } => {
+            let mut parts = Vec::new();
+            if *not_the_engine > 0 {
+                parts.push(format!(
+                    "{not_the_engine} pipe(s) of the engine's name shape are not the engine of this account (the first: {first})"
+                ));
+            }
+            if *denied > 0 {
+                parts.push(format!(
+                    "{denied} pipe(s) of the engine's name shape {DENIED_AMONG} (nothing was sent to {}): it is the engine \
+                     of another account, or of this account with higher rights",
+                    if *denied == 1 { "it" } else { "them" }
+                ));
+            }
+            let way_out = if *denied > 0 {
+                "; two ways out: start the engine by hand from an ordinary window of this account (once the engine that \
+                 holds the name has ended), or use another session name through `HC_SESSION`"
+            } else {
+                "; use another session name through `HC_SESSION`, or end the engine that holds the name"
+            };
+            format!("{}{way_out}", parts.join("; "))
+        }
+        PipeRefusal::Other(why) => format!("a pipe of the engine's name shape could not be used: {why}"),
+    }
+}
+
 /// The choice. A trusted pipe is used only when nothing else is undecided: a pipe that is busy
 /// might be a second one that passes, so the answer is not known until it is not busy. Two that
 /// pass are refused, busy or not.
@@ -321,6 +429,128 @@ mod tests {
 
     fn entry(who: Who) -> Entry {
         Entry { who, allow: true }
+    }
+
+    #[test]
+    fn what_is_done_after_the_first_look_depends_on_the_pipe_and_then_on_the_choice() {
+        use tenawa_core::EngineStart::{External, Own};
+        for start in [Own, External] {
+            assert_eq!(before_start(&PipeLook::Trusted, start), BeforeStart::AlreadyRunning);
+            // A pipe that holds the name stops the start, said as what it is, for either choice.
+            for seen in [
+                PipeLook::Busy,
+                PipeLook::Refused(PipeRefusal::Ambiguous),
+                PipeLook::Refused(PipeRefusal::Unusable {
+                    not_the_engine: 1,
+                    denied: 0,
+                    first: "x".to_string(),
+                }),
+                PipeLook::Refused(PipeRefusal::Unusable {
+                    not_the_engine: 0,
+                    denied: 1,
+                    first: String::new(),
+                }),
+            ] {
+                let BeforeStart::Refuse(said) = before_start(&seen, start) else {
+                    panic!("{seen:?} {start:?}")
+                };
+                assert!(said.starts_with("no engine was started: "), "{said}");
+                assert!(!said.contains("is not running") && !said.contains("external"), "{said}");
+            }
+        }
+        // No pipe: the choice decides.
+        assert_eq!(before_start(&PipeLook::Absent, Own), BeforeStart::Start);
+        assert_eq!(
+            before_start(&PipeLook::Absent, External),
+            BeforeStart::Refuse("the engine is not running and `engine_start` is `external`".to_string())
+        );
+        // Each kind is worded by its own words.
+        let said = |refusal| match before_start(&PipeLook::Refused(refusal), Own) {
+            BeforeStart::Refuse(said) => said,
+            other => panic!("{other:?}"),
+        };
+        assert!(said(PipeRefusal::Ambiguous).contains("more than one pipe of this account passes"));
+        assert!(
+            said(PipeRefusal::Unusable { not_the_engine: 0, denied: 1, first: String::new() })
+                .contains("start the engine by hand")
+        );
+        let busy = match before_start(&PipeLook::Busy, Own) {
+            BeforeStart::Refuse(said) => said,
+            other => panic!("{other:?}"),
+        };
+        assert!(busy.contains("in use"), "{busy}");
+    }
+
+    #[test]
+    fn a_choice_that_uses_no_pipe_is_said_by_its_kind() {
+        use Outcome::{Busy, Denied, NotTheEngine, Trusted};
+        let refusal = |outcomes: &[Outcome]| refusal_of_choice(choose(outcomes), "first");
+        assert_eq!(refusal(&[Trusted]), None);
+        assert_eq!(refusal(&[Busy]), None);
+        assert_eq!(refusal(&[Trusted, Trusted]), Some(PipeRefusal::Ambiguous));
+        assert_eq!(
+            refusal(&[NotTheEngine, Denied, Denied]),
+            Some(PipeRefusal::Unusable { not_the_engine: 1, denied: 2, first: "first".to_string() })
+        );
+        assert_eq!(
+            refusal(&[Denied]),
+            Some(PipeRefusal::Unusable { not_the_engine: 0, denied: 1, first: "first".to_string() })
+        );
+    }
+
+    #[test]
+    fn a_refused_start_says_what_is_so_in_each_case_and_names_no_pipe() {
+        let name = "herdr-core-someone-work.sock";
+        // Two engines of this account: not "not the engine of this account".
+        let two = refusal_in_words(&PipeRefusal::Ambiguous);
+        assert!(
+            two.contains("more than one pipe of this account passes") && two.contains("HC_SOCKET"),
+            "{two}"
+        );
+        assert!(!two.contains("not the engine of this account"), "{two}");
+        // A pipe that fails the rule.
+        let not_it = refusal_in_words(&PipeRefusal::Unusable {
+            not_the_engine: 1,
+            denied: 0,
+            first: "its access list does not name SYSTEM (nothing was sent to it)".to_string(),
+        });
+        assert!(
+            not_it.contains("are not the engine of this account") && not_it.contains("does not name SYSTEM")
+        );
+        assert!(not_it.contains("HC_SESSION") && !is_access_denied_reason(&not_it), "{not_it}");
+        // A pipe this account may not open: the two ways out, and the words the readers of access denied know.
+        let denied =
+            refusal_in_words(&PipeRefusal::Unusable { not_the_engine: 0, denied: 2, first: String::new() });
+        assert!(is_access_denied_reason(&denied), "{denied}");
+        assert!(denied.contains("start the engine by hand from an ordinary window"), "{denied}");
+        assert!(denied.contains("`HC_SESSION`") && denied.contains("2 pipe(s)"), "{denied}");
+        assert!(!denied.contains("not the engine of this account (the first"), "{denied}");
+        // Both kinds at once say both, and the ways out.
+        let both =
+            refusal_in_words(&PipeRefusal::Unusable { not_the_engine: 1, denied: 1, first: "x".to_string() });
+        assert!(
+            both.contains("are not the engine of this account") && both.contains("may not be opened"),
+            "{both}"
+        );
+        assert!(both.contains("ordinary window") && both.contains("HC_SESSION"), "{both}");
+        // Nothing counted: what else is so.
+        let other = refusal_in_words(&PipeRefusal::Unusable {
+            not_the_engine: 0,
+            denied: 0,
+            first: "it could not be opened: broken".to_string(),
+        });
+        assert_eq!(
+            other,
+            "a pipe of the engine's name shape could not be used: it could not be opened: broken"
+        );
+        assert!(refusal_in_words(&PipeRefusal::Other("x".to_string())).ends_with(": x"));
+        // No text names a pipe.
+        for said in [&two, &not_it, &denied, &both, &other] {
+            assert!(
+                !said.contains(name) && !said.contains("herdr-core") && !said.contains(r"\\.\pipe"),
+                "{said}"
+            );
+        }
     }
 
     #[test]

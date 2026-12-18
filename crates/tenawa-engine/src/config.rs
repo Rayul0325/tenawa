@@ -18,6 +18,16 @@ const DEFAULT_SESSION: &str = "default";
 const FALLBACK_SHELL: &str = "/bin/sh";
 /// The variable that names the user's runtime folder.
 const RUNTIME_DIR_KEY: &str = "XDG_RUNTIME_DIR";
+/// The engine program on Windows: found in the folders of `PATH` ([`find_on_path`]), never in the
+/// current folder, and run by its absolute path.
+pub const WINDOWS_PROGRAM: &str = "herdr-core.exe";
+/// The variable that lists the folders the program is looked for in. On an ordinary Windows computer
+/// its name is `Path`: it is matched without regard to case.
+const PATH_KEY: &str = "PATH";
+/// The beginnings of the names of the variables that the engine on Windows never gets: those of
+/// tenawa itself and the identity of a terminal the service may be running in (matched without
+/// regard to case).
+const NOT_FOR_THE_ENGINE: [&str; 2] = ["TENAWA_", "HC_TERMINAL_"];
 
 /// The variables [`EngineConfig::from_env`] hands to the login shell that
 /// starts the engine: who and where the person is, and where the engine keeps
@@ -49,19 +59,38 @@ pub const START_ENV_KEYS: [&str; 20] = [
 
 /// Everything needed to reach this computer's engine and, when allowed, to
 /// start it. No field is read from the process behind the caller's back.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// `Debug` never prints the VALUES of `env` (on Windows it holds the whole environment of the service, which
+/// may hold secrets): it names the variables.
+#[derive(Clone, PartialEq, Eq)]
 pub struct EngineConfig {
     /// The engine's Unix socket.
     pub socket: PathBuf,
-    /// The engine program. A bare name (`hc`) is found by the login shell.
+    /// The engine program. A bare name (`hc`) is found by the login shell. On Windows it is
+    /// [`WINDOWS_PROGRAM`], which is looked for in the folders of the `PATH` in `env`.
     pub program: PathBuf,
     /// The person's login shell; it starts the engine so that the engine gets
-    /// the login environment.
+    /// the login environment. Windows has none: the field is empty there and nothing reads it.
     pub login_shell: PathBuf,
-    /// The complete environment handed to that login shell.
+    /// The complete environment handed to that login shell. On Windows it is the environment the
+    /// engine itself is started with ([`environment_for_the_engine`]), and its `PATH` is where the
+    /// engine program is looked for.
     pub env: BTreeMap<String, String>,
     /// Who may start a stopped engine.
     pub start: EngineStart,
+}
+
+impl std::fmt::Debug for EngineConfig {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("EngineConfig")
+            .field("socket", &self.socket)
+            .field("program", &self.program)
+            .field("login_shell", &self.login_shell)
+            .field("env_names", &self.env.keys().collect::<Vec<_>>())
+            .field("start", &self.start)
+            .finish()
+    }
 }
 
 impl EngineConfig {
@@ -90,6 +119,139 @@ impl EngineConfig {
             start,
         })
     }
+}
+
+impl EngineConfig {
+    /// The configuration on Windows, from the WHOLE environment of the process, which the entry
+    /// point hands in (nothing is read from the process here either). Windows has no login shell
+    /// to give the engine a login environment, so the engine is started with the environment of
+    /// this process less what is tenawa's own ([`environment_for_the_engine`]). The pipe is looked
+    /// for by the session of `HC_SESSION`, or named by `HC_SOCKET` ([`windows_socket_path_from`],
+    /// which reads no other variable). The program is [`WINDOWS_PROGRAM`]; it is found when the
+    /// engine is to be started, in the `PATH` of `env`, and not here.
+    ///
+    /// `HC_SESSION` and `HC_SOCKET` are looked up by that spelling, as everywhere else, and an empty
+    /// value counts as unset for them (it is still handed on to the engine).
+    pub fn for_windows(whole: &BTreeMap<String, String>, start: EngineStart) -> EngineConfig {
+        EngineConfig {
+            socket: windows_socket_path_from(|key| whole.get(key).cloned()),
+            program: PathBuf::from(WINDOWS_PROGRAM),
+            login_shell: PathBuf::new(),
+            env: environment_for_the_engine(whole),
+            start,
+        }
+    }
+}
+
+/// The environment the engine is started with on Windows: everything of `whole` except
+///
+/// - the variables whose names begin with `TENAWA_` or `HC_TERMINAL_`, in any case (`Tenawa_x` is dropped
+///   as well as `TENAWA_X`), and
+/// - every spelling of `PATH` but the one that [`find_on_path`] reads (Windows names are not
+///   case-sensitive, so an environment that holds both `PATH` and `Path` is one a person built by hand;
+///   the engine gets the very variable that was searched for the program, and not the other).
+///
+/// `HC_SESSION` and `HC_SOCKET` stay: they name the engine's pipe.
+///
+/// A pure function: the environment is handed in.
+pub fn environment_for_the_engine(whole: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+    let dropped = |name: &str| {
+        NOT_FOR_THE_ENGINE
+            .iter()
+            .any(|prefix| name.get(..prefix.len()).is_some_and(|head| head.eq_ignore_ascii_case(prefix)))
+    };
+    let path = path_name(whole);
+    whole
+        .iter()
+        .filter(|(name, _)| !dropped(name))
+        .filter(|(name, _)| !name.eq_ignore_ascii_case(PATH_KEY) || Some(*name) == path)
+        .map(|(name, value)| (name.clone(), value.clone()))
+        .collect()
+}
+
+/// The name of the variable that lists the folders: the first in the order of the map that is `PATH` in any
+/// case. The one rule for which spelling counts: [`find_on_path`] reads it and [`environment_for_the_engine`]
+/// keeps it.
+fn path_name(env: &BTreeMap<String, String>) -> Option<&String> {
+    env.keys().find(|name| name.eq_ignore_ascii_case(PATH_KEY))
+}
+
+/// The first `program` that `is_file` says is a file, in the folders of the `PATH` of `env`, in the
+/// order they are listed. The `PATH` is read by the rules of Windows on every system (a `;` between
+/// entries, a `"` opens and closes a stretch in which a `;` is no separator), so that what is tested on
+/// another system is what runs on Windows.
+///
+/// - The variable is found by its name without regard to case (an ordinary Windows computer calls
+///   it `Path`); when two spellings are there, the first in the order of the map ([`path_name`]).
+/// - Only ABSOLUTE folders count: `C:\dir` (or `C:/dir`), `\\?\C:\dir`, `\\server\share\dir`. Skipped are an
+///   empty entry, a relative one (`bin`, `.`, `..`), one that is relative to a drive (`C:bin`) or to the
+///   root of the current drive (`\foo`), and one in quotes (`"C:\dir"`): Windows would look for a bare name in
+///   the current folder first, which is where a program that a person did not choose may be, and what is
+///   not plainly a place is not looked in.
+/// - An entry is a folder and only that: the program is looked for INSIDE it (`<entry>\<program>`), so a
+///   folder that is itself named like the program is never the program.
+/// - The current folder is never looked at: with no `PATH`, or no folder that holds the program,
+///   the answer is `None`, whatever `is_file` would say of the bare name.
+///
+/// A pure function: whether a file is there is the question `is_file` answers, so that this is
+/// tested on every system.
+pub fn find_on_path(
+    env: &BTreeMap<String, String>,
+    program: &str,
+    is_file: impl Fn(&Path) -> bool,
+) -> Option<PathBuf> {
+    let folders = env.get(path_name(env)?)?;
+    path_entries(folders)
+        .into_iter()
+        .filter(|entry| is_windows_absolute(entry))
+        .map(|entry| {
+            let divider = if entry.ends_with(['\\', '/']) { "" } else { "\\" };
+            PathBuf::from(format!("{entry}{divider}{program}"))
+        })
+        .find(|candidate| is_file(candidate))
+}
+
+/// The entries of a `PATH` value, split as Windows does: at each `;` outside a quoted stretch. The quotes
+/// stay in the entry (an entry that has one is not looked in: [`is_windows_absolute`]).
+fn path_entries(value: &str) -> Vec<&str> {
+    let mut entries = Vec::new();
+    let (mut start, mut quoted) = (0, false);
+    for (at, character) in value.char_indices() {
+        match character {
+            '"' => quoted = !quoted,
+            ';' if !quoted => {
+                entries.push(&value[start..at]);
+                start = at + 1;
+            }
+            _ => {}
+        }
+    }
+    entries.push(&value[start..]);
+    entries
+}
+
+/// Whether an entry of `PATH` plainly names a place whatever the current folder and drive are.
+fn is_windows_absolute(entry: &str) -> bool {
+    fn drive_absolute(text: &str) -> bool {
+        let bytes = text.as_bytes();
+        bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && matches!(bytes[2], b'\\' | b'/')
+    }
+    if entry.contains('"') {
+        return false;
+    }
+    if let Some(rest) = entry.strip_prefix(r"\\?\") {
+        return drive_absolute(rest) || rest.get(..4).is_some_and(|head| head.eq_ignore_ascii_case(r"UNC\"));
+    }
+    if let Some(rest) = entry.strip_prefix(r"\\") {
+        // `\\server\share`: a name for the server and one for the share (`\\.\` and the like are devices).
+        let mut names = rest.split('\\');
+        return names.next().is_some_and(|server| !server.is_empty() && server != "." && server != "?")
+            && names.next().is_some_and(|share| !share.is_empty());
+    }
+    drive_absolute(entry)
 }
 
 /// The engine socket, by the engine's own rule: `$HC_SOCKET`, else
@@ -417,6 +579,261 @@ mod tests {
         let config =
             EngineConfig::from_env(lookup(&[("HC_SESSION", "tw1a2b3c4d")]), EngineStart::External).unwrap();
         assert_eq!(config.socket, PathBuf::from(r"\\.\pipe\herdr-core-*-tw1a2b3c4d.sock"));
+    }
+
+    // ---- the engine program and its environment on Windows (pure, so they run everywhere)
+
+    fn map(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
+        pairs.iter().map(|(key, value)| ((*key).to_string(), (*value).to_string())).collect()
+    }
+
+    /// A `PATH` value of Windows listing `entries`.
+    fn path_of(entries: &[&str]) -> String {
+        entries.join(";")
+    }
+
+    /// The program is there in exactly these files (whole paths, as `find_on_path` builds them).
+    fn files<'a>(there: &'a [&'a str]) -> impl Fn(&Path) -> bool + 'a {
+        move |file: &Path| there.iter().any(|known| file == Path::new(known))
+    }
+
+    #[test]
+    fn the_program_is_found_when_the_variable_is_named_path_in_any_case() {
+        let value = path_of(&[r"C:\elsewhere", r"C:\tools\engine"]);
+        let is_file = files(&[r"C:\tools\engine\herdr-core.exe"]);
+        for name in ["PATH", "Path", "path", "pAtH"] {
+            let env = map(&[(name, &value), ("OTHER", "x")]);
+            assert_eq!(
+                find_on_path(&env, "herdr-core.exe", &is_file),
+                Some(PathBuf::from(r"C:\tools\engine\herdr-core.exe")),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn relative_and_empty_entries_are_skipped() {
+        let skipped = ["", ".", "..", "bin", r"tools\bin", "bin/x"];
+        // Every file is "there" except the bare name (which stands for the current folder, see the next test): only
+        // the rule about the entries keeps the relative ones out.
+        let is_file = |file: &Path| file != Path::new("herdr-core.exe");
+        let only_those = path_of(&skipped);
+        assert_eq!(find_on_path(&map(&[("PATH", &only_those)]), "herdr-core.exe", is_file), None);
+        // An absolute entry after them is still found: the skipped ones do not end the search.
+        let mut entries = skipped.to_vec();
+        entries.push(r"C:\tools");
+        assert_eq!(
+            find_on_path(&map(&[("PATH", &path_of(&entries))]), "herdr-core.exe", is_file),
+            Some(PathBuf::from(r"C:\tools\herdr-core.exe"))
+        );
+    }
+
+    #[test]
+    fn an_entry_that_is_relative_to_a_drive_or_to_the_root_or_in_quotes_is_not_a_folder_to_look_in() {
+        // Every file is there: only the shape of the entry decides. (`C:bin` is the folder `bin` of the current
+        // folder of the drive C, `\foo` is `foo` at the root of the current drive, and an entry in quotes is not plainly a
+        // place.)
+        let is_file = |_: &Path| true;
+        for entry in [
+            "C:bin",
+            "C:",
+            r"\foo",
+            r"\",
+            "/foo",
+            r#""C:\tools""#,
+            r#""C:\tools"#,
+            r#"C:\to"ols"#,
+            r"%SystemRoot%\system32",
+            r"\\.\pipe",
+            r"\\server",
+            r"\\",
+        ] {
+            let env = map(&[("PATH", entry)]);
+            assert_eq!(find_on_path(&env, "herdr-core.exe", is_file), None, "{entry}");
+        }
+        // What is absolute is found, in each of its forms.
+        for (entry, expected) in [
+            (r"C:\tools", r"C:\tools\herdr-core.exe"),
+            ("c:/tools", r"c:/tools\herdr-core.exe"),
+            (r"C:\tools\", r"C:\tools\herdr-core.exe"),
+            (r"D:\", r"D:\herdr-core.exe"),
+            (r"\\?\C:\tools", r"\\?\C:\tools\herdr-core.exe"),
+            (r"\\server\share\tools", r"\\server\share\tools\herdr-core.exe"),
+        ] {
+            let env = map(&[("PATH", entry)]);
+            assert_eq!(
+                find_on_path(&env, "herdr-core.exe", is_file),
+                Some(PathBuf::from(expected)),
+                "{entry}"
+            );
+        }
+        // A `;` inside quotes does not separate: the stretch is one entry, which has a quote, so it is skipped
+        // (the folder that stands between the `;` is not looked in); the entry after it is found.
+        let env = map(&[("PATH", r#""x;C:\inquotes;y""#)]);
+        assert_eq!(find_on_path(&env, "herdr-core.exe", is_file), None);
+        let env = map(&[("PATH", r#""C:\a;C:\b";C:\c"#)]);
+        assert_eq!(
+            find_on_path(&env, "herdr-core.exe", is_file),
+            Some(PathBuf::from(r"C:\c\herdr-core.exe"))
+        );
+    }
+
+    #[test]
+    fn a_folder_that_is_named_like_the_program_is_not_the_program() {
+        // `C:\x\herdr-core.exe` is a folder here (it is on the PATH as an entry): the program is looked for inside
+        // it, and the entry itself is never asked about.
+        let asked = std::cell::RefCell::new(Vec::new());
+        let is_file = |file: &Path| {
+            asked.borrow_mut().push(file.to_path_buf());
+            file == Path::new(r"C:\y\herdr-core.exe")
+        };
+        let env = map(&[("PATH", r"C:\x\herdr-core.exe;C:\y")]);
+        assert_eq!(
+            find_on_path(&env, "herdr-core.exe", is_file),
+            Some(PathBuf::from(r"C:\y\herdr-core.exe"))
+        );
+        assert_eq!(
+            *asked.borrow(),
+            [PathBuf::from(r"C:\x\herdr-core.exe\herdr-core.exe"), PathBuf::from(r"C:\y\herdr-core.exe")]
+        );
+        // With nothing in the other folders the answer is none, not the folder.
+        let env = map(&[("PATH", r"C:\x\herdr-core.exe")]);
+        assert_eq!(find_on_path(&env, "herdr-core.exe", files(&[r"C:\x\herdr-core.exe"])), None);
+    }
+
+    #[test]
+    fn the_current_folder_is_never_looked_at() {
+        // The bare name is a file (it would be one in the current folder), and no folder of the
+        // variable holds the program: the answer is none. With no variable at all, the same.
+        let is_file = |file: &Path| file == Path::new("herdr-core.exe");
+        assert_eq!(find_on_path(&BTreeMap::new(), "herdr-core.exe", is_file), None);
+        assert_eq!(find_on_path(&map(&[("PATH", r"C:\elsewhere")]), "herdr-core.exe", is_file), None);
+    }
+
+    #[test]
+    fn the_first_folder_that_holds_the_program_wins() {
+        let env = map(&[("PATH", r"C:\empty;C:\one;C:\two")]);
+        let there = files(&[r"C:\one\herdr-core.exe", r"C:\two\herdr-core.exe"]);
+        assert_eq!(
+            find_on_path(&env, "herdr-core.exe", there),
+            Some(PathBuf::from(r"C:\one\herdr-core.exe"))
+        );
+    }
+
+    #[test]
+    fn no_folder_with_the_program_is_none() {
+        let env = map(&[("PATH", r"C:\one;C:\two")]);
+        assert_eq!(find_on_path(&env, "herdr-core.exe", |_| false), None);
+    }
+
+    #[test]
+    fn the_variable_that_is_searched_is_the_one_the_engine_gets() {
+        // Two spellings, which only a hand-built environment has: the first in the order of the map is read, and the
+        // engine's environment keeps that one and not the other, so that the two agree whichever is asked.
+        let whole =
+            map(&[("Path", r"C:\second"), ("PATH", r"C:\first"), ("path", r"C:\third"), ("HOME", "h")]);
+        let there =
+            files(&[r"C:\first\herdr-core.exe", r"C:\second\herdr-core.exe", r"C:\third\herdr-core.exe"]);
+        let found = find_on_path(&whole, "herdr-core.exe", &there);
+        assert_eq!(found, Some(PathBuf::from(r"C:\first\herdr-core.exe")));
+        let engine = environment_for_the_engine(&whole);
+        assert_eq!(engine, map(&[("PATH", r"C:\first"), ("HOME", "h")]));
+        assert_eq!(find_on_path(&engine, "herdr-core.exe", &there), found);
+        // Whatever the spelling, one is kept and it is the one that is read.
+        for name in ["Path", "path", "pAtH"] {
+            let whole = map(&[(name, r"C:\only"), ("OTHER", "o")]);
+            assert_eq!(environment_for_the_engine(&whole), whole, "{name}");
+        }
+    }
+
+    #[test]
+    fn the_debug_of_the_configuration_never_prints_a_value_of_the_environment() {
+        let whole = map(&[
+            ("HC_SESSION", "work"),
+            ("API_TOKEN", "value-that-must-not-show-1"),
+            ("Path", r"C:\value-that-must-not-show-2"),
+            ("TENAWA_X", "value-that-must-not-show-3"),
+        ]);
+        for config in [
+            EngineConfig::for_windows(&whole, EngineStart::Own),
+            EngineConfig::from_env(
+                |key| match key {
+                    "HOME" => Some("/home/h".to_string()),
+                    "SSH_AUTH_SOCK" => Some("value-that-must-not-show-4".to_string()),
+                    other => whole.get(other).cloned(),
+                },
+                EngineStart::Own,
+            )
+            .unwrap(),
+        ] {
+            assert!(!config.env.is_empty());
+            for shown in [format!("{config:?}"), format!("{config:#?}"), format!("{:?}", Some(&config))] {
+                assert!(!shown.contains("must-not-show"), "{shown}");
+                assert!(shown.contains("EngineConfig") && shown.contains("env_names"), "{shown}");
+            }
+        }
+        // The names are said (they are no secret), and the other fields are as they were.
+        let shown = format!("{:?}", EngineConfig::for_windows(&whole, EngineStart::External));
+        assert!(shown.contains("API_TOKEN") && shown.contains("External"), "{shown}");
+    }
+
+    #[test]
+    fn the_engine_gets_the_environment_less_what_is_tenawas_and_a_terminals() {
+        let whole = map(&[
+            ("tenawa_x", "1"),
+            ("TENAWA_CONFIG_DIR", "2"),
+            ("Tenawa_Data_Dir", "3"),
+            ("Hc_Terminal_y", "4"),
+            ("HC_TERMINAL_ID", "5"),
+            ("hc_terminal_socket", "6"),
+        ]);
+        assert_eq!(environment_for_the_engine(&whole), BTreeMap::new());
+    }
+
+    #[test]
+    fn everything_else_of_the_environment_goes_to_the_engine_as_it_is() {
+        let kept = map(&[
+            ("Path", r"C:\Windows"),
+            ("SystemRoot", r"C:\Windows"),
+            ("HC_SESSION", "work"),
+            ("HC_SOCKET", r"\\.\pipe\x"),
+            ("HC_TERMINALS", "a name that only starts like one of them"),
+            ("TENAWA", "no underscore"),
+            ("MY_TENAWA_X", "inside, not at the start"),
+            ("APPDATA", "a"),
+            ("EMPTY", ""),
+            ("ünï", "not ascii"),
+        ]);
+        assert_eq!(environment_for_the_engine(&kept), kept);
+    }
+
+    #[test]
+    fn the_configuration_on_windows_names_the_pipe_and_hands_the_engine_its_environment() {
+        let whole = map(&[
+            ("Path", r"C:\tools"),
+            ("HC_SESSION", "work"),
+            ("TENAWA_DATA_DIR", r"C:\data"),
+            ("HC_TERMINAL_ID", "t1"),
+        ]);
+        let config = EngineConfig::for_windows(&whole, EngineStart::Own);
+        assert_eq!(config.socket, PathBuf::from(r"\\.\pipe\herdr-core-*-work.sock"));
+        assert_eq!(config.program, PathBuf::from("herdr-core.exe"));
+        assert_eq!(config.start, EngineStart::Own);
+        // The environment is the one the function makes (what it drops is tested above), and not the whole one.
+        assert_eq!(config.env, environment_for_the_engine(&whole));
+        assert_ne!(config.env, whole);
+        assert_eq!(config.env.get("Path").map(String::as_str), Some(r"C:\tools"));
+        // A named pipe wins, and nothing is looked up in the environment of the process: the only
+        // variables read are the two that name the pipe.
+        let named = map(&[("HC_SOCKET", r"\\.\pipe\mine"), ("HC_SESSION", "work")]);
+        assert_eq!(
+            EngineConfig::for_windows(&named, EngineStart::External).socket,
+            PathBuf::from(r"\\.\pipe\mine")
+        );
+        assert_eq!(
+            EngineConfig::for_windows(&BTreeMap::new(), EngineStart::External).socket,
+            PathBuf::from(r"\\.\pipe\herdr-core-*-default.sock")
+        );
     }
 
     #[test]

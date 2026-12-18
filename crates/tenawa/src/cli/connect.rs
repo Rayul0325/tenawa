@@ -187,7 +187,8 @@ impl Blocked {
                     "the service of this computer did not answer, so nothing can be approved here. To start it:",
                     "이 컴퓨터의 서비스가 답하지 않아서 여기서는 아무것도 승인할 수 없습니다. 켜려면:"
                 ),
-                service_start_hint(lang)
+                // (`connect` is refused on Windows, so it is never said there.)
+                service_start_hint(lang, false)
             ),
             Blocked::NotListening => lang
                 .pick(

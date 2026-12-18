@@ -10,6 +10,9 @@
 //!   sender could not send the break" is `unknown`.
 //! - [`judge_job_of_a_service_that_started_nothing`]: the job of a service whose settings say `engine_start = self`
 //!   holds the service and, at most, console hosts.
+//! - [`judge_job_of_a_service_that_started_the_engine`]: the job of a service whose settings say `engine_start =
+//!   self` holds the service and the process that serves the engine's pipe (found by its number, not by its image
+//!   name: the guard in front of the engine and the engine are both `herdr-core.exe`).
 //! - [`judge_planted_pipe`]: a pipe planted under the service's name gets no byte, and the command line says, in the
 //!   sentence of the way that the planted end saw, that it met that pipe (refused on opening, or refused after the
 //!   check); any other sentence means it never looked at the planted pipe and fails.
@@ -120,6 +123,73 @@ pub fn judge_job_of_a_service_that_started_nothing(
     } else {
         Err(format!("the service started something: {}", others.join("; ")))
     }
+}
+
+/// What the job of a service that started the engine held, besides the service and the engine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StartedJob {
+    /// Console hosts (the service and the engine each have a console).
+    pub console_hosts: usize,
+    /// Everything else (what the engine runs for a session, for one).
+    pub others: usize,
+}
+
+/// Judge the processes of the job of a service that started the engine. `own` is the process number of the
+/// service, `engine` the process number of the process that serves the engine's pipe (the one the space holds a
+/// handle to), `listed` every process of the job as `(number, image file name when it could be read)`.
+///
+/// The service must be there, and so must the engine: that the process which serves the pipe is inside the job of
+/// the service is what shows that the service started it (nothing else of the test ever started an engine of that
+/// session). The engine is found by its NUMBER, and its image must be `herdr-core.exe`: the guard in front of the
+/// engine has the same image name, so a count of images by name would mix the two up (what is judged is the one
+/// process that the caller names, and not that no other `herdr-core.exe` is listed). Nothing else is judged: a
+/// console host or a program that the engine runs for a session is no failure, and the job is not asked whether the
+/// guard has ended.
+///
+/// # Errors
+///
+/// Why the job does not show that the service started the engine.
+pub fn judge_job_of_a_service_that_started_the_engine(
+    own: u32,
+    engine: u32,
+    listed: &[(u32, Option<String>)],
+) -> Result<StartedJob, String> {
+    if !listed.iter().any(|(pid, _)| *pid == own) {
+        return Err(format!(
+            "the service (process {own}) is not among the {} processes of its job",
+            listed.len()
+        ));
+    }
+    if engine == own {
+        return Err(format!(
+            "the process that serves the engine's pipe is the service itself (process {own})"
+        ));
+    }
+    let Some((_, image)) = listed.iter().find(|(pid, _)| *pid == engine) else {
+        return Err(format!(
+            "the process that serves the engine's pipe (process {engine}) is not among the {} processes of the job of the service: the service did not start it",
+            listed.len()
+        ));
+    };
+    match image.as_deref().map(str::to_ascii_lowercase) {
+        Some(name) if name == "herdr-core.exe" => {}
+        Some(name) => {
+            return Err(format!("the process that serves the engine's pipe (process {engine}) runs {name}"));
+        }
+        None => {
+            return Err(format!(
+                "the process that serves the engine's pipe (process {engine}) runs an image that could not be read"
+            ));
+        }
+    }
+    let rest = listed.iter().filter(|(pid, _)| *pid != own && *pid != engine);
+    let console_hosts = rest
+        .clone()
+        .filter(|(_, image)| {
+            image.as_deref().is_some_and(|name| CONSOLE_HOSTS.contains(&name.to_ascii_lowercase().as_str()))
+        })
+        .count();
+    Ok(StartedJob { console_hosts, others: rest.count() - console_hosts })
 }
 
 /// The sentence of the command line when the pipe with the service's name exists and this account may not open it
@@ -519,6 +589,51 @@ mod tests {
         assert!(judge_job_of_a_service_that_started_nothing(7, &lookalike).is_err());
         // A path is never kept: only the name that was given is said.
         assert!(!why.contains('\\'));
+    }
+
+    #[test]
+    fn the_engine_is_found_in_the_job_of_the_service_by_its_number_and_not_by_the_name_of_its_image() {
+        // The guard ran first and has ended (it is not listed); the engine is the process that serves the pipe.
+        let started = job(&[(7, Some("tenawa.exe")), (8, Some("conhost.exe")), (9, Some("herdr-core.exe"))]);
+        assert_eq!(
+            judge_job_of_a_service_that_started_the_engine(7, 9, &started),
+            Ok(StartedJob { console_hosts: 1, others: 0 })
+        );
+        // What the engine runs for a session is no failure, and is counted apart from the hosts.
+        let with_session = job(&[
+            (7, Some("tenawa.exe")),
+            (9, Some("Herdr-Core.exe")),
+            (10, Some("cmd.exe")),
+            (11, Some("OpenConsole.exe")),
+            (12, None),
+        ]);
+        assert_eq!(
+            judge_job_of_a_service_that_started_the_engine(7, 9, &with_session),
+            Ok(StartedJob { console_hosts: 1, others: 2 })
+        );
+    }
+
+    #[test]
+    fn a_job_without_the_engine_that_serves_the_pipe_does_not_show_that_the_service_started_it() {
+        // A second process with the same image name is no engine: the one that serves the pipe is not in the job.
+        let guard_left_behind = job(&[(7, Some("tenawa.exe")), (8, Some("herdr-core.exe"))]);
+        let why = judge_job_of_a_service_that_started_the_engine(7, 9, &guard_left_behind).unwrap_err();
+        assert!(why.contains("process 9") && why.contains("did not start it"), "{why}");
+        let why = judge_job_of_a_service_that_started_the_engine(7, 8, &job(&[(8, Some("herdr-core.exe"))]))
+            .unwrap_err();
+        assert!(why.contains("not among"), "{why}");
+        let why = judge_job_of_a_service_that_started_the_engine(7, 7, &job(&[(7, Some("tenawa.exe"))]))
+            .unwrap_err();
+        assert!(why.contains("the service itself"), "{why}");
+        let other_image = job(&[(7, Some("tenawa.exe")), (9, Some("cmd.exe"))]);
+        let why = judge_job_of_a_service_that_started_the_engine(7, 9, &other_image).unwrap_err();
+        assert!(why.contains("runs cmd.exe"), "{why}");
+        let unreadable = job(&[(7, Some("tenawa.exe")), (9, None)]);
+        let why = judge_job_of_a_service_that_started_the_engine(7, 9, &unreadable).unwrap_err();
+        assert!(why.contains("could not be read"), "{why}");
+        // A name that only contains the engine's is not it.
+        let lookalike = job(&[(7, Some("tenawa.exe")), (9, Some("not-herdr-core.exe"))]);
+        assert!(judge_job_of_a_service_that_started_the_engine(7, 9, &lookalike).is_err());
     }
 
     const NOT_OPENED: &str = "A pipe with the name of the tenawa service exists and this account may not open it. Nothing was sent. If it is not yours, delete the `service-pipe` file";

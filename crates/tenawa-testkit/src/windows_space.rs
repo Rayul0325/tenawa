@@ -32,6 +32,14 @@ pub const ENV_ENGINE_PROGRAM: &str = "TENAWA_TEST_HC";
 /// Overrides where scratch folders are created.
 pub const ENV_TMP: &str = "TENAWA_TEST_TMP";
 
+/// The name the guard goes by in the folder that [`EngineSpace::engine_program_folder`] makes: the name of the
+/// engine program that the product looks for on `PATH`.
+pub const ENGINE_PROGRAM_NAME: &str = "herdr-core.exe";
+/// The folder of the space that holds that copy.
+const PROGRAM_FOLDER: &str = "engine-by-name";
+/// The folder of the space that holds a stand-in under the same name ([`EngineSpace::stand_in_program_folder`]).
+const STAND_IN_FOLDER: &str = "engine-stand-in";
+
 const ROOT_PREFIX: &str = "tnw-";
 const SESSION_PREFIX: &str = "tw";
 const PIPE_FOLDER: &str = r"\\.\pipe\";
@@ -264,6 +272,129 @@ impl EngineSpace {
         if let Some(held) = self.engine_process.take() {
             held.end_tree();
         }
+    }
+
+    /// The folder of this space that holds a copy of the guard under the name of the engine program
+    /// ([`ENGINE_PROGRAM_NAME`]), made when it is asked for. A program of the product that looks for the engine
+    /// program on its `PATH` and finds this folder first finds the guard, which refuses every session but this
+    /// space's and runs the real engine only inside the space (see [`crate::guard`]).
+    ///
+    /// # Errors
+    ///
+    /// When the folder or the copy cannot be made.
+    pub fn engine_program_folder(&self) -> io::Result<PathBuf> {
+        let folder = self.root.join(PROGRAM_FOLDER);
+        fs::create_dir_all(&folder)?;
+        let copy = folder.join(ENGINE_PROGRAM_NAME);
+        if !copy.is_file() {
+            fs::copy(&self.guard, &copy)?;
+        }
+        Ok(folder)
+    }
+
+    /// The whole environment to start a program of the product with when the product is to start the engine
+    /// of this space itself: that of [`EngineSpace::guard_env`] (so the three words the guard needs travel through
+    /// the product's environment to the guard) with the folder of [`EngineSpace::engine_program_folder`] FIRST on
+    /// `PATH`, so that `herdr-core.exe` is the guard. The real engine program is never on this `PATH` first.
+    ///
+    /// # Errors
+    ///
+    /// When the folder cannot be made or the `PATH` cannot be written.
+    pub fn product_env(&self) -> io::Result<BTreeMap<String, String>> {
+        let folder = self.engine_program_folder()?;
+        let mut env = self.guard_env();
+        let before = env.get("PATH").cloned().unwrap_or_default();
+        let folders: Vec<PathBuf> = std::iter::once(folder).chain(std::env::split_paths(&before)).collect();
+        let path = std::env::join_paths(folders).map_err(io::Error::other)?;
+        env.insert("PATH".to_string(), path.to_string_lossy().into_owned());
+        Ok(env)
+    }
+
+    /// The folder of this space that holds a copy of `program` under the name of the engine program
+    /// ([`ENGINE_PROGRAM_NAME`]), for a test that needs a stand-in that is not the guard (the stand-in of the rig
+    /// helper that writes the names of its environment and starts no engine, for one). Made when it is asked for.
+    ///
+    /// # Errors
+    ///
+    /// When the folder or the copy cannot be made.
+    pub fn stand_in_program_folder(&self, program: &Path) -> io::Result<PathBuf> {
+        let folder = self.root.join(STAND_IN_FOLDER);
+        fs::create_dir_all(&folder)?;
+        let copy = folder.join(ENGINE_PROGRAM_NAME);
+        if !copy.is_file() {
+            fs::copy(program, &copy)?;
+        }
+        Ok(folder)
+    }
+
+    /// The environment of the space for a program of the product whose `PATH` is `folder` and the folder of the
+    /// system programs and nothing else: the program in `folder` is the engine program it finds, and the real engine
+    /// is not on its `PATH`.
+    ///
+    /// # Errors
+    ///
+    /// When the folder of the system programs is not known (`SystemRoot` is not in the environment).
+    pub fn env_with_only_this_folder_for_the_engine_program(
+        &self,
+        folder: &Path,
+    ) -> io::Result<BTreeMap<String, String>> {
+        let mut env = self.env_without_the_engine_program()?;
+        let system = env.get("PATH").cloned().unwrap_or_default();
+        let folders: Vec<PathBuf> =
+            std::iter::once(folder.to_path_buf()).chain(std::env::split_paths(&system)).collect();
+        let path = std::env::join_paths(folders).map_err(io::Error::other)?;
+        env.insert("PATH".to_string(), path.to_string_lossy().into_owned());
+        Ok(env)
+    }
+
+    /// The environment of the space for a program of the product with NO engine program on its `PATH`: the
+    /// folder of the system programs is all that is there.
+    ///
+    /// # Errors
+    ///
+    /// When the folder of the system programs is not known (`SystemRoot` is not in the environment).
+    pub fn env_without_the_engine_program(&self) -> io::Result<BTreeMap<String, String>> {
+        let mut env = self.env();
+        let root = env
+            .get("SystemRoot")
+            .cloned()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "the environment has no SystemRoot"))?;
+        env.insert("PATH".to_string(), Path::new(&root).join("System32").display().to_string());
+        Ok(env)
+    }
+
+    /// Take over an engine that a program of the product started in this space (through the guard, by way of
+    /// [`EngineSpace::product_env`]): ask the kernel which process serves the pipe of this space and keep a handle
+    /// to it when it is confirmed to be the engine that was started at or after `begun` (a time read before the
+    /// product was started), exactly as for an engine this space started itself. After it, [`EngineSpace::stop_engine`]
+    /// ends the engine the same way: `server stop` through the guard, and the held handle as the last resort. Nothing
+    /// is ever ended by a process id.
+    pub fn take_over_started_engine(&mut self, begun: SystemTime) {
+        self.hold_engine(begun);
+    }
+
+    /// Run one engine command in this space (the guard runs it) as an ordinary process of the account, through the
+    /// rig, to its end: the way the product would run it. The guard is the only program that is run, with the
+    /// session and the folders of this space.
+    ///
+    /// # Errors
+    ///
+    /// The step of the rig that failed.
+    pub fn run_engine_command_lowered(&self, args: &[&str], label: &str) -> Result<rig::Report, RigError> {
+        let scratch = self.root.join("rig");
+        fs::create_dir_all(&scratch).map_err(|error| {
+            RigError::new(step::FILES, format!("cannot make {}: {error}", scratch.display()))
+        })?;
+        let args: Vec<String> = args.iter().map(|word| (*word).to_string()).collect();
+        lowered::run(&lowered::Spec {
+            program: &self.guard,
+            args: &args,
+            env: &self.guard_env(),
+            cwd: &self.root,
+            scratch: &scratch,
+            label,
+            limit: Duration::from_secs(60),
+        })
     }
 
     /// What there is to say about this space's engine: its pipes now, and the end of its log.

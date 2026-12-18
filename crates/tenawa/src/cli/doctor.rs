@@ -411,9 +411,12 @@ fn engine_check(status: &Status, lang: Lang) -> Check {
             label,
             format!("{}, {} {version}", lang.pick("running", "실행 중"), lang.pick("version", "버전")),
         ),
-        EngineState::Down => {
-            Check::fix("engine", label, lang.pick("not running", "꺼져 있음"), engine_down_fix(status, lang))
-        }
+        EngineState::Down => Check::fix(
+            "engine",
+            label,
+            lang.pick("not running", "꺼져 있음"),
+            engine_down_advice(status, lang),
+        ),
         EngineState::Denied { at_medium } => Check::fix(
             "engine",
             label,
@@ -451,6 +454,40 @@ pub(crate) fn engine_denied_fix(at_medium: bool, lang: Lang) -> &'static str {
     }
 }
 
+/// How to fix an engine that does not answer, on the computer this runs on: where the person chooses by
+/// a line in the settings file ([`Status::choice_file`]: Windows, which has no setup command for it) the
+/// sentences of [`engine_down_fix_by_a_line`], elsewhere those of [`engine_down_fix`].
+pub(super) fn engine_down_advice(status: &Status, lang: Lang) -> String {
+    match &status.choice_file {
+        Some(file) => engine_down_fix_by_a_line(status, file, lang),
+        None => engine_down_fix(status, lang).to_string(),
+    }
+}
+
+/// [`engine_down_fix`] where the choice is a line in the settings file `file`: the engine program is
+/// found in the folders of the `PATH` that `tenawa serve` was started with (not by a login shell), and
+/// `tenawa setup` is not there to choose with. Only what the code knows is said: who starts the
+/// engine, whether the service runs, where the program is looked for, and that the service's own
+/// words about a start that failed are in `Last error` of `tenawa status`.
+fn engine_down_fix_by_a_line(status: &Status, file: &str, lang: Lang) -> String {
+    match (status.engine_start, status.service.is_some()) {
+        (Some(EngineStart::Own), true) => lang.pick(
+            "`engine_start` is `self`: the service starts the engine, and tries again after a wait that doubles from 5 seconds up to 5 minutes. It looks for `herdr-core.exe` in the folders of the PATH that `tenawa serve` was started with (only folders written with their full path; the current folder is not looked in). If it stays down, `Last error` of `tenawa status` may say why, for example that the program was not found.",
+            "`engine_start` 가 `self` 라서 서비스가 엔진을 켭니다. 켜지 못하면 5 초부터 두 배씩, 최대 5 분까지 기다렸다가 다시 켭니다. `herdr-core.exe` 는 `tenawa serve` 를 켤 때의 PATH 에 있는 폴더에서 찾습니다(전체 경로로 적힌 폴더만 보고, 현재 폴더는 보지 않습니다). 계속 꺼져 있으면 `tenawa status` 의 `마지막 오류` 가 이유를 말해 줄 수 있습니다. 예를 들면 프로그램을 찾지 못했다는 말입니다.",
+        )
+        .to_string(),
+        (Some(EngineStart::Own), false) => engine_down_fix(status, lang).to_string(),
+        (Some(EngineStart::External) | None, _) => match lang {
+            Lang::En => format!(
+                "tenawa does not start the engine here (`engine_start` is `external` or not chosen): start it yourself from an ordinary window (not \"Run as administrator\"), or set `engine_start` to `\"self\"` in the settings file `{file}` (add the line `engine_start = \"self\"` if there is none; the line stands at the top of the file, before any `[section]`) so that the service (`tenawa serve`) starts it. `tenawa setup --engine-start self` is not available on Windows."
+            ),
+            Lang::Ko => format!(
+                "여기서는 tenawa 가 엔진을 켜지 않습니다(`engine_start` 가 `external` 이거나 정하지 않음). 직접 보통 창(「관리자 권한으로 실행」이 아닌 창)에서 켜거나, 설정 파일 `{file}` 에서 `engine_start` 를 `\"self\"` 로 정하세요(그 줄이 없으면 `engine_start = \"self\"` 한 줄을 더하세요. 그 줄은 파일의 맨 위, `[section]` 같은 구역 줄보다 앞에 둡니다). 그러면 서비스(`tenawa serve`)가 켭니다. `tenawa setup --engine-start self` 는 윈도우에서 쓸 수 없습니다."
+            ),
+        },
+    }
+}
+
 /// How to fix an engine that does not answer: only what the code knows at
 /// this point (who starts the engine, and whether the service runs).
 fn engine_down_fix(status: &Status, lang: Lang) -> &'static str {
@@ -478,7 +515,12 @@ fn service_check(status: &Status, lang: Lang) -> Check {
             label,
             format!("{} (pid {})", lang.pick("running", "실행 중"), service["pid"]),
         ),
-        None => Check::fix("service", label, lang.pick("not running", "꺼져 있음"), service_start_hint(lang)),
+        None => Check::fix(
+            "service",
+            label,
+            lang.pick("not running", "꺼져 있음"),
+            service_start_hint(lang, status.choice_file.is_some()),
+        ),
     }
 }
 
@@ -830,6 +872,90 @@ mod tests {
             ko.contains("`hc` 는 로그인 셸의 PATH 에서 찾고, 없으면 ~/.local/bin 에서 찾습니다."),
             "{ko}"
         );
+    }
+
+    #[test]
+    fn a_service_that_is_down_where_nothing_registers_it_is_not_sent_to_setup() {
+        let windows = Status { choice_file: Some("a-folder/settings.toml".to_string()), ..Status::default() };
+        let en = service_check(&windows, Lang::En).fix.unwrap_or_default();
+        assert_eq!(
+            en,
+            "on Windows there is no `tenawa setup` and nothing that starts the service by itself: it runs while `tenawa serve` runs in an ordinary window (not \"Run as administrator\") that stays open"
+        );
+        let ko = service_check(&windows, Lang::Ko).fix.unwrap_or_default();
+        assert_eq!(
+            ko,
+            "윈도우에는 `tenawa setup` 도, 서비스를 스스로 켜 주는 것도 없습니다. 서비스는 보통 창(「관리자 권한으로 실행」이 아닌 창)에서 `tenawa serve` 를 켜 두고 그 창을 열어 둔 동안 돕니다"
+        );
+        // The other computers: the sentence is the one that has always been said.
+        let elsewhere = Status::default();
+        assert_eq!(
+            service_check(&elsewhere, Lang::En).fix.unwrap_or_default(),
+            "`tenawa serve` starts it now, in this terminal; `tenawa setup` registers it to start by itself"
+        );
+        assert_eq!(
+            service_check(&elsewhere, Lang::Ko).fix.unwrap_or_default(),
+            "`tenawa serve` 는 지금 이 터미널에서 켜고, `tenawa setup` 은 스스로 켜지도록 등록합니다"
+        );
+    }
+
+    #[test]
+    fn an_engine_that_is_down_where_the_choice_is_a_line_says_what_the_code_knows_in_both_languages() {
+        let file = "a-folder/settings.toml";
+        let down = |start: Option<EngineStart>, service: bool, choice: Option<&str>| Status {
+            engine_start: start,
+            service: service.then(|| serde_json::json!({"pid": 1})),
+            choice_file: choice.map(str::to_string),
+            ..Status::default()
+        };
+        let advice = |status: &Status, lang: Lang| engine_down_advice(status, lang);
+        // The service starts it: where the program is looked for, and where the reason is read.
+        let en = "`engine_start` is `self`: the service starts the engine, and tries again after a wait that doubles from 5 seconds up to 5 minutes. It looks for `herdr-core.exe` in the folders of the PATH that `tenawa serve` was started with (only folders written with their full path; the current folder is not looked in). If it stays down, `Last error` of `tenawa status` may say why, for example that the program was not found.";
+        let ko = "`engine_start` 가 `self` 라서 서비스가 엔진을 켭니다. 켜지 못하면 5 초부터 두 배씩, 최대 5 분까지 기다렸다가 다시 켭니다. `herdr-core.exe` 는 `tenawa serve` 를 켤 때의 PATH 에 있는 폴더에서 찾습니다(전체 경로로 적힌 폴더만 보고, 현재 폴더는 보지 않습니다). 계속 꺼져 있으면 `tenawa status` 의 `마지막 오류` 가 이유를 말해 줄 수 있습니다. 예를 들면 프로그램을 찾지 못했다는 말입니다.";
+        let status = down(Some(EngineStart::Own), true, Some(file));
+        assert_eq!(advice(&status, Lang::En), en);
+        assert_eq!(advice(&status, Lang::Ko), ko);
+        // Nothing of a login shell, of `hc` or of a folder under the home folder.
+        for said in [en, ko] {
+            assert!(
+                !said.contains("login shell") && !said.contains("로그인 셸") && !said.contains("`hc`"),
+                "{said}"
+            );
+            assert!(!said.contains("~/"), "{said}");
+        }
+        // The service does not run: the sentence that is true everywhere.
+        let status = down(Some(EngineStart::Own), false, Some(file));
+        assert_eq!(advice(&status, Lang::En), engine_down_fix(&status, Lang::En));
+        assert_eq!(advice(&status, Lang::Ko), engine_down_fix(&status, Lang::Ko));
+        // Not chosen, or `external`, with or without a service: start it by hand or write the one line; the
+        // setup command is not named as the way (it is not there).
+        let en = "tenawa does not start the engine here (`engine_start` is `external` or not chosen): start it yourself from an ordinary window (not \"Run as administrator\"), or set `engine_start` to `\"self\"` in the settings file `a-folder/settings.toml` (add the line `engine_start = \"self\"` if there is none; the line stands at the top of the file, before any `[section]`) so that the service (`tenawa serve`) starts it. `tenawa setup --engine-start self` is not available on Windows.";
+        let ko = "여기서는 tenawa 가 엔진을 켜지 않습니다(`engine_start` 가 `external` 이거나 정하지 않음). 직접 보통 창(「관리자 권한으로 실행」이 아닌 창)에서 켜거나, 설정 파일 `a-folder/settings.toml` 에서 `engine_start` 를 `\"self\"` 로 정하세요(그 줄이 없으면 `engine_start = \"self\"` 한 줄을 더하세요. 그 줄은 파일의 맨 위, `[section]` 같은 구역 줄보다 앞에 둡니다). 그러면 서비스(`tenawa serve`)가 켭니다. `tenawa setup --engine-start self` 는 윈도우에서 쓸 수 없습니다.";
+        for start in [None, Some(EngineStart::External)] {
+            for service in [false, true] {
+                let status = down(start, service, Some(file));
+                assert_eq!(advice(&status, Lang::En), en);
+                assert_eq!(advice(&status, Lang::Ko), ko);
+            }
+        }
+        // Where the choice is not a line (everywhere else) the sentences are the ones that were always there.
+        for start in [None, Some(EngineStart::External), Some(EngineStart::Own)] {
+            for service in [false, true] {
+                let status = down(start, service, None);
+                assert_eq!(advice(&status, Lang::En), engine_down_fix(&status, Lang::En));
+                assert_eq!(advice(&status, Lang::Ko), engine_down_fix(&status, Lang::Ko));
+            }
+        }
+        // The report carries it as the fix of the engine line, in the language asked for.
+        let status = down(None, false, Some(file));
+        for (lang, said) in [
+            (Lang::En, "set `engine_start` to `\"self\"` in the settings file"),
+            (Lang::Ko, "`engine_start` 를 `\"self\"` 로 정하세요"),
+        ] {
+            let text = report(&Facts { status: status.clone(), start: Start::Never }, 8362, lang, None)
+                .as_text(lang);
+            assert!(text.contains(said) && text.contains("a-folder/settings.toml"), "{text}");
+        }
     }
 
     #[test]

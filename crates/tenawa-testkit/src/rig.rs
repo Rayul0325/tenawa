@@ -1185,6 +1185,9 @@ pub fn spawn_lock() -> MutexGuard<'static, ()> {
 
 /// Set in the environment of a child by the rig: the name of the one test it was started for.
 pub const ENV_CHILD: &str = "TNW_RIG_CHILD";
+/// Set by a test for the stand-in of the engine program (`tnw-rig-helper server start`): the file that the
+/// stand-in writes the NAMES of its environment variables into (never a value).
+pub const ENV_NAMES_FILE: &str = "TNW_RIG_ENV_NAMES_FILE";
 /// Set by the rig: the folder of the rig inside the scratch folder of the test (`<scratch>/rig`).
 pub const ENV_SCRATCH: &str = "TNW_RIG_SCRATCH";
 /// Set by the rig: the folder that the scratch folder is in (the temporary folder the parent saw).
@@ -1381,6 +1384,17 @@ pub fn number_after(text: &str, marker: &str) -> Option<u32> {
     digits.parse().ok()
 }
 
+/// The names of the environment variables of a process as the stand-in of the engine program writes them
+/// into its file: one name on each line, sorted, each once. Only names: a value never goes through here.
+pub fn environment_names<I: IntoIterator<Item = String>>(names: I) -> String {
+    let mut names: Vec<String> = names.into_iter().collect();
+    names.sort();
+    names.dedup();
+    let mut text = names.join("\n");
+    text.push('\n');
+    text
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1393,6 +1407,13 @@ mod tests {
             elevated: false,
             elevation_type: ElevationType::Limited,
         }
+    }
+
+    #[test]
+    fn the_stand_in_of_the_engine_program_writes_names_sorted_and_once() {
+        let names = ["TNW_B", "PATH", "TNW_A", "PATH"].map(str::to_string);
+        assert_eq!(environment_names(names), "PATH\nTNW_A\nTNW_B\n");
+        assert_eq!(environment_names(Vec::new()), "\n");
     }
 
     #[test]

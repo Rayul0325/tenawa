@@ -21,11 +21,13 @@
 //!   the engine holds is written down all the same.)
 //! - **engine** (once before the service listens, then every few seconds):
 //!   start the engine when it is down and the setting `engine_start` is
-//!   `self`; with `external`, or nothing chosen, never start one. A start
-//!   that failed is not tried again in every round: the wait grows from 5
-//!   seconds to 5 minutes ([`StartPace`]). That it failed stands as the
-//!   last error until the engine answers again. Nothing here stops or
-//!   restarts an engine.
+//!   `self`, on every shape of the service; with `external`, or nothing
+//!   chosen, never start one. (A service whose person chooses by a line in
+//!   the settings file says once, while the engine is down and nothing was
+//!   chosen, where that line goes.) A start that failed is not tried again
+//!   in every round: the wait grows from 5 seconds to 5 minutes
+//!   ([`StartPace`]). That it failed stands as the last error until the
+//!   engine answers again. Nothing here stops or restarts an engine.
 //!
 //! Each round is a plain function ([`tidy_sessions`], [`prune`],
 //! [`drop_ended_hidden`], [`engine_round`]) so that it can be tested
@@ -36,6 +38,7 @@ use crate::job::{Job, Shutdown};
 use crate::profile::Profile;
 use std::collections::BTreeSet;
 use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 use tenawa_capture::{Holder, records_without_holder, sessions_without_holder};
@@ -100,8 +103,9 @@ impl std::fmt::Debug for Log {
 
 /// When the service may try to start the engine, after tries that failed.
 ///
-/// Every try runs the person's login shell, so an engine that cannot be
-/// started is not tried in every round: after a failed start the service
+/// Every try runs a program (on Unix the person's login shell, on Windows the
+/// engine program itself), so an engine that cannot be started is not tried in
+/// every round: after a failed start the service
 /// waits [`ENGINE_RETRY_FIRST`], after each further failure twice as long,
 /// up to [`ENGINE_RETRY_MOST`]. The wait starts anew as soon as the engine
 /// answers, or the setting `engine_start` changes. What went wrong is said
@@ -185,9 +189,44 @@ pub struct Lasting(Arc<Mutex<Option<String>>>);
 #[derive(Debug, Clone, Default)]
 pub struct FoundBefore(Arc<Mutex<BTreeSet<String>>>);
 
-/// What a service of a shape that does not start an engine says when the engine is down and the
-/// settings say the service starts it (decision 0102).
-const NOT_STARTED_HERE: &str = "The engine is down and `engine_start` is `self`, but this service does not start an engine (it uses one that is already running): start the engine yourself.";
+/// What the service says once, for as long as the engine stays away, when the engine is down and
+/// nothing was chosen about who starts it, and the person chooses by a line in the settings file
+/// ([`Profile::engine_choice_is_a_line_in_the_settings_file`]): where the line goes. Nothing else is said
+/// of the file.
+pub(crate) fn where_to_choose(settings_file: &Path) -> String {
+    format!(
+        "The engine is not running and nothing was chosen about starting it: tenawa starts the engine only when `engine_start` is set to `\"self\"` in the settings file {} (add the line `engine_start = \"self\"` if there is none; the line stands at the top of the file, before any `[section]`). Nothing was started.",
+        settings_file.display()
+    )
+}
+
+/// What the log says about an engine that was started by the service. `found_in` is the folder of
+/// `PATH` that the engine program was found in, on the system where the program is found on `PATH`
+/// (Windows); elsewhere the program is found by the login shell and the line says no more than that the
+/// engine was started.
+pub(crate) fn started_line(found_in: Option<&Path>) -> String {
+    match found_in {
+        None => "started the engine (engine_start is `self`)".to_string(),
+        Some(folder) => format!(
+            "started the engine (engine_start is `self`): `{}` was found in {} on PATH",
+            tenawa_engine::WINDOWS_PROGRAM,
+            folder.display()
+        ),
+    }
+}
+
+/// The folder of `PATH` the engine program is found in with this configuration (the search the start
+/// itself makes), where the program is found on `PATH`.
+#[cfg(windows)]
+fn program_folder(config: &EngineConfig) -> Option<PathBuf> {
+    tenawa_engine::find_on_path(&config.env, tenawa_engine::WINDOWS_PROGRAM, |file| file.is_file())
+        .and_then(|program| program.parent().map(Path::to_path_buf))
+}
+
+#[cfg(not(windows))]
+fn program_folder(_config: &EngineConfig) -> Option<PathBuf> {
+    None
+}
 
 /// What the jobs work with.
 #[derive(Clone)]
@@ -208,8 +247,8 @@ pub struct Upkeep {
     pub entries_trouble: Lasting,
     /// What the last session round found that it could not do.
     pub session_failures: FoundBefore,
-    /// The shape of the service: whether a holder is ever judged gone, and whether the engine
-    /// may be started.
+    /// The shape of the service: whether a holder is ever judged gone, and what is said when the engine
+    /// is down and nothing was chosen.
     pub profile: Profile,
 }
 
@@ -352,16 +391,15 @@ impl Upkeep {
         self.take_back(self.starts.under(setting));
         let down = |hello: &Result<_, EngineError>| hello.as_ref().is_err_and(EngineError::is_down);
         let mut hello = self.engine.hello().await;
-        if down(&hello)
-            && setting == Some(EngineStart::Own)
-            && self.profile.may_start_the_engine()
-            && self.starts.due(self.clock.now())
-        {
+        // (The setting is checked again inside `engine_round` below, where the test of it is; the check here only
+        // repeats it, so that nothing but the setting `self` ever reaches a start. It stays here because without it
+        // the Unix path would ask the engine once more.)
+        if down(&hello) && setting == Some(EngineStart::Own) && self.starts.due(self.clock.now()) {
             match engine_round(&self.engine_config, setting, ENGINE_START_LIMIT).await {
                 Ok(started) => {
                     match started {
                         Some(StartOutcome::Started) => {
-                            self.log.line("started the engine (engine_start is `self`)");
+                            self.log.line(&started_line(program_folder(&self.engine_config).as_deref()));
                         }
                         Some(StartOutcome::StartedFrom(program)) => self.log.line(&format!(
                             "started the engine (engine_start is `self`) from {}: the login shell did not find `{}`",
@@ -379,9 +417,10 @@ impl Upkeep {
                 }
             }
         }
-        // A service that does not start an engine says so, once, for as long as the engine is away.
-        if down(&hello) && setting == Some(EngineStart::Own) && !self.profile.may_start_the_engine() {
-            self.start_failed(NOT_STARTED_HERE.to_string());
+        // Where nothing asks the person who starts the engine, the service says once, for as long as the
+        // engine is away and nothing is chosen, where the choice is made.
+        if down(&hello) && setting.is_none() && self.profile.engine_choice_is_a_line_in_the_settings_file() {
+            self.start_failed(where_to_choose(&self.store.settings_path()));
         }
         if !down(&hello) {
             self.take_back(self.starts.answered());
@@ -1385,8 +1424,8 @@ mod tests {
     /// login shell gets a scratch home, so that it reads nobody's profile.
     ///
     /// The start command is a shell script, so the tests that count tries or change the
-    /// command's failure are Unix-only (on Windows the engine is not started by tenawa yet:
-    /// `ensure_running` says "unsupported"). On Windows this is the fixture of the tests that
+    /// command's failure are Unix-only (on Windows the engine is started by running `herdr-core.exe` found on
+    /// `PATH`, with no shell and no script, so there is no start command to count or to make fail). On Windows this is the fixture of the tests that
     /// only need a service with an engine that is down, a store, a clock and a log.
     struct NoStart {
         _scratch: Scratch,

@@ -11,7 +11,8 @@
 //!   an engine: not being able to connect is `engine_down`, and the functions
 //!   in [`NEVER_CALLED`] are refused.
 //! - [`ensure_running`] is the one place that may start a stopped engine, and
-//!   only when the setting `engine_start` is `self`.
+//!   only when the setting `engine_start` is `self`. On Unix through the login shell; on Windows
+//!   by running `herdr-core.exe` found on `PATH`, without a window.
 //! - [`fake::FakeEngine`] is a scriptable in-memory engine for the unit tests
 //!   of other crates.
 //!
@@ -41,8 +42,8 @@ pub use attach::{
 };
 pub use changes::{Change, ChangeStream, EngineEvent, SnapshotCause, SubscribeOptions};
 pub use config::{
-    EngineConfig, EngineStart, START_ENV_KEYS, assumed_runtime_dir, socket_path_from,
-    windows_socket_path_from, with_runtime_dir,
+    EngineConfig, EngineStart, START_ENV_KEYS, WINDOWS_PROGRAM, assumed_runtime_dir,
+    environment_for_the_engine, find_on_path, socket_path_from, windows_socket_path_from, with_runtime_dir,
 };
 pub use engine::{
     BoxFuture, Engine, EngineExt, EngineFunction, FunctionArg, LAUNCHER, ListQuery, NEVER_CALLED,

@@ -135,9 +135,10 @@ impl Dispatcher {
 
     /// A dispatcher that lets only reading calls through, those of the
     /// Windows table (`tenawa_core::tools::WINDOWS_READS`); every other call
-    /// is refused with `unsupported`. Windows has no service yet, so the
-    /// product assembles no such dispatcher: only the tests do, until the
-    /// service of Windows is assembled with it.
+    /// is refused with `unsupported`. The service of Windows (`tenawa serve`)
+    /// assembles its dispatcher this way (`assemble_local` in
+    /// `crates/tenawa/src/assemble.rs`); the service of the other systems
+    /// and the tests of the hiding rules use [`Dispatcher::new`].
     pub fn new_local_read_only(context: ToolContext, tools: ToolSet) -> Dispatcher {
         Dispatcher::assembled(context, tools, true)
     }

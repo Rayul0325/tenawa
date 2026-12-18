@@ -58,14 +58,17 @@ jobs:
   # summary of the job and fails when one of the four ran to `ok` and said nothing.
   windows:
     runs-on: windows-latest
-    # Nineteen tests of the real service run one after the other, each
+    # Twenty-two tests of the real service run one after the other, each
     # with an engine space of its own and limits of 90 s for the service to be ready and for each command
-    # (windows_serve.rs). A test that runs into two of the limits takes about 3.5 minutes: 19 x 3.5 = 67 minutes in the
-    # worst case, plus up to 30 for a cold build and the steps before the tests of the service: 97. The limit is 110
-    # (the guard in xtask/tests/dist.rs demands at least 100), so that a run that is red from end to end still ends
-    # with a summary instead of being cut off. A normal run is far shorter (the first phase's whole job took under 5
-    # minutes).
-    timeout-minutes: 110
+    # (windows_serve.rs). A test that runs into two of the limits takes about 3.5 minutes: 22 x 3.5 = 77 minutes in the
+    # worst case. Eight tests of the start of the engine (windows_start.rs of tenawa-engine) run in the step before
+    # them and are weighed the same, 3.5 minutes apiece (each starts an engine of its own through a child at the
+    # ordinary level and stops it; the longest waits are 25 s for the start, 30 s for a break and 15 s for an answer, so
+    # this is generous; the eighth starts no engine at all): 30 x 3.5 = 105 minutes, plus up to 30 for a cold build and the steps before the tests: 135.
+    # The limit is 148 (the guard in xtask/tests/dist.rs demands at least 138), thirteen more than the sum, as the 134
+    # was thirteen more than the 121 before, so that a run that is red from end to end still ends with a summary
+    # instead of being cut off. A normal run is far shorter (the first phase's whole job took under 5 minutes).
+    timeout-minutes: 148
     steps:
       - uses: actions/checkout@v4
       - name: Rust toolchain (pinned in rust-toolchain.toml)
@@ -233,7 +236,7 @@ jobs:
               'an_engine_started_outside_the_job_answers_two_processes_inside_it',
               'a_stand_in_service_ends_on_ctrl_break'
           )
-          # The nineteen tests of the real service through the rig (windows_serve: fourteen of the service, three building blocks and two of the command line at the medium level), each with one line of its own, and the
+          # The twenty-two tests of the real service through the rig (windows_serve: seventeen of the service, three building blocks and two of the command line at the medium level), each with one line of its own, and the
           # tests of the client and of the pipe that say fixed lines too: the table `$demanded` says which lines of which
           # test the step demands (a test that ran to `ok` without one of them fails the step). Five tests, by name, may say
           # `unknown` instead of the good value, each for one reason that is not the service's doing: `REMOTE=` (no remote
@@ -253,7 +256,10 @@ jobs:
               'no_service_is_server_unreachable_and_nothing_is_made',
               'the_service_pipe_refuses_a_remote_client',
               'serve_ends_on_ctrl_break_and_a_new_serve_starts',
-              'engine_start_self_is_answered_with_a_message_and_starts_nothing',
+              'serve_with_engine_start_self_starts_the_engine_and_overview_lists_its_session',
+              'the_engine_that_serve_started_answers_after_serve_ended',
+              'serve_without_a_choice_starts_nothing_and_says_where_to_choose',
+              'serve_says_once_that_the_engine_program_is_not_on_the_path',
               'nothing_listens_on_tcp_or_udp_while_serve_runs',
               'the_serve_command_refuses_in_an_elevated_window_and_makes_nothing',
               'stdio_mcp_lists_only_the_reading_tools_and_look_answers',
@@ -288,7 +294,10 @@ jobs:
               'no_service_is_server_unreachable_and_nothing_is_made' = @('NO-SERVICE=')
               'the_service_pipe_refuses_a_remote_client' = @('REMOTE=')
               'serve_ends_on_ctrl_break_and_a_new_serve_starts' = @('SERVE-SHUTDOWN=')
-              'engine_start_self_is_answered_with_a_message_and_starts_nothing' = @('ENGINE-START-SELF=')
+              'serve_with_engine_start_self_starts_the_engine_and_overview_lists_its_session' = @('ENGINE-START-SELF=started pipe=owner-me overview=listed look-shows-42')
+              'the_engine_that_serve_started_answers_after_serve_ended' = @('ENGINE-AFTER-SERVE=answers')
+              'serve_without_a_choice_starts_nothing_and_says_where_to_choose' = @('ENGINE-START-NONE=started-nothing said-once')
+              'serve_says_once_that_the_engine_program_is_not_on_the_path' = @('ENGINE-NO-PROGRAM=said-once started-nothing')
               'nothing_listens_on_tcp_or_udp_while_serve_runs' = @('NO-LISTENER=')
               'the_serve_command_refuses_in_an_elevated_window_and_makes_nothing' = @('SERVE-AT-HIGH=')
               'stdio_mcp_lists_only_the_reading_tools_and_look_answers' = @('STDIO-MCP=')
@@ -310,8 +319,32 @@ jobs:
               'no_pipe_under_the_name_is_server_unreachable' = @('NO-PIPE ')
               'a_busy_pipe_is_waited_for_within_the_limit' = @('BUSY-FREED |CASE-NOT-BUILT busy-freed', 'BUSY-STAYS |CASE-NOT-BUILT busy-stays')
               'serve_refuses_at_high_integrity_and_says_why' = @('SERVE-REFUSAL=')
+              'ensure_running_starts_an_engine_and_its_pipe_is_the_accounts' = @('ENGINE-STARTED=by-tenawa pipe=owner-me')
+              'the_engine_outlives_the_process_that_started_it' = @('ENGINE-OUTLIVES-STARTER=yes')
+              'a_ctrl_break_to_the_starter_does_not_reach_the_engine' = @('ENGINE-SURVIVES-CTRL-BREAK=yes')
+              'ensure_running_on_a_running_engine_is_already_running_and_starts_nothing' = @('ALREADY-RUNNING=started-nothing')
+              'what_a_second_server_start_of_a_running_session_does' = @('SECOND-SERVER-START=exit=')
+              'no_program_on_the_path_is_said_and_nothing_is_started' = @('NO-PROGRAM=said started-nothing')
+              'a_name_taken_by_another_pipe_is_a_failed_start_and_gets_no_byte' = @('START-NAME-TAKEN=failed planted=0-bytes')
+              'what_tenawa_keeps_for_itself_does_not_reach_the_engine' = @('ENGINE-ENVIRONMENT=tenawa-names-withheld')
           }
-          $lineNames = @($rigNames) + @($retryNames) + @($serviceNames) + @($serveNames)
+          # The eight tests of the start of the engine on Windows (windows_start.rs of tenawa-engine):
+          # each runs a child at the ordinary level that calls `ensure_running`, asserts what it says, and says one fixed
+          # line only after its assertions held. `SECOND-SERVER-START=` alone is a report: it says what a second
+          # `server start` of a running session did (its exit code, how many pipes there were, whether the engine
+          # answered) and fails only when nothing could be seen. The eighth (`ENGINE-ENVIRONMENT=`) starts no engine: its
+          # program is a stand-in that writes the NAMES of its environment into a file.
+          $startNames = @(
+              'ensure_running_starts_an_engine_and_its_pipe_is_the_accounts',
+              'the_engine_outlives_the_process_that_started_it',
+              'a_ctrl_break_to_the_starter_does_not_reach_the_engine',
+              'ensure_running_on_a_running_engine_is_already_running_and_starts_nothing',
+              'what_a_second_server_start_of_a_running_session_does',
+              'no_program_on_the_path_is_said_and_nothing_is_started',
+              'a_name_taken_by_another_pipe_is_a_failed_start_and_gets_no_byte',
+              'what_tenawa_keeps_for_itself_does_not_reach_the_engine'
+          )
+          $lineNames = @($rigNames) + @($retryNames) + @($serviceNames) + @($serveNames) + @($startNames)
           # The take-back test says `INHERITED=flagged|unflagged|not built: ...` (information only: the case it tries
           # may not be built, so no test must be silent about it); it is shown, and not demanded.
           $infoNames = @('an_administrators_owned_file_with_the_exact_list_is_taken_back')
@@ -328,7 +361,7 @@ jobs:
           $section = ''
           foreach ($line in $log) {
               if ($line -match '^---- (\S+) stdout ----$') { $section = ($Matches[1] -split '::')[-1]; continue }
-              if (($line -match '^(RIG|RETRY|INHERITED|JOB|GRANDCHILD|PIPE-AT-MEDIUM|ENGINE-AT-MEDIUM|SHUTDOWN)=') -or ($line -match '^RIG-TOKENS ') -or ($line -match '^(SERVE-STATUS|OVERVIEW-LOOK|CHANGING-TOOLS|HIDE|CLI-AT-HIGH|SERVICE-PIPE|NAME-TAKEN|SECOND-SERVE|NO-SERVICE|REMOTE|SERVE-SHUTDOWN|ENGINE-START-SELF|NO-LISTENER|SERVE-AT-HIGH|STORE-AT-MEDIUM|VALUE-AT-HIGH|SETTINGS-AT-MEDIUM|STDIO-MCP|DOCTOR-AT-MEDIUM|SERVE-REFUSAL|MASKS|WEDGE|RESTART-WITH-CLIENT|LARGE-ANSWER|LARGE-ANSWER-WAITS|LARGE-ANSWER-UNREAD-AT-RETURN|SETTLE-SENDS-NOTHING|CARRIES|BUSY|PIPE-LOST|STOP-REQUEST)=') -or ($line -match 'failed: (SETTLE-SENDS-NOTHING|CARRIES|LARGE-ANSWER|LARGE-ANSWER-WAITS|BUSY|PIPE-LOST|STOP-REQUEST)=') -or ($line -match '^(CLIENT-TALKS|CLIENT-REFUSES|NO-VALUE|NO-PIPE|BUSY-FREED|BUSY-STAYS|CASE-NOT-BUILT) ')) {
+              if (($line -match '^(RIG|RETRY|INHERITED|JOB|GRANDCHILD|PIPE-AT-MEDIUM|ENGINE-AT-MEDIUM|SHUTDOWN)=') -or ($line -match '^RIG-TOKENS ') -or ($line -match '^(SERVE-STATUS|OVERVIEW-LOOK|CHANGING-TOOLS|HIDE|CLI-AT-HIGH|SERVICE-PIPE|NAME-TAKEN|SECOND-SERVE|NO-SERVICE|REMOTE|SERVE-SHUTDOWN|ENGINE-START-SELF|ENGINE-AFTER-SERVE|ENGINE-START-NONE|ENGINE-NO-PROGRAM|NO-LISTENER|SERVE-AT-HIGH|STORE-AT-MEDIUM|VALUE-AT-HIGH|SETTINGS-AT-MEDIUM|STDIO-MCP|DOCTOR-AT-MEDIUM|SERVE-REFUSAL|MASKS|WEDGE|RESTART-WITH-CLIENT|LARGE-ANSWER|LARGE-ANSWER-WAITS|LARGE-ANSWER-UNREAD-AT-RETURN|SETTLE-SENDS-NOTHING|CARRIES|BUSY|PIPE-LOST|STOP-REQUEST)=') -or ($line -match 'failed: (SETTLE-SENDS-NOTHING|CARRIES|LARGE-ANSWER|LARGE-ANSWER-WAITS|BUSY|PIPE-LOST|STOP-REQUEST)=') -or ($line -match '^(CLIENT-TALKS|CLIENT-REFUSES|NO-VALUE|NO-PIPE|BUSY-FREED|BUSY-STAYS|CASE-NOT-BUILT) ') -or ($line -match '^(ENGINE-STARTED|ENGINE-OUTLIVES-STARTER|ENGINE-SURVIVES-CTRL-BREAK|ALREADY-RUNNING|SECOND-SERVER-START|NO-PROGRAM|START-NAME-TAKEN|ENGINE-ENVIRONMENT)=')) {
                   if ($rigSaid.ContainsKey($section)) { $rigSaid[$section] += $line } else { $rigSaid[$section] = @($line) }
               }
           }
@@ -392,7 +425,10 @@ jobs:
               'a_named_other_host_is_host_unknown_under_the_local_profile',
               'a_joined_place_does_not_serve_under_the_local_profile',
               'the_full_profile_is_what_unix_serves_today',
-              'under_the_local_profile_the_engine_is_never_started',
+              'under_the_local_profile_the_engine_is_started_when_and_only_when_the_setting_says_self',
+              'nothing_is_started_when_no_choice_or_the_choice_external_was_made',
+              'the_start_of_the_engine_is_run_only_when_the_setting_says_self',
+              'the_sentences_of_the_engine_job_say_what_the_code_knows',
               'the_declarations_are_the_registered_tools_in_table_order',
               'on_every_system_but_windows_the_stdio_list_is_the_whole_list_unchanged',
               'on_windows_the_stdio_list_is_the_reading_tools_of_the_table_that_the_gate_reads',
@@ -415,7 +451,10 @@ jobs:
               'no_service_is_server_unreachable_and_nothing_is_made',
               'the_service_pipe_refuses_a_remote_client',
               'serve_ends_on_ctrl_break_and_a_new_serve_starts',
-              'engine_start_self_is_answered_with_a_message_and_starts_nothing',
+              'serve_with_engine_start_self_starts_the_engine_and_overview_lists_its_session',
+              'the_engine_that_serve_started_answers_after_serve_ended',
+              'serve_without_a_choice_starts_nothing_and_says_where_to_choose',
+              'serve_says_once_that_the_engine_program_is_not_on_the_path',
               'nothing_listens_on_tcp_or_udp_while_serve_runs',
               'the_serve_command_refuses_in_an_elevated_window_and_makes_nothing',
               'stdio_mcp_lists_only_the_reading_tools_and_look_answers',
@@ -446,7 +485,15 @@ jobs:
               'only_the_word_windows_makes_a_system_refuse_anything',
               'each_refusal_says_what_the_code_knows_in_both_languages_and_makes_nothing',
               'a_refusal_of_the_service_of_windows_is_said_in_the_language_of_the_person_and_ends_with_1',
-              'the_name_of_the_pipe_is_in_no_sentence_of_the_command'
+              'the_name_of_the_pipe_is_in_no_sentence_of_the_command',
+              'ensure_running_starts_an_engine_and_its_pipe_is_the_accounts',
+              'the_engine_outlives_the_process_that_started_it',
+              'a_ctrl_break_to_the_starter_does_not_reach_the_engine',
+              'ensure_running_on_a_running_engine_is_already_running_and_starts_nothing',
+              'what_a_second_server_start_of_a_running_session_does',
+              'no_program_on_the_path_is_said_and_nothing_is_started',
+              'a_name_taken_by_another_pipe_is_a_failed_start_and_gets_no_byte',
+              'what_tenawa_keeps_for_itself_does_not_reach_the_engine'
           )
           # The tests of the module upkeep::tests that are not Unix-only are counted as a module, by the lines of the log
           # (their number is pinned in the guard of xtask, which reads it from the source), not named one by one.

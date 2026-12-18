@@ -24,8 +24,9 @@
 
 use crate::error::EngineError;
 use crate::pipe_trust::{
-    Caller, Choice, Outcome, PipeFacts, PipeTarget, Verdict, candidates, choose, exact_pipe_denied_reason,
-    facts_from_descriptor, judge, no_pipe_usable_reason, target_of,
+    Caller, Choice, Outcome, PipeFacts, PipeLook, PipeRefusal, PipeTarget, Verdict, candidates, choose,
+    exact_pipe_denied_reason, facts_from_descriptor, judge, no_pipe_usable_reason, refusal_of_choice,
+    target_of,
 };
 use std::fs::{File, OpenOptions};
 use std::os::windows::fs::OpenOptionsExt;
@@ -104,7 +105,11 @@ enum Attempt {
     Busy {
         another_passed: bool,
     },
-    Failed(EngineError),
+    /// No pipe is there (yet): the error is what a connection says of it.
+    Absent(EngineError),
+    /// A pipe holds the name and cannot be used: the error is what a connection says (it may name the
+    /// pipe), the refusal is the same said in kinds and counts only.
+    Failed(EngineError, PipeRefusal),
 }
 
 /// A pipe that is open and has passed the rule, or why it did not.
@@ -120,14 +125,23 @@ fn try_exact(name: &str) -> Attempt {
     match open_pipe(name) {
         Opened::File(file) => match check(file) {
             Ok(file) => Attempt::Ready(file),
-            Err(why) => Attempt::Failed(EngineError::down(format!(
-                "a pipe named `{name}` exists and is not the engine of this account: {why}"
-            ))),
+            Err(why) => Attempt::Failed(
+                EngineError::down(format!(
+                    "a pipe named `{name}` exists and is not the engine of this account: {why}"
+                )),
+                PipeRefusal::Unusable { not_the_engine: 1, denied: 0, first: why },
+            ),
         },
         Opened::Busy => Attempt::Busy { another_passed: false },
-        Opened::Denied => Attempt::Failed(EngineError::down(exact_pipe_denied_reason(name))),
-        Opened::Gone => Attempt::Failed(EngineError::down(format!("no pipe named `{name}` exists"))),
-        Opened::Failed(error) => Attempt::Failed(EngineError::down(format!("the pipe `{name}`: {error}"))),
+        Opened::Denied => Attempt::Failed(
+            EngineError::down(exact_pipe_denied_reason(name)),
+            PipeRefusal::Unusable { not_the_engine: 0, denied: 1, first: String::new() },
+        ),
+        Opened::Gone => Attempt::Absent(EngineError::down(format!("no pipe named `{name}` exists"))),
+        Opened::Failed(error) => Attempt::Failed(
+            EngineError::down(format!("the pipe `{name}`: {error}")),
+            PipeRefusal::Other(format!("it could not be opened: {error}")),
+        ),
     }
 }
 
@@ -146,11 +160,11 @@ fn pipe_names() -> Result<Vec<String>, String> {
 fn try_session(session: &str) -> Attempt {
     let names = match pipe_names() {
         Ok(names) => names,
-        Err(why) => return Attempt::Failed(EngineError::down(why)),
+        Err(why) => return Attempt::Failed(EngineError::down(why.clone()), PipeRefusal::Other(why)),
     };
     let found = candidates(&names, session);
     if found.is_empty() {
-        return Attempt::Failed(EngineError::down(format!(
+        return Attempt::Absent(EngineError::down(format!(
             "no pipe of the engine's name shape exists for the session `{session}`"
         )));
     }
@@ -181,19 +195,65 @@ fn try_session(session: &str) -> Attempt {
         outcomes.push(outcome);
         files.push(file);
     }
-    match choose(&outcomes) {
+    let choice = choose(&outcomes);
+    let refusal = refusal_of_choice(choice, &first_refusal);
+    match choice {
         Choice::Use(at) => files.swap_remove(at).map_or_else(
-            || Attempt::Failed(EngineError::down("a pipe that passed the rule was lost")),
+            || {
+                Attempt::Failed(
+                    EngineError::down("a pipe that passed the rule was lost"),
+                    PipeRefusal::Other("a pipe that passed the rule was lost".to_string()),
+                )
+            },
             Attempt::Ready,
         ),
         // Nothing was sent to any of them: every file opened here is closed when this returns.
         Choice::Busy { a_pipe_passed } => Attempt::Busy { another_passed: a_pipe_passed },
-        Choice::Ambiguous => Attempt::Failed(EngineError::down(format!(
-            "more than one pipe of this account fits the session `{session}`; name the one you mean in HC_SOCKET (nothing was sent)"
-        ))),
-        Choice::NoneUsable { not_the_engine, denied } => Attempt::Failed(EngineError::down(
-            no_pipe_usable_reason(session, &first_refusal, not_the_engine, denied),
-        )),
+        Choice::Ambiguous => Attempt::Failed(
+            EngineError::down(format!(
+                "more than one pipe of this account fits the session `{session}`; name the one you mean in HC_SOCKET (nothing was sent)"
+            )),
+            refusal.unwrap_or_else(|| PipeRefusal::Other("the choice of a pipe failed".to_string())),
+        ),
+        Choice::NoneUsable { not_the_engine, denied } => {
+            let error =
+                EngineError::down(no_pipe_usable_reason(session, &first_refusal, not_the_engine, denied));
+            // Every one of them went away between the listing and the opening: nothing is there now.
+            if outcomes.iter().all(|outcome| *outcome == Outcome::Gone) {
+                Attempt::Absent(error)
+            } else {
+                Attempt::Failed(
+                    error,
+                    refusal.unwrap_or(PipeRefusal::Unusable { not_the_engine, denied, first: first_refusal }),
+                )
+            }
+        }
+    }
+}
+
+/// Look at the pipe that `path` stands for (the same reading of the path as [`connect`]), once: no
+/// waiting, and no byte sent whatever is found.
+pub(crate) fn look(path: &Path) -> PipeLook {
+    let text = path.to_string_lossy().into_owned();
+    let target = match target_of(&text) {
+        Ok(target) => target,
+        // (The words of the error carry the configured path: they are not repeated.)
+        Err(_) => {
+            return PipeLook::Refused(PipeRefusal::Other(
+                "the pipe the configuration names is not a path of a pipe that this client reads".to_string(),
+            ));
+        }
+    };
+    let attempt = match &target {
+        PipeTarget::Exact(name) => try_exact(name),
+        PipeTarget::Session(session) => try_session(session),
+    };
+    match attempt {
+        // The file is dropped, and so the pipe is closed, with nothing written to it.
+        Attempt::Ready(_file) => PipeLook::Trusted,
+        Attempt::Busy { .. } => PipeLook::Busy,
+        Attempt::Absent(_) => PipeLook::Absent,
+        Attempt::Failed(_, refusal) => PipeLook::Refused(refusal),
     }
 }
 
@@ -210,7 +270,7 @@ pub(crate) async fn connect(path: &Path) -> Result<NamedPipeClient, EngineError>
         };
         match attempt {
             Attempt::Ready(file) => break file,
-            Attempt::Failed(error) => return Err(error),
+            Attempt::Absent(error) | Attempt::Failed(error, _) => return Err(error),
             Attempt::Busy { another_passed } if started.elapsed() >= BUSY_LIMIT => {
                 // Nothing was sent. The engine is "down" for the caller: which pipe is the engine's is not known.
                 return Err(EngineError::down(if another_passed {

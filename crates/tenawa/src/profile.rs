@@ -13,8 +13,11 @@
 //!   entrance and its operations, `leave`;
 //! - the one engine handle sits behind a fence of six methods ([`tenawa_engine::ReadOnlyEngine`],
 //!   put on by [`crate::assemble::assemble_local`]);
-//! - no holder of a captured window is ever judged gone, so no session is ended on that account;
-//! - the engine is never started by it.
+//! - no holder of a captured window is ever judged gone, so no session is ended on that account.
+//!
+//! Neither shape decides whether the engine is started: that is the setting `engine_start` alone
+//! (`self`, on every shape). Starting the engine is no call through the fence of the engine handle: it is
+//! a program that the service runs, and the fence does not see it.
 //!
 //! `tenawa serve` on Windows chooses [`Profile::LocalReadOnly`] (`service_windows.rs`); Unix passes
 //! [`Profile::Full`]. Tests construct both.
@@ -37,9 +40,12 @@ impl Profile {
         matches!(self, Profile::Full)
     }
 
-    /// Whether the service may start a stopped engine (when the settings say it is its part).
-    pub fn may_start_the_engine(self) -> bool {
-        matches!(self, Profile::Full)
+    /// Whether the person chooses who starts the engine by a line in the settings file, because there is
+    /// no setup command that asks it: the service that serves only this computer is the one of Windows,
+    /// and setup is not there (`tenawa setup --engine-start self` is refused). It is about what is said
+    /// when the engine is down and nothing was chosen, never about whether the engine is started.
+    pub fn engine_choice_is_a_line_in_the_settings_file(self) -> bool {
+        matches!(self, Profile::LocalReadOnly)
     }
 
     /// Whether the holder of a captured window is still there. The full shape asks the

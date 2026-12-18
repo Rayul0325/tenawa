@@ -4,7 +4,9 @@
 //! `tenawa.exe` is started by the rig of the test kit at the ORDINARY (medium) integrity level, as a long-lived child
 //! held in a job (a test that dies leaves nothing), and the command line talks to it with the same program, also at
 //! the ordinary level. The test process itself is elevated on the GitHub runner (a high integrity level); the engine
-//! is started OUTSIDE the job by the space (`start_engine_lowered`, as the rig phase did), at the ordinary level too.
+//! is started OUTSIDE the job by the space (`start_engine_lowered`, as the rig phase did), at the ordinary level too
+//! (the tests of the start of the engine are the exception: there the service itself starts the engine of the space,
+//! through the guard, and the space stops it; they ran in run 50223389444).
 //!
 //! What the tests never touch: the real folders of a person. Every child gets the whole environment of the space
 //! (`TENAWA_CONFIG_DIR` and `TENAWA_DATA_DIR` inside the scratch folder of the space, `HOME`, `LOCALAPPDATA` and the
@@ -54,7 +56,10 @@
 //! | `no_service_is_server_unreachable_and_nothing_is_made` | `NO-SERVICE=` |
 //! | `the_service_pipe_refuses_a_remote_client` | `REMOTE=` (`refused` or `unknown <reason>`) |
 //! | `serve_ends_on_ctrl_break_and_a_new_serve_starts` | `SERVE-SHUTDOWN=` (`seen`, or `unknown send: ...` when the break could not be sent) |
-//! | `engine_start_self_is_answered_with_a_message_and_starts_nothing` | `ENGINE-START-SELF=` (the job holds the service and console hosts only) |
+//! | `serve_with_engine_start_self_starts_the_engine_and_overview_lists_its_session` | `ENGINE-START-SELF=` (the engine is the account's, the job holds it, and a session of it is listed and shows 42) |
+//! | `the_engine_that_serve_started_answers_after_serve_ended` | `ENGINE-AFTER-SERVE=` |
+//! | `serve_without_a_choice_starts_nothing_and_says_where_to_choose` | `ENGINE-START-NONE=` (the job holds the service and console hosts only) |
+//! | `serve_says_once_that_the_engine_program_is_not_on_the_path` | `ENGINE-NO-PROGRAM=` (the job holds the service and console hosts only) |
 //! | `nothing_listens_on_tcp_or_udp_while_serve_runs` | `NO-LISTENER=` |
 //! | `the_serve_command_refuses_in_an_elevated_window_and_makes_nothing` | `SERVE-AT-HIGH=` (`refused` or `unknown <reason>`) |
 //! | `stdio_mcp_lists_only_the_reading_tools_and_look_answers` | `STDIO-MCP=` |
@@ -84,6 +89,7 @@
 //! this file are single calls with a comment, each allowed on its own statement.
 
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::fs::File;
 use std::os::windows::fs::OpenOptionsExt;
@@ -91,7 +97,7 @@ use std::os::windows::io::AsRawHandle;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 use tenawa_core::descriptor::{Descriptor, Who, read_descriptor, sid_to_string};
 use tenawa_core::names::Dirs;
 use tenawa_core::service_pipe::{Verdict, judge_service_pipe, service_pipe_name};
@@ -104,8 +110,8 @@ use tenawa_testkit::rig::{self, Report};
 use tenawa_testkit::scrub::{Hide, one_line, tail};
 use tenawa_testkit::serve_judge::{
     HighTalk, Shutdown, StdioEnd, StdioSaid, judge_cli_at_high, judge_doctor_at_medium,
-    judge_job_of_a_service_that_started_nothing, judge_planted_pipe, judge_serve_shutdown, judge_stdio_end,
-    judge_stdio_mcp,
+    judge_job_of_a_service_that_started_nothing, judge_job_of_a_service_that_started_the_engine,
+    judge_planted_pipe, judge_serve_shutdown, judge_stdio_end, judge_stdio_mcp,
 };
 use tenawa_testkit::system_facts::{descriptor_with_label, listeners_of};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -495,15 +501,21 @@ impl Scene {
     /// Start `tenawa serve` as a long-lived child at the ordinary level, held in a job, and wait until it says it is
     /// ready. `new_group`: it leads a new process group (so that a break can be sent to it alone).
     fn serve(&mut self, new_group: bool) {
+        let env = self.space.env();
+        self.serve_with(&env, new_group);
+    }
+
+    /// [`Scene::serve`] with the environment `env` (the one of the space, or the one that has the guard as the engine
+    /// program on its `PATH`, so that a service that starts the engine starts the guard in front of it).
+    fn serve_with(&mut self, env: &BTreeMap<String, String>, new_group: bool) {
         let program = exe();
         let args = vec!["serve".to_string()];
-        let env = self.space.env();
         let rig_dir = self.rig_dir();
         let held = lowered::start_held(
             &Spec {
                 program: &program,
                 args: &args,
-                env: &env,
+                env,
                 cwd: self.space.root(),
                 scratch: &rig_dir,
                 label: "serve",
@@ -1286,59 +1298,314 @@ fn send_break(scene: &Scene, pid: u32) -> rig::SenderSaid {
     }
 }
 
-#[test]
-fn engine_start_self_is_answered_with_a_message_and_starts_nothing() {
-    let mut scene = Scene::new("ENGINE-START-SELF", false);
+/// The words that the log of the service has for an engine that it started (the start of the sentence), and for one
+/// that it could not (Windows: the engine crate's own reason follows), and for the one that nobody chose.
+const STARTED_WORDS: &str = "started the engine (engine_start is `self`)";
+const COULD_NOT_WORDS: &str = "The engine could not be started: ";
+const NO_CHOICE_WORDS: &str =
+    "tenawa starts the engine only when `engine_start` is set to `\"self\"` in the settings file";
+
+/// The settings say that the service starts the engine.
+fn choose_self(scene: &Scene) {
     scene.must(
         "the-setting-cannot-be-written",
         scene.store().update_settings(|settings| settings.engine_start = Some(EngineStart::Own)),
     );
+}
+
+/// The environment of the product that has the guard as the engine program first on its `PATH`.
+fn the_product_env(scene: &Scene) -> BTreeMap<String, String> {
+    scene.must("the-environment-of-the-product-cannot-be-made", scene.space.product_env())
+}
+
+/// The names of the pipes in the pipe folder that are engine pipes of the session of the space.
+fn engine_pipes_of(scene: &Scene) -> Vec<String> {
     let session = scene.space.session().to_string();
+    tenawa_testkit::pipe_names().into_iter().filter(|name| is_engine_pipe_of(name, &session)).collect()
+}
+
+/// `hello` to the engine of the space from this (elevated) process, until it answers or `limit` is over.
+fn engine_answers(scene: &Scene, limit: Duration) -> Result<(), String> {
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let engine = SocketEngine::new(scene.space.socket_path())
+        .with_connect_timeout(Duration::from_secs(10))
+        .with_call_timeout(Duration::from_secs(10));
+    let began = Instant::now();
+    loop {
+        match runtime.block_on(engine.hello()) {
+            Ok(_) => return Ok(()),
+            Err(error) if began.elapsed() >= limit => return Err(error.to_string()),
+            Err(_) => std::thread::sleep(Duration::from_millis(250)),
+        }
+    }
+}
+
+/// End the service with a break, as a person does with Ctrl+Break in its window, and wait for it: true when it ended
+/// within 30 seconds. The job of the service is NOT closed (the engine that it started is in it, and stays).
+fn break_the_service(scene: &Scene) -> bool {
+    let _sender = send_break(scene, scene.serve_pid());
+    matches!(scene.served().wait_for_exit(Duration::from_secs(30)), Ok(Some(_)))
+}
+
+#[test]
+fn serve_with_engine_start_self_starts_the_engine_and_overview_lists_its_session() {
+    let mut scene = Scene::new("ENGINE-START-SELF", false);
+    scene.engine = true;
+    choose_self(&scene);
     assert!(
         !scene.space.engine_running(),
         "ENGINE-START-SELF=an engine was running in the space before the test began"
     );
-    scene.serve(false);
-    let words = "does not start an engine";
-    // Said in the log of the service (it is said before the service is ready), once, however many rounds follow.
-    std::thread::sleep(Duration::from_secs(8));
+    let env = the_product_env(&scene);
+    // The service finds the guard first on its `PATH` and starts it as the engine program: what is started is the
+    // real engine, in this space only. The first round of the engine job runs before the service says it is ready.
+    let begun = SystemTime::now();
+    scene.serve_with(&env, true);
+    scene.space.take_over_started_engine(begun);
+    let Some(engine_id) = scene.space.engine_process_id() else {
+        scene.stop(
+            "the-process-that-serves-the-pipe-of-the-engine-was-not-found",
+            scene.space.engine_note().unwrap_or("the space has no note"),
+        )
+    };
+    // The engine pipe of the session of the space is there, and it is the account's (the service ran at the ordinary
+    // level, and the test reads the owner of the pipe from this elevated process).
+    let pipes = engine_pipes_of(&scene);
+    assert!(!pipes.is_empty(), "ENGINE-START-SELF=no engine pipe of the session of the space is there");
+    let file = open_for_security(&scene, &format!(r"\\.\pipe\{}", pipes[0]));
+    let wording = tenawa_win::Wording { what: "the security of the engine's pipe", first_bytes: false };
+    let (bytes, _) = tenawa_win::security_descriptor(file.as_raw_handle(), wording).unwrap_or_else(|error| {
+        scene.stop("the-security-of-the-pipe-of-the-engine-cannot-be-read", &error.to_string())
+    });
+    let caller = scene.must("the-caller-cannot-be-read", tenawa_win::caller());
+    let read = scene.must("the-security-of-the-pipe-cannot-be-read", read_descriptor(&bytes, caller));
+    assert!(
+        read.owner == Who::Me,
+        "ENGINE-START-SELF=the owner of the pipe of the engine is not the account ({})",
+        shape(&read)
+    );
+    drop(file);
+    // The service said once that it started the engine, and from where: the program is the one named after the engine.
     let said = scene.served().stderr();
-    let times = said.matches(words).count();
-    assert!(times == 1, "ENGINE-START-SELF=the sentence is said {times} times: {}", scene.cut(&said, 1200));
-    let (code, status) = scene.tool(&["status", "--json"]);
-    assert!(code == 0, "ENGINE-START-SELF={}", scene.show(&status));
+    let times = said.matches(STARTED_WORDS).count();
+    assert!(times == 1, "ENGINE-START-SELF=the start is said {times} times: {}", scene.cut(&said, 1200));
     assert!(
-        status["service"]["running"] == json!(true),
-        "ENGINE-START-SELF=the service did not serve without an engine: {}",
-        scene.show(&status)
+        said.contains("`herdr-core.exe` was found in "),
+        "ENGINE-START-SELF=the start does not say which program was found: {}",
+        scene.cut(&said, 1200)
     );
     assert!(
-        status["last_error"].as_str().is_some_and(|error| error.contains(words)),
-        "ENGINE-START-SELF={}",
-        scene.show(&status)
+        !said.contains(COULD_NOT_WORDS) && !said.contains(NO_CHOICE_WORDS),
+        "ENGINE-START-SELF=the service says it could not start the engine: {}",
+        scene.cut(&said, 1200)
     );
-    assert!(status["engine"]["engine_start"] == json!("self"), "ENGINE-START-SELF={}", scene.show(&status));
-    // Nothing was started: the job of the service holds the service and, at most, console hosts (a child with a
-    // console has one next to it), and no pipe of an engine of the session of the space exists. The images are
-    // read by their file names; no path and no account is printed.
+    // A session of the started engine is listed by the overview through the service and its screen shows 42.
+    let id = scene.open_session();
+    scene.row_when_listed(&id);
+    let answer = scene.look_at_42(&id);
+    assert!(
+        answer["screen"].as_str().is_some_and(|screen| screen.contains("42")),
+        "ENGINE-START-SELF=the screen does not show 42: {}",
+        scene.show(&answer)
+    );
+    // The job of the service holds the service and the engine (found by its process number: the guard that was run
+    // first has the same image name and has ended).
     let in_job = scene
         .served()
         .processes_in_job_with_images()
         .unwrap_or_else(|error| scene.stop("the-job-of-the-service-cannot-be-read", &error.to_string()));
-    let hosts =
-        judge_job_of_a_service_that_started_nothing(scene.serve_pid(), &in_job).unwrap_or_else(|why| {
-            scene.stop("the-job-of-the-service-holds-more-than-the-service-and-console-hosts", &why)
-        });
-    let engine_pipes: Vec<String> =
+    judge_job_of_a_service_that_started_the_engine(scene.serve_pid(), engine_id, &in_job).unwrap_or_else(
+        |why| scene.stop("the-job-of-the-service-does-not-show-that-it-started-the-engine", &why),
+    );
+    // The service ends first (it would start the engine again within seconds), then the engine of the space is stopped
+    // through the space.
+    if !break_the_service(&scene) {
+        scene.served = None;
+    }
+    let stopped = scene.space.stop_engine();
+    scene.must("the-engine-of-the-space-cannot-be-stopped", stopped);
+    assert!(
+        !scene.space.engine_running(),
+        "ENGINE-START-SELF=the engine of the space is still there after it was stopped"
+    );
+    scene.say("ENGINE-START-SELF=started pipe=owner-me overview=listed look-shows-42");
+}
+
+#[test]
+fn the_engine_that_serve_started_answers_after_serve_ended() {
+    let mut scene = Scene::new("ENGINE-AFTER-SERVE", false);
+    scene.engine = true;
+    choose_self(&scene);
+    let env = the_product_env(&scene);
+    let begun = SystemTime::now();
+    scene.serve_with(&env, true);
+    scene.space.take_over_started_engine(begun);
+    if scene.space.engine_process_id().is_none() {
+        scene.stop(
+            "the-process-that-serves-the-pipe-of-the-engine-was-not-found",
+            scene.space.engine_note().unwrap_or("the space has no note"),
+        );
+    }
+    if let Err(why) = engine_answers(&scene, Duration::from_secs(15)) {
+        scene.stop("the-engine-did-not-answer-while-the-service-ran", &why);
+    }
+    // The service ends on a break, well: the judge of the kit decides, and a break that could not be sent is a failure
+    // here (the claim of this test is about what happens after the service ended).
+    let sender = send_break(&scene, scene.serve_pid());
+    let held = scene.served();
+    let ended = held.wait_for_exit(Duration::from_secs(30));
+    let said = held.stderr();
+    match judge_serve_shutdown(&ended, &said, &sender) {
+        Shutdown::Seen(_) => {}
+        Shutdown::Unknown(unknown) => {
+            scene.stop("the-service-did-not-get-the-break-so-the-test-cannot-say-what-follows", &unknown)
+        }
+        Shutdown::Failed(why) => {
+            scene.stop("the-service-did-not-end-as-a-service-that-got-the-break-does", &why)
+        }
+    }
+    // Some seconds later (the service would have started the engine again by now if it had not ended) the same engine
+    // process is there, its pipe is there, and it answers `hello`.
+    std::thread::sleep(Duration::from_secs(3));
+    assert!(
+        scene.space.engine_has_ended(Duration::ZERO) == Some(false),
+        "ENGINE-AFTER-SERVE=the engine process that the service started is gone after the service ended"
+    );
+    let pipes = engine_pipes_of(&scene);
+    assert!(
+        !pipes.is_empty(),
+        "ENGINE-AFTER-SERVE=no engine pipe of the session of the space is there after the service ended"
+    );
+    if let Err(why) = engine_answers(&scene, Duration::from_secs(15)) {
+        scene.stop("the-engine-did-not-answer-after-the-service-ended", &why);
+    }
+    let stopped = scene.space.stop_engine();
+    scene.must("the-engine-of-the-space-cannot-be-stopped", stopped);
+    assert!(
+        !scene.space.engine_running(),
+        "ENGINE-AFTER-SERVE=the engine of the space is still there after it was stopped"
+    );
+    scene.say("ENGINE-AFTER-SERVE=answers");
+}
+
+#[test]
+fn serve_without_a_choice_starts_nothing_and_says_where_to_choose() {
+    let mut scene = Scene::new("ENGINE-START-NONE", false);
+    scene.engine = true;
+    let session = scene.space.session().to_string();
+    assert!(
+        !scene.space.engine_running(),
+        "ENGINE-START-NONE=an engine was running in the space before the test began"
+    );
+    // The environment has the guard first on its `PATH`: a service that started an engine would find a program to
+    // start. Nothing was chosen, so it starts none.
+    let env = the_product_env(&scene);
+    scene.serve_with(&env, false);
+    // Said in the log of the service (it is said before the service is ready), once, however many rounds follow.
+    std::thread::sleep(Duration::from_secs(8));
+    let said = scene.served().stderr();
+    let times = said.matches(NO_CHOICE_WORDS).count();
+    assert!(times == 1, "ENGINE-START-NONE=the sentence is said {times} times: {}", scene.cut(&said, 1200));
+    assert!(
+        said.contains(SETTINGS_FILE),
+        "ENGINE-START-NONE=the sentence does not name the settings file: {}",
+        scene.cut(&said, 1200)
+    );
+    assert!(
+        !said.contains(STARTED_WORDS) && !said.contains(COULD_NOT_WORDS),
+        "ENGINE-START-NONE=the service says it started the engine: {}",
+        scene.cut(&said, 1200)
+    );
+    let (code, status) = scene.tool(&["status", "--json"]);
+    assert!(code == 0, "ENGINE-START-NONE={}", scene.show(&status));
+    assert!(
+        status["service"]["running"] == json!(true),
+        "ENGINE-START-NONE=the service did not serve without an engine: {}",
+        scene.show(&status)
+    );
+    assert!(
+        status["last_error"].as_str().is_some_and(|error| error.contains(NO_CHOICE_WORDS)),
+        "ENGINE-START-NONE={}",
+        scene.show(&status)
+    );
+    // Nothing was started: the job holds the service and, at most, console hosts, and no engine pipe of the session.
+    let in_job = scene
+        .served()
+        .processes_in_job_with_images()
+        .unwrap_or_else(|error| scene.stop("the-job-of-the-service-cannot-be-read", &error.to_string()));
+    judge_job_of_a_service_that_started_nothing(scene.serve_pid(), &in_job).unwrap_or_else(|why| {
+        scene.stop("the-job-of-the-service-holds-more-than-the-service-and-console-hosts", &why)
+    });
+    let pipes: Vec<String> =
         tenawa_testkit::pipe_names().into_iter().filter(|name| is_engine_pipe_of(name, &session)).collect();
     assert!(
-        engine_pipes.is_empty(),
-        "ENGINE-START-SELF=an engine of the session of the space is serving: {}",
-        scene.scrub(&format!("{engine_pipes:?}"))
+        pipes.is_empty(),
+        "ENGINE-START-NONE=an engine of the session of the space is serving: {}",
+        scene.scrub(&format!("{pipes:?}"))
     );
-    scene.say(&format!(
-        "ENGINE-START-SELF=said-and-started-nothing others={hosts} said-once last-error-shows-it served-without-an-engine engine-pipes=0"
-    ));
+    scene.say("ENGINE-START-NONE=started-nothing said-once");
+}
+
+#[test]
+fn serve_says_once_that_the_engine_program_is_not_on_the_path() {
+    let mut scene = Scene::new("ENGINE-NO-PROGRAM", false);
+    scene.engine = true;
+    let session = scene.space.session().to_string();
+    choose_self(&scene);
+    assert!(
+        !scene.space.engine_running(),
+        "ENGINE-NO-PROGRAM=an engine was running in the space before the test began"
+    );
+    // The `PATH` of the service holds the folder of the system programs and nothing else: no program named after the
+    // engine is there to start.
+    let env = scene.must(
+        "the-environment-without-the-engine-program-cannot-be-made",
+        scene.space.env_without_the_engine_program(),
+    );
+    scene.serve_with(&env, false);
+    // The start is tried before the service is ready and again after 5 s, then 10 s: it is said once for as long as the
+    // engine stays away.
+    std::thread::sleep(Duration::from_secs(12));
+    let said = scene.served().stderr();
+    let times = said.matches(COULD_NOT_WORDS).count();
+    assert!(times == 1, "ENGINE-NO-PROGRAM=the failure is said {times} times: {}", scene.cut(&said, 1200));
+    assert!(
+        said.contains("`herdr-core.exe` was not found on PATH"),
+        "ENGINE-NO-PROGRAM=the failure does not say that the program was not found on PATH: {}",
+        scene.cut(&said, 1200)
+    );
+    assert!(
+        !said.contains(NO_CHOICE_WORDS) && !said.contains(STARTED_WORDS),
+        "ENGINE-NO-PROGRAM=the service says another thing: {}",
+        scene.cut(&said, 1200)
+    );
+    let (code, status) = scene.tool(&["status", "--json"]);
+    assert!(code == 0, "ENGINE-NO-PROGRAM={}", scene.show(&status));
+    assert!(
+        status["service"]["running"] == json!(true),
+        "ENGINE-NO-PROGRAM=the service did not serve without an engine: {}",
+        scene.show(&status)
+    );
+    assert!(
+        status["last_error"].as_str().is_some_and(|error| error.contains(COULD_NOT_WORDS)),
+        "ENGINE-NO-PROGRAM={}",
+        scene.show(&status)
+    );
+    let in_job = scene
+        .served()
+        .processes_in_job_with_images()
+        .unwrap_or_else(|error| scene.stop("the-job-of-the-service-cannot-be-read", &error.to_string()));
+    judge_job_of_a_service_that_started_nothing(scene.serve_pid(), &in_job).unwrap_or_else(|why| {
+        scene.stop("the-job-of-the-service-holds-more-than-the-service-and-console-hosts", &why)
+    });
+    let pipes: Vec<String> =
+        tenawa_testkit::pipe_names().into_iter().filter(|name| is_engine_pipe_of(name, &session)).collect();
+    assert!(
+        pipes.is_empty(),
+        "ENGINE-NO-PROGRAM=an engine of the session of the space is serving: {}",
+        scene.scrub(&format!("{pipes:?}"))
+    );
+    scene.say("ENGINE-NO-PROGRAM=said-once started-nothing");
 }
 
 #[test]

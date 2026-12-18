@@ -142,7 +142,10 @@ impl IntegrityRefusal {
 }
 
 /// One process, as `main` found it.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+///
+/// `Debug` never prints a value of the environment (it may hold secrets) nor a word of the command line (it may
+/// hold a text or a key): it names the variables and counts the words.
+#[derive(Clone, PartialEq, Eq, Default)]
 pub struct Process {
     /// The words after the program name.
     pub args: Vec<String>,
@@ -177,6 +180,27 @@ pub struct Process {
     /// (and the engine the service starts) before it reports. `None`:
     /// ten seconds. A test says a short one.
     pub service_wait: Option<std::time::Duration>,
+}
+
+impl std::fmt::Debug for Process {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("Process")
+            .field("args", &format_args!("<{} words>", self.args.len()))
+            .field("env_names", &self.env.iter().map(|(name, _)| name).collect::<Vec<_>>())
+            .field("cwd", &self.cwd)
+            .field("pid", &self.pid)
+            .field("host", &self.host)
+            .field("runtime_dir", &self.runtime_dir)
+            .field("program", &self.program)
+            .field("uid", &self.uid)
+            .field("integrity", &self.integrity)
+            .field("stdin_terminal", &self.stdin_terminal)
+            .field("local_zone", &self.local_zone)
+            .field("restart_wait", &self.restart_wait)
+            .field("service_wait", &self.service_wait)
+            .finish()
+    }
 }
 
 impl Process {
@@ -237,6 +261,20 @@ mod tests {
             env: env.iter().map(|(key, value)| ((*key).to_string(), (*value).to_string())).collect(),
             ..Process::default()
         }
+    }
+
+    #[test]
+    fn the_debug_of_a_process_never_prints_a_value_of_the_environment_or_a_word_of_the_command() {
+        let mut process =
+            process(&[("HOME", "/h"), ("API_TOKEN", "value-that-must-not-show-1"), ("Path", "x")]);
+        process.args = vec!["say".to_string(), "word-that-must-not-show-2".to_string()];
+        for shown in [format!("{process:?}"), format!("{process:#?}"), format!("{:?}", Some(&process))] {
+            assert!(!shown.contains("must-not-show"), "{shown}");
+            assert!(shown.contains("API_TOKEN") && shown.contains("<2 words>"), "{shown}");
+        }
+        // The other fields are still said.
+        let shown = format!("{:?}", Process { pid: 4242, ..process });
+        assert!(shown.contains("4242") && shown.contains("Process"), "{shown}");
     }
 
     #[test]

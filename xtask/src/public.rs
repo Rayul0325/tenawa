@@ -247,6 +247,11 @@ const GIT_ENVIRONMENT_OF_THE_CALLER: &[&str] = &[
     "GIT_CONFIG_COUNT",
 ];
 
+/// Every git command of this file is told not to follow replacement objects (`refs/replace/*`): with one in
+/// place, git would hand back another commit's tree and parents under the name of the commit that was asked for,
+/// and the checks would be made on one commit while another was pushed.
+const GIT_DOES_NOT_FOLLOW_REPLACEMENTS: (&str, &str) = ("GIT_NO_REPLACE_OBJECTS", "1");
+
 /// Runs `git` in the current folder with the given extra environment.
 fn git(args: &[&str], envs: &[(&str, &OsStr)], stdin: Option<&[u8]>) -> Result<Vec<u8>, String> {
     let mut command = Command::new("git");
@@ -254,6 +259,7 @@ fn git(args: &[&str], envs: &[(&str, &OsStr)], stdin: Option<&[u8]>) -> Result<V
     for name in GIT_ENVIRONMENT_OF_THE_CALLER {
         command.env_remove(name);
     }
+    command.env(GIT_DOES_NOT_FOLLOW_REPLACEMENTS.0, GIT_DOES_NOT_FOLLOW_REPLACEMENTS.1);
     command.stdin(if stdin.is_some() { Stdio::piped() } else { Stdio::null() });
     for (name, value) in envs {
         command.env(name, value);

@@ -1143,6 +1143,38 @@ fn what_the_caller_has_in_its_environment_about_git_does_not_reach_a_git_command
 }
 
 #[test]
+fn a_replacement_object_does_not_make_the_program_read_another_commit_than_the_one_named() {
+    let fixture = Fixture::new();
+    let world = &fixture.world;
+    world.seed_other_side(&fixture.a);
+    let honest = world.public_tree(&fixture.b);
+    assert_ne!(
+        honest,
+        world.public_tree(&fixture.a),
+        "the two commits have to give two trees, or this test shows nothing"
+    );
+    // In this repository `b` is replaced by `a`: a git that follows the replacement reads `a` whenever it is
+    // asked for `b` (here the test itself sees that it does).
+    world.git(&["replace", &fixture.b, &fixture.a]);
+    assert_eq!(
+        world.git(&["rev-parse", &format!("{}^{{tree}}", fixture.b)]),
+        world.git(&["rev-parse", &format!("{}^{{tree}}", fixture.a)]),
+        "the replacement is in force for a git that follows it"
+    );
+    assert_eq!(
+        world.public_tree(&fixture.b),
+        honest,
+        "the tree of the commit that was named, not of the one that replaces it"
+    );
+    let candidate = world.public_commit(&fixture.b, "main", &[]).expect_ok().to_string();
+    assert_eq!(
+        world.git(&["rev-parse", &format!("{candidate}^{{tree}}")]),
+        honest,
+        "the commit that is made"
+    );
+}
+
+#[test]
 fn a_top_level_entry_is_named_by_what_it_is_and_not_only_by_its_name() {
     let paths = |list: &[&str]| list.iter().map(|path| path.to_string()).collect::<Vec<String>>();
     // Named, as what they are.

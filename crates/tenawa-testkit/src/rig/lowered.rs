@@ -1206,6 +1206,24 @@ pub fn start_held_child_test(
     scratch: &Path,
     limit: Duration,
 ) -> Result<HeldChild, RigError> {
+    start_held_child_test_in(test_binary, test, also_allowed, env, scratch, limit, false)
+}
+
+/// [`start_held_child_test`], and with `new_process_group` the child leads a process group of its own, so that a
+/// console break can be sent to it alone (see [`start_held`]).
+///
+/// # Errors
+///
+/// The step that failed.
+pub fn start_held_child_test_in(
+    test_binary: &Path,
+    test: &str,
+    also_allowed: &[&str],
+    env: &BTreeMap<String, String>,
+    scratch: &Path,
+    limit: Duration,
+    new_process_group: bool,
+) -> Result<HeldChild, RigError> {
     let (spec_env, args) = child_setup(test, also_allowed, env, scratch)?;
     start_held(
         &Spec {
@@ -1217,7 +1235,7 @@ pub fn start_held_child_test(
             label: test,
             limit,
         },
-        false,
+        new_process_group,
     )
 }
 

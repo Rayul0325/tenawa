@@ -142,3 +142,49 @@ fn a_space_starts_its_engine_and_cleans_up() {
     drop(space);
     assert!(!root.exists(), "the scratch folder is deleted on drop");
 }
+
+/// The folder that makes the guard the engine program of a product that finds it on `PATH`, and the environment that
+/// carries it: the copy is the guard (it refuses a session that is not the space's), and it is first on `PATH`.
+#[test]
+fn the_environment_to_start_the_product_with_finds_the_guard_as_the_engine_program_first() {
+    let space = EngineSpace::new().unwrap();
+    let env = space.product_env().unwrap();
+    let folder = space.engine_program_folder().unwrap();
+    let first = std::env::split_paths(env.get("PATH").unwrap()).next().unwrap();
+    assert_eq!(first, folder);
+    let copy = folder.join("herdr-core.exe");
+    assert_eq!(std::fs::metadata(&copy).unwrap().len(), std::fs::metadata(space.hc_path()).unwrap().len());
+    for word in ["TNW_GUARD_SESSION", "TNW_GUARD_ROOT", "TNW_GUARD_ENGINE", "HC_SESSION"] {
+        assert!(env.get(word).is_some_and(|value| !value.is_empty()), "{word} is not in the environment");
+    }
+    // The copy is the guard: asked for another session it refuses, and nothing is started.
+    let mut command = std::process::Command::new(&copy);
+    command.env_clear().envs(&env).env("HC_SESSION", "default").args(["ls"]);
+    let refused = command.output().unwrap();
+    assert_eq!(refused.status.code(), Some(REFUSED), "{}", String::from_utf8_lossy(&refused.stderr));
+    assert!(!space.engine_running());
+    // The environment without the engine program has no folder of it, and keeps the rest of the space.
+    let bare = space.env_without_the_engine_program().unwrap();
+    let path = bare.get("PATH").unwrap();
+    assert!(!path.contains("engine-by-name") && !path.contains(';'), "{path}");
+    assert_eq!(bare.get("HC_SESSION"), Some(&space.session().to_string()));
+    assert!(!bare.contains_key("TNW_GUARD_SESSION"));
+}
+
+/// The stand-in folder and its environment: the copy is the program that was handed in, it is first on `PATH`, the
+/// folder of the guard is not there, and the system folder still is.
+#[test]
+fn the_environment_with_a_stand_in_for_the_engine_program_has_only_that_folder_first() {
+    let space = EngineSpace::new().unwrap();
+    let helper = tenawa_testkit::guard::find_helper_above(&std::env::current_exe().unwrap()).unwrap();
+    let folder = space.stand_in_program_folder(&helper).unwrap();
+    let copy = folder.join("herdr-core.exe");
+    assert_eq!(std::fs::metadata(&copy).unwrap().len(), std::fs::metadata(&helper).unwrap().len());
+    let env = space.env_with_only_this_folder_for_the_engine_program(&folder).unwrap();
+    let folders: Vec<PathBuf> = std::env::split_paths(env.get("PATH").unwrap()).collect();
+    assert_eq!(folders.len(), 2, "{folders:?}");
+    assert_eq!(folders[0], folder);
+    assert!(folders[1].ends_with("System32"), "{folders:?}");
+    assert!(!env.contains_key("TNW_GUARD_SESSION"));
+    assert_eq!(env.get("HC_SESSION"), Some(&space.session().to_string()));
+}

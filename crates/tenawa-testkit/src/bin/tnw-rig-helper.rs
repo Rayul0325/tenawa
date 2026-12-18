@@ -9,6 +9,10 @@
 //!   grandchild said (`GRANDCHILD-FACTS <line>`).
 //! - `stand-in`: a stand-in for a service: wait, and when a console break reaches it say `STAND-IN=break-seen`
 //!   and end with the code [`STAND_IN_EXIT`]; ended by nothing for two minutes, end with [`STAND_IN_LATE`].
+//! - `server start`: the stand-in for the engine program `herdr-core.exe server start` of a test that
+//!   looks at what reaches the engine program: it writes the NAMES of its environment variables, never a
+//!   value, into the file that the variable [`rig::ENV_NAMES_FILE`] names, says nothing and ends with 0. It
+//!   starts no engine and nothing else, and does nothing at all when the variable is not set.
 //! - `break <pid>`: attach to the console of the process `pid`, ignore control events itself, and send a
 //!   console break to the process group `pid` (the one that process leads). It does nothing unless the rig of
 //!   a test in this very scratch folder started it (`tenawa_testkit::rig::require_parent`), because it sends a
@@ -81,6 +85,7 @@ mod windows {
             Some("tree-facts") => tree_facts(),
             Some("stand-in") => stand_in(),
             Some("break") => send_break(args.get(1)),
+            Some("server") if args.get(1).map(String::as_str) == Some("start") => write_environment_names(),
             other => {
                 say(&format!("tnw-rig-helper: unknown word {other:?}"));
                 ExitCode::from(2)
@@ -90,6 +95,20 @@ mod windows {
 
     fn me() -> Option<PathBuf> {
         std::env::current_exe().ok()
+    }
+
+    /// The stand-in for `herdr-core.exe server start`: the names of the environment variables, one on each
+    /// line, into the file that the test named in [`rig::ENV_NAMES_FILE`]. Never a value; no engine.
+    fn write_environment_names() -> ExitCode {
+        let Some(file) = std::env::var_os(rig::ENV_NAMES_FILE).filter(|file| !file.is_empty()) else {
+            return ExitCode::from(2);
+        };
+        let names =
+            rig::environment_names(std::env::vars_os().map(|(name, _)| name.to_string_lossy().into_owned()));
+        match std::fs::write(PathBuf::from(file), names) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(_) => ExitCode::from(3),
+        }
     }
 
     fn tree(folder: Option<&String>) -> ExitCode {

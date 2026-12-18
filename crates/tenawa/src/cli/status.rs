@@ -67,9 +67,22 @@ fn run(app: &App<'_>, matches: &ArgMatches, out: &mut Out<'_>) -> u8 {
 /// could not even set itself up gives a status that says so as its last
 /// error.
 pub(super) fn collect(app: &App<'_>) -> Status {
-    match app.block_on(gather(app)) {
+    gathered(app.block_on(gather(app)), choice_file_of(app, cfg!(windows)))
+}
+
+/// The settings file where who starts the engine is chosen by a line in it (see [`Status::choice_file`]):
+/// `Some` only where there is no setup command that asks (`on_windows`).
+fn choice_file_of(app: &App<'_>, on_windows: bool) -> Option<String> {
+    on_windows.then(|| clean(&app.dirs.config.join(tenawa_store::SETTINGS_FILE).display().to_string()))
+}
+
+/// What the gathering gave, or, when the command could not even set itself up, a status that says so as its
+/// last error. That status still carries `choice_file`: it decides which words say how to start the service
+/// and the engine, and those words must be the ones of this computer even when nothing else could be read.
+fn gathered(result: Result<Status, String>, choice_file: Option<String>) -> Status {
+    match result {
         Ok(status) => status,
-        Err(problem) => Status { last_error: Some(problem), ..Status::default() },
+        Err(problem) => Status { last_error: Some(problem), choice_file, ..Status::default() },
     }
 }
 
@@ -112,6 +125,10 @@ pub struct Status {
     pub connection_list: Vec<Connection>,
     pub targets: Vec<AlertTarget>,
     pub last_error: Option<String>,
+    /// The settings file, where who starts the engine is chosen by a line in it (Windows, which has no
+    /// setup command that asks): `Some` only there. It decides which sentences say what to do about an
+    /// engine that is down ([`super::doctor::engine_down_advice`]); `status --json` does not carry it.
+    pub choice_file: Option<String>,
 }
 
 async fn gather(app: &App<'_>) -> Status {
@@ -121,6 +138,7 @@ async fn gather(app: &App<'_>) -> Status {
         Err(problem) => status.last_error = Some(problem.clone()),
     }
     status.engine = engine_now(app).await;
+    status.choice_file = choice_file_of(app, cfg!(windows));
     match app.client().request(OP_STATUS, json!({})).await {
         Ok(service) => {
             if let Some(message) = service["last_error"]["message"].as_str() {
@@ -383,7 +401,11 @@ impl Status {
                 lang.pick("since", "시작"),
                 service["since"].as_str().map(|since| local_time(since, zone)).unwrap_or_default()
             ),
-            None => format!("{} ({})", lang.pick("not running", "꺼져 있음"), service_start_hint(lang)),
+            None => format!(
+                "{} ({})",
+                lang.pick("not running", "꺼져 있음"),
+                service_start_hint(lang, self.choice_file.is_some())
+            ),
         };
         let capture = self.capture.map_or_else(none, |on| {
             if on { lang.pick("on", "켜짐") } else { lang.pick("off", "꺼짐") }.to_string()
@@ -400,6 +422,13 @@ impl Status {
             (lang.pick("Service", "서비스"), service),
             (role_label(lang), self.role.clone().unwrap_or_else(none)),
         ];
+        // An engine that is down where the choice is a line in the settings file: what to do about it.
+        if self.engine == EngineState::Down && self.choice_file.is_some() {
+            lines.insert(
+                1,
+                (lang.pick("Engine note", "엔진 안내"), super::doctor::engine_down_advice(self, lang)),
+            );
+        }
         // Only where there is something to say: the main computer of a
         // joined one, the joined computers of a main one.
         let main = self.main_json();
@@ -536,7 +565,19 @@ fn failure_said(
 /// How a service that is not running is started: now, and for good. The
 /// words `tenawa status` puts in brackets behind "not running", and the
 /// ones `tenawa doctor` gives as the way to fix it.
-pub(crate) fn service_start_hint(lang: Lang) -> &'static str {
+///
+/// `on_windows` is where there is no `tenawa setup` (it is refused there) and nothing that starts the
+/// service by itself: the service runs while `tenawa serve` runs in an ordinary window that stays
+/// open, so nothing is said of registering. (`status` and `doctor` know it from
+/// [`Status::choice_file`], which is `Some` only on Windows; `tenawa connect` is refused on Windows, so
+/// it names the other way.) The sentence of the other computers is not changed.
+pub(crate) fn service_start_hint(lang: Lang, on_windows: bool) -> &'static str {
+    if on_windows {
+        return lang.pick(
+            "on Windows there is no `tenawa setup` and nothing that starts the service by itself: it runs while `tenawa serve` runs in an ordinary window (not \"Run as administrator\") that stays open",
+            "윈도우에는 `tenawa setup` 도, 서비스를 스스로 켜 주는 것도 없습니다. 서비스는 보통 창(「관리자 권한으로 실행」이 아닌 창)에서 `tenawa serve` 를 켜 두고 그 창을 열어 둔 동안 돕니다",
+        );
+    }
     lang.pick(
         "`tenawa serve` starts it now, in this terminal; `tenawa setup` registers it to start by itself",
         "`tenawa serve` 는 지금 이 터미널에서 켜고, `tenawa setup` 은 스스로 켜지도록 등록합니다",
@@ -671,6 +712,49 @@ mod tests {
     }
 
     #[test]
+    fn where_nothing_registers_the_service_the_not_running_line_says_so_and_names_no_setup_as_the_way() {
+        // Windows (`choice_file` is `Some` only there): the sentence pinned in both languages. The other
+        // computers' sentence is pinned in `what_is_not_chosen_yet_is_none`, letter for letter.
+        let windows = Status { choice_file: Some("a-folder/settings.toml".to_string()), ..Status::default() };
+        let en = windows.as_text(Lang::En, UTC);
+        assert!(
+            en.lines().any(|line| line
+                == "Service:          not running (on Windows there is no `tenawa setup` and nothing that starts the service by itself: it runs while `tenawa serve` runs in an ordinary window (not \"Run as administrator\") that stays open)"),
+            "{en}"
+        );
+        let ko = windows.as_text(Lang::Ko, UTC);
+        assert!(
+            ko.lines().any(|line| line.ends_with(
+                "꺼져 있음 (윈도우에는 `tenawa setup` 도, 서비스를 스스로 켜 주는 것도 없습니다. 서비스는 보통 창(「관리자 권한으로 실행」이 아닌 창)에서 `tenawa serve` 를 켜 두고 그 창을 열어 둔 동안 돕니다)"
+            )),
+            "{ko}"
+        );
+        for said in [en.as_str(), ko.as_str()] {
+            assert!(!said.contains("registers it") && !said.contains("등록합니다"), "{said}");
+        }
+        // Where the service runs, the Windows words are not said.
+        assert!(!Status::default().as_text(Lang::En, UTC).contains("on Windows there is no"));
+    }
+
+    #[test]
+    fn a_status_that_could_not_be_gathered_still_says_the_words_of_this_computer() {
+        let failed = || Err("the command could not set itself up: no runtime".to_string());
+        // Windows: the fallback carries the settings file, so the service line is the Windows one.
+        let windows = gathered(failed(), Some("a-folder/settings.toml".to_string()));
+        assert_eq!(windows.last_error.as_deref(), Some("the command could not set itself up: no runtime"));
+        let text = windows.as_text(Lang::En, UTC);
+        assert!(text.contains("on Windows there is no `tenawa setup`"), "{text}");
+        assert!(!text.contains("registers it to start by itself"), "{text}");
+        // Elsewhere: the sentence that has always been said.
+        let elsewhere = gathered(failed(), None).as_text(Lang::En, UTC);
+        assert!(elsewhere.contains("`tenawa setup` registers it to start by itself"), "{elsewhere}");
+        assert!(!elsewhere.contains("on Windows there is no"), "{elsewhere}");
+        // A gathering that worked is returned as it is.
+        let done = Status { connections: 3, ..Status::default() };
+        assert_eq!(gathered(Ok(done.clone()), Some("x".to_string())), done);
+    }
+
+    #[test]
     fn a_main_address_with_a_control_character_is_never_shown() {
         // A URL parser takes a tab or a line break out of an address and writes an escape as `%1B`,
         // so `tenawa join` would take these; what is printed is the raw text.
@@ -700,6 +784,46 @@ mod tests {
         assert!(!text.chars().any(|c| c.is_control() && c != '\n'), "{text:?}");
         // (`--json` is escaped by the serializer and keeps the words as they came.)
         assert_eq!(status.as_json()["last_error"], "the engine said \u{1b}[2J\u{7}gone\nsecond line");
+    }
+
+    #[test]
+    fn an_engine_that_is_down_gets_a_note_only_where_the_choice_is_a_line_in_the_settings_file() {
+        let down = |choice: Option<&str>, engine: EngineState| Status {
+            engine,
+            engine_start: Some(EngineStart::Own),
+            service: Some(json!({"pid": 1})),
+            choice_file: choice.map(str::to_string),
+            ..Status::default()
+        };
+        // Where the choice is a line: the note says what to do, in the language asked for, next to the engine line.
+        let status = down(Some("a-folder/settings.toml"), EngineState::Down);
+        let text = status.as_text(Lang::En, UTC);
+        assert!(
+            text.contains("Engine note:")
+                && text.contains("It looks for `herdr-core.exe` in the folders of the PATH"),
+            "{text}"
+        );
+        let text = status.as_text(Lang::Ko, UTC);
+        assert!(
+            text.contains("엔진 안내:")
+                && text.contains("`herdr-core.exe` 는 `tenawa serve` 를 켤 때의 PATH"),
+            "{text}"
+        );
+        // The engine line comes first, and the note directly after it.
+        let text = status.as_text(Lang::En, UTC);
+        let lines: Vec<&str> = text.lines().collect();
+        assert!(lines[1].starts_with("Engine:") && lines[2].starts_with("Engine note:"), "{lines:?}");
+        // Everywhere else, and for an engine that is not down, the text is what it was.
+        for status in [
+            down(None, EngineState::Down),
+            down(Some("a-folder/settings.toml"), EngineState::Running("0.1.21".to_string())),
+            down(Some("a-folder/settings.toml"), EngineState::Denied { at_medium: true }),
+        ] {
+            let text = status.as_text(Lang::En, UTC);
+            assert!(!text.contains("Engine note"), "{text}");
+        }
+        // And `--json` does not carry the file.
+        assert!(!status.as_json().to_string().contains("settings.toml"), "{}", status.as_json());
     }
 
     #[test]

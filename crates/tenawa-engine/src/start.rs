@@ -2,30 +2,43 @@
 //!
 //! This is the only place in tenawa that may start an engine, and only the
 //! service calls it. Nothing anywhere stops or restarts one.
+//!
+//! On Unix the engine is started through the person's login shell. Windows has none: there the
+//! program `herdr-core.exe` is found in the absolute folders of `PATH`
+//! ([`crate::config::find_on_path`]) and run directly, without a window, and what is waited for is
+//! the engine's pipe passing the rule that says it is the engine of this account
+//! ([`crate::pipe_trust`]). The Windows part ran on throwaway Windows computers of GitHub (the check job of the
+//! public repository, never a person's computer, with a test guard program standing under the name
+//! `herdr-core.exe`): runs 50213799200 and 50223389444 showed the engine started, its pipe the account's,
+//! and the engine still answering after the process that started it ended, after CTRL+BREAK was sent to that
+//! starting process (not to the engine), and after the service ended with CTRL+BREAK. Not seen: the engine going on when a window is closed, at
+//! logoff or shutdown, or when the start was made in an SSH session; the environment that the engine needs.
 
 use crate::config::EngineConfig;
 #[cfg(unix)]
 use crate::config::EngineStart;
+#[cfg(windows)]
+use crate::config::{WINDOWS_PROGRAM, find_on_path};
 use crate::error::EngineError;
+#[cfg(windows)]
+use crate::pipe_trust::refusal_in_words;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 #[cfg(unix)]
 use std::path::Path;
 use std::path::PathBuf;
-#[cfg(unix)]
 use std::process::Stdio;
 use std::time::Duration;
 #[cfg(unix)]
 use tenawa_core::engine::{INSTALL_DIR_SHOWN, INSTALLED_PROGRAMS, PROGRAM, PROGRAM_BINARY, install_dir};
 #[cfg(unix)]
 use tokio::net::UnixStream;
-#[cfg(unix)]
 use tokio::process::Command;
-#[cfg(unix)]
 use tokio::time::{Instant, sleep, timeout_at};
+#[cfg(windows)]
+use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 
-/// How often the socket is tried while a started engine comes up.
-#[cfg(unix)]
+/// How often the socket (or the pipe) is tried while a started engine comes up.
 const POLL: Duration = Duration::from_millis(25);
 
 /// What [`ensure_running`] found or did.
@@ -60,10 +73,163 @@ pub enum StartOutcome {
 /// is run once more with the program in the folder the engine is installed
 /// into, if it is there, again through the login shell. The two tries share
 /// `limit`. A program with a folder in its name is never replaced.
+///
+/// On Windows (no login shell): the pipe is looked at first (it passes the rule that says it is the engine of
+/// this account: `AlreadyRunning`, and nothing is run). A pipe that holds the engine's name and does not pass
+/// the rule (or that this account may not open, or that more than one pipe fits) is a failed start, said in
+/// words that name no pipe, and nothing is sent to it, before the engine is run or after; this holds for
+/// every choice of `engine_start` (nothing is run either way). With no pipe, a choice other than `self` is
+/// `Down`. Else `herdr-core.exe` is found in the absolute folders of the `PATH` in `config.env` and run by its
+/// absolute path as `server start`, without a shell and without a window, with exactly `config.env` as its
+/// environment, and then the pipe is waited for until it passes the rule. All of it, the looks, the search,
+/// the start and the wait, is inside the one `limit` (the one wait that cannot be cut, the search of the
+/// folders of `PATH` for a file, is not a wait for anything outside this computer).
 #[cfg(windows)]
-pub async fn ensure_running(_config: &EngineConfig, _limit: Duration) -> Result<StartOutcome, EngineError> {
-    // How the engine is reached, and started, on Windows is not decided yet.
-    Err(EngineError::unsupported("Starting the engine"))
+pub async fn ensure_running(config: &EngineConfig, limit: Duration) -> Result<StartOutcome, EngineError> {
+    use crate::pipe::look;
+    use crate::pipe_trust::{BeforeStart, PipeLook, before_start};
+    let deadline = Instant::now() + limit;
+    // Nothing is run while a pipe holds the engine's name that is not the engine of this account: the
+    // engine's own start also connects to that name (decision 0099, question 7), so what it would say
+    // to a pipe that is not this account's engine is not known.
+    match before_start(&look(&config.socket), config.start) {
+        BeforeStart::AlreadyRunning => return Ok(StartOutcome::AlreadyRunning),
+        BeforeStart::Refuse(said) => return Err(EngineError::down(said)),
+        BeforeStart::Start => {}
+    }
+    let Some(program) = find_on_path(&config.env, WINDOWS_PROGRAM, |file| file.is_file()) else {
+        return Err(EngineError::down(format!(
+            "the engine program `{WINDOWS_PROGRAM}` was not found on PATH (only absolute folders of PATH are looked in; nothing was started)"
+        )));
+    };
+    let said = run_server_start(config, &program, deadline, limit).await?;
+    loop {
+        match look(&config.socket) {
+            PipeLook::Trusted => return Ok(StartOutcome::Started),
+            PipeLook::Refused(refusal) => {
+                return Err(EngineError::down(format!(
+                    "the engine was started but its pipe cannot be used (nothing was sent to it): {}",
+                    refusal_in_words(&refusal)
+                )));
+            }
+            PipeLook::Absent | PipeLook::Busy => {}
+        }
+        if Instant::now() >= deadline {
+            return Err(EngineError::down(format!(
+                "the engine was started ({}) but its pipe never appeared and passed the check",
+                if said.is_empty() { "it said nothing" } else { first_line(&said) }
+            )));
+        }
+        sleep(POLL).await;
+    }
+}
+
+/// How long what the start command said is waited for once it has ended (it is a line).
+#[cfg(windows)]
+const SAID_WAIT: Duration = Duration::from_secs(1);
+/// How much of what it said is kept.
+#[cfg(any(windows, test))]
+const SAID_MAX: usize = 4096;
+
+/// What a start command said on its error output, read by a thread of its own that owns the handle: the
+/// chunks arrive through the channel, which is closed when the output ends. The read of a pipe on Windows
+/// is a blocking call that cannot be cancelled, and a blocking call of the runtime's pool would keep the
+/// runtime from shutting down; a thread that is not the runtime's may stay blocked (when an engine holds the
+/// end of the pipe it stays until that engine lets go) and holds nobody up. Past [`SAID_MAX`] bytes what is
+/// read is thrown away, so that the command is never stopped by a full pipe.
+#[cfg(any(windows, test))]
+fn read_what_is_said(
+    mut output: impl std::io::Read + Send + 'static,
+) -> tokio::sync::mpsc::UnboundedReceiver<Vec<u8>> {
+    let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+    let _ = std::thread::Builder::new().name("engine-start-output".to_string()).spawn(move || {
+        let mut chunk = [0u8; 512];
+        let mut kept = 0usize;
+        loop {
+            match output.read(&mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(read) => {
+                    if kept < SAID_MAX {
+                        let take = read.min(SAID_MAX - kept);
+                        kept += take;
+                        if sender.send(chunk[..take].to_vec()).is_err() {
+                            // Nobody reads any more; the output is still drained so that the command never blocks.
+                            kept = SAID_MAX;
+                        }
+                    }
+                }
+            }
+        }
+    });
+    receiver
+}
+
+/// What has come through the channel of [`read_what_is_said`] until it is closed (the output ended) or `until`,
+/// whichever is first (what is already in the channel is taken even when `until` has passed: the wait polls
+/// the channel before it looks at the clock), at most [`SAID_MAX`] bytes, which the reader sees to.
+#[cfg(any(windows, test))]
+async fn collect_what_is_said(
+    receiver: &mut tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>,
+    until: Instant,
+) -> Vec<u8> {
+    let mut said = Vec::new();
+    let _ = timeout_at(until, async {
+        while let Some(chunk) = receiver.recv().await {
+            said.extend_from_slice(&chunk);
+        }
+    })
+    .await;
+    said
+}
+
+/// `<program> server start`, run directly (no shell) without a window, until it ends or `deadline`:
+/// what it said on its error output. A start that does not end in time is ended with the command (the
+/// engine it began is not: nothing ever ends an engine); one that ends with a failure is a failed start.
+#[cfg(windows)]
+async fn run_server_start(
+    config: &EngineConfig,
+    program: &std::path::Path,
+    deadline: Instant,
+    limit: Duration,
+) -> Result<String, EngineError> {
+    let mut command = Command::new(program);
+    command
+        .arg("server")
+        .arg("start")
+        .env_clear()
+        .envs(&config.env)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .creation_flags(CREATE_NO_WINDOW)
+        .kill_on_drop(true);
+    let mut child = command.spawn().map_err(|error| {
+        EngineError::down(format!("cannot run the engine program {}: {error}", program.display()))
+    })?;
+    // The output is read from the start, by a thread that owns the handle (see `read_what_is_said`).
+    let mut said_so_far = child
+        .stderr
+        .take()
+        .and_then(|stderr| stderr.into_owned_handle().ok())
+        .map(|handle| read_what_is_said(std::fs::File::from(handle)));
+    let status = match timeout_at(deadline, child.wait()).await {
+        Ok(Ok(status)) => status,
+        Ok(Err(error)) => {
+            return Err(EngineError::down(format!("waiting for the engine program to end failed: {error}")));
+        }
+        Err(_) => return Err(EngineError::down(format!("starting the engine took longer than {limit:?}"))),
+    };
+    // What it said is a line. The engine it started may hold the end of the pipe (the output would then never
+    // end), so the wait for the end is bounded by time (and by the deadline), and what has come is kept.
+    let said = match said_so_far.as_mut() {
+        Some(receiver) => collect_what_is_said(receiver, deadline.min(Instant::now() + SAID_WAIT)).await,
+        None => Vec::new(),
+    };
+    let said = String::from_utf8_lossy(&said).into_owned();
+    if !status.success() {
+        return Err(EngineError::down(format!("the engine did not start ({status}): {}", first_line(&said))));
+    }
+    Ok(said)
 }
 
 /// See the Windows counterpart above: this is the Unix one, described there.
@@ -152,7 +318,6 @@ async fn run_start(
     }
 }
 
-#[cfg(unix)]
 fn first_line(said: &str) -> &str {
     said.lines().map(str::trim).find(|line| !line.is_empty()).unwrap_or("no message")
 }
@@ -214,28 +379,140 @@ mod tests {
     }
 }
 
+#[cfg(test)]
+mod said_tests {
+    use super::*;
+    use std::io::Read;
+    use std::sync::mpsc;
+
+    /// An output that says `first` and then blocks until it is told to end (a handle that an engine holds open).
+    struct Held {
+        first: Option<Vec<u8>>,
+        end: mpsc::Receiver<()>,
+    }
+
+    impl Read for Held {
+        fn read(&mut self, into: &mut [u8]) -> std::io::Result<usize> {
+            if let Some(first) = self.first.take() {
+                into[..first.len()].copy_from_slice(&first);
+                return Ok(first.len());
+            }
+            let _ = self.end.recv();
+            Ok(0)
+        }
+    }
+
+    #[test]
+    fn an_output_that_ends_is_read_whole_and_one_that_does_not_is_not_waited_for_longer_than_the_limit() {
+        let runtime =
+            tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
+        // It ends: everything is there.
+        let said = runtime.block_on(async {
+            let mut receiver = read_what_is_said(std::io::Cursor::new(b"line one\nline two\n".to_vec()));
+            collect_what_is_said(&mut receiver, Instant::now() + Duration::from_secs(5)).await
+        });
+        assert_eq!(said, b"line one\nline two\n");
+        // It never ends (the handle stays open): what has come is returned at the limit, and not a moment later.
+        let (end_sender, end) = mpsc::channel();
+        let began = std::time::Instant::now();
+        let said = runtime.block_on(async {
+            let mut receiver = read_what_is_said(Held { first: Some(b"it started".to_vec()), end });
+            collect_what_is_said(&mut receiver, Instant::now() + Duration::from_millis(300)).await
+        });
+        assert_eq!(said, b"it started");
+        assert!(began.elapsed() < Duration::from_secs(3), "{:?}", began.elapsed());
+        // The read that is still blocked holds nobody up: the runtime shuts down at once.
+        let shutting = std::time::Instant::now();
+        drop(runtime);
+        assert!(shutting.elapsed() < Duration::from_secs(3), "{:?}", shutting.elapsed());
+        drop(end_sender);
+    }
+
+    /// An output of `total` bytes that counts what has been read of it.
+    struct Counted {
+        left: usize,
+        read: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl Read for Counted {
+        fn read(&mut self, into: &mut [u8]) -> std::io::Result<usize> {
+            let take = self.left.min(into.len()).min(300);
+            into[..take].fill(b'x');
+            self.left -= take;
+            self.read.fetch_add(take, std::sync::atomic::Ordering::SeqCst);
+            Ok(take)
+        }
+    }
+
+    #[test]
+    fn what_is_said_is_cut_at_the_size_and_the_rest_is_read_and_thrown_away() {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let read = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let total = SAID_MAX * 3 + 7;
+        let said = runtime.block_on(async {
+            let mut receiver = read_what_is_said(Counted { left: total, read: read.clone() });
+            collect_what_is_said(&mut receiver, Instant::now() + Duration::from_secs(5)).await
+        });
+        assert_eq!(said.len(), SAID_MAX);
+        // All of it was read (the command is never stopped by a full pipe), though only the size was kept.
+        for _ in 0..100 {
+            if read.load(std::sync::atomic::Ordering::SeqCst) == total {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(read.load(std::sync::atomic::Ordering::SeqCst), total);
+    }
+
+    #[test]
+    fn what_is_already_there_is_taken_when_the_limit_has_passed() {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let said = runtime.block_on(async {
+            let mut receiver = read_what_is_said(std::io::Cursor::new(b"late".to_vec()));
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            collect_what_is_said(&mut receiver, Instant::now()).await
+        });
+        assert_eq!(said, b"late");
+    }
+}
+
 #[cfg(all(test, windows))]
 mod windows_tests {
     use super::*;
-    use crate::config::EngineStart;
+    use crate::config::{EngineStart, WINDOWS_PROGRAM};
     use std::collections::BTreeMap;
-    use std::path::PathBuf;
 
-    /// Starting the engine stays unsupported on Windows (decision 0100): how it is started there
-    /// is decided in a later plan. Whatever the configuration says, nothing is run and nothing is
-    /// connected to.
+    /// A configuration whose pipe is of a session that no engine has, with `env` for the engine.
+    fn config(start: EngineStart, env: &[(&str, &str)]) -> EngineConfig {
+        let session = format!("tnwunit{}", std::process::id());
+        let mut whole: BTreeMap<String, String> =
+            env.iter().map(|(key, value)| ((*key).to_string(), (*value).to_string())).collect();
+        whole.insert("HC_SESSION".to_string(), session);
+        EngineConfig::for_windows(&whole, start)
+    }
+
+    /// With the choice `external` nothing is started, and the error says why. (A pipe of this session is
+    /// not there, so nothing answers.)
     #[tokio::test]
-    async fn starting_the_engine_is_not_supported_on_windows() {
-        for start in [EngineStart::Own, EngineStart::External] {
-            let config = EngineConfig {
-                socket: PathBuf::from(r"\\.\pipe\herdr-core-*-default.sock"),
-                program: PathBuf::from("herdr-core"),
-                login_shell: PathBuf::from("cmd"),
-                env: BTreeMap::new(),
-                start,
-            };
-            let error = ensure_running(&config, Duration::from_secs(1)).await.unwrap_err();
-            assert!(matches!(error, EngineError::Unsupported { .. }), "{error}");
+    async fn an_engine_that_is_somebody_elses_to_start_is_not_started() {
+        // A folder that would hold the program does not matter: nothing is looked for.
+        let error =
+            ensure_running(&config(EngineStart::External, &[]), Duration::from_secs(2)).await.unwrap_err();
+        assert!(error.is_down() && error.to_string().contains("`engine_start` is `external`"), "{error}");
+    }
+
+    /// Without the program in an absolute folder of `PATH` the start is not made, and the error names the
+    /// program and `PATH`.
+    #[tokio::test]
+    async fn no_program_on_the_path_is_a_clear_error_and_starts_nothing() {
+        for env in [&[][..], &[("Path", ""), ("Pathext", ".EXE")][..], &[("Path", "bin;.")][..]] {
+            let error =
+                ensure_running(&config(EngineStart::Own, env), Duration::from_secs(2)).await.unwrap_err();
+            let said = error.to_string();
+            assert!(
+                error.is_down() && said.contains(&format!("`{WINDOWS_PROGRAM}` was not found on PATH")),
+                "{said}"
+            );
         }
     }
 }

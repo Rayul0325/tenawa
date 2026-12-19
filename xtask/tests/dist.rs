@@ -1004,6 +1004,74 @@ fn the_release_and_first_run_workflows_start_by_hand_and_publish_nothing() {
     assert_a_button_that_reads_and_publishes_nothing(".github/workflows/windows-probe.yml");
 }
 
+/// `windows-build.yml` is a button that only builds: one Windows computer, a time limit on every
+/// job, the one file kept for one day, and no engine fetched or started (decision 0107).
+#[test]
+fn the_windows_build_workflow_starts_by_hand_builds_on_one_windows_computer_and_publishes_nothing() {
+    let file = ".github/workflows/windows-build.yml";
+    let text = assert_a_button_that_reads_and_publishes_nothing(file);
+    let lines: Vec<&str> = text.lines().collect();
+    let indent = |line: &str| line.len() - line.trim_start().len();
+
+    // Exactly one computer, named outright.
+    let runs_on: Vec<&str> =
+        lines.iter().copied().filter(|line| line.trim_start().starts_with("runs-on:")).collect();
+    assert_eq!(runs_on.len(), 1, "{file}: exactly one `runs-on:`");
+    assert_eq!(runs_on[0].trim(), "runs-on: windows-latest", "{file}: the computer");
+
+    // Every job (a line at the indentation of the first line under `jobs:`) has a time limit.
+    let jobs_at = lines.iter().position(|line| *line == "jobs:").expect("a `jobs:` block");
+    let rest: Vec<&str> = lines[jobs_at + 1..]
+        .iter()
+        .copied()
+        .take_while(|line| line.trim().is_empty() || indent(line) > 0)
+        .filter(|line| !line.trim().is_empty())
+        .collect();
+    let job_indent = indent(rest.first().expect("a job"));
+    let mut jobs = 0;
+    for (n, line) in rest.iter().enumerate().filter(|(_, line)| indent(line) == job_indent) {
+        jobs += 1;
+        let body: Vec<&str> =
+            rest[n + 1..].iter().copied().take_while(|line| indent(line) > job_indent).collect();
+        let key_indent = body.first().map_or(job_indent + 2, |line| indent(line));
+        let limit = body
+            .iter()
+            .find_map(|line| {
+                (indent(line) == key_indent)
+                    .then(|| line.trim_start().strip_prefix("timeout-minutes:"))
+                    .flatten()
+            })
+            .unwrap_or_else(|| panic!("{file}: the job {} has no `timeout-minutes`", line.trim()));
+        let minutes: u32 =
+            limit.trim().parse().unwrap_or_else(|_| panic!("{file}: `{limit}` is not a number of minutes"));
+        assert!(
+            (1..=30).contains(&minutes),
+            "{file}: the job {} may run {minutes} minutes; the limit is 30",
+            line.trim()
+        );
+    }
+    assert_eq!(jobs, 1, "{file}: one job");
+
+    // It builds the program the way the release does, and keeps the one file for one day.
+    assert!(
+        lines.iter().any(|line| line.trim_start().trim_start_matches("run: ")
+            == "cargo build --release --locked -p tenawa"),
+        "{file}: the build line"
+    );
+    assert_eq!(text.matches("upload-artifact").count(), 1, "{file}: one upload");
+    let kept: Vec<&str> =
+        lines.iter().copied().filter(|line| line.trim_start().starts_with("retention-days:")).collect();
+    assert_eq!(kept.len(), 1, "{file}: one `retention-days:`");
+    assert_eq!(kept[0].trim(), "retention-days: 1", "{file}: kept for one day");
+    assert!(text.contains("path: target/release/tenawa.exe"), "{file}: the one file");
+    assert!(text.contains("if-no-files-found: error"), "{file}: a missing file is a failure");
+
+    // It fetches and starts no engine.
+    for forbidden in ["herdr", "server start", "server stop", "releases.herdr.dev"] {
+        assert!(!text.contains(forbidden), "{file} must not contain `{forbidden}`");
+    }
+}
+
 /// The four computers GitHub hands out that `first-run.yml` may name.
 const FIRST_RUN_RUNNERS: [&str; 4] = ["ubuntu-latest", "ubuntu-24.04-arm", "macos-latest", "macos-15-intel"];
 

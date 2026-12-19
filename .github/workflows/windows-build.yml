@@ -1,0 +1,53 @@
+name: windows-build
+
+# Builds the tenawa program for Windows on one GitHub-provided Windows
+# computer and keeps tenawa.exe as an artifact of this run for one day.
+#
+# That is all it does. It is not a release: it creates no tag and no release,
+# uploads to no registry and no tap, fetches no engine and starts nothing
+# (the built program is run once, with --version, to see that it reports the
+# workspace version). It sends nothing out. A test (xtask/tests/dist.rs)
+# fails if a trigger other than the button, or a command that sends something
+# out, is added here.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust toolchain (pinned in rust-toolchain.toml)
+        run: rustup show
+      - uses: Swatinem/rust-cache@v2
+      - name: Build
+        run: cargo build --release --locked -p tenawa
+      - name: The built program reports the workspace version
+        shell: pwsh
+        run: |
+          $meta = cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json
+          $expected = "tenawa " + ($meta.packages | Where-Object { $_.name -eq 'tenawa' }).version
+          $reported = (& target\release\tenawa.exe --version | Out-String).Trim()
+          if ($reported -ne $expected) {
+            Write-Output "::error::the built program reports '$reported', not '$expected'"
+            exit 1
+          }
+          Write-Output "reported: $reported"
+      - name: Size and SHA-256 of the built program
+        shell: pwsh
+        run: |
+          $file = Get-Item target\release\tenawa.exe
+          $hash = (Get-FileHash -Algorithm SHA256 -Path $file.FullName).Hash.ToLower()
+          Write-Output "TENAWA-WINDOWS-SHA256=$hash"
+          Write-Output "TENAWA-WINDOWS-SIZE=$($file.Length)"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tenawa-windows-x86_64-trial
+          path: target/release/tenawa.exe
+          if-no-files-found: error
+          retention-days: 1

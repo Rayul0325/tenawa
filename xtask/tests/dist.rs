@@ -1988,6 +1988,8 @@ fn the_windows_job_of_the_check_builds_the_guard_runs_the_engine_tests_and_count
         "a_pipe_with_a_wider_access_list_gets_no_byte",
         "a_pipe_owned_by_another_identity_gets_no_byte",
         "status_says_the_engine_version_of_the_space",
+        "status_speaks_the_language_of_the_settings_whatever_the_display_language_is",
+        "status_without_a_language_in_the_settings_runs_to_its_end_in_the_display_language",
         // The store (decision 0101).
         "the_data_folder_is_made_protected",
         "a_widened_folder_is_repaired",

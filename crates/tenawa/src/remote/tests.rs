@@ -398,6 +398,42 @@ fn a_state_that_is_too_long_is_refused_and_not_sent_back() {
 }
 
 #[test]
+fn a_state_of_1110_characters_goes_through_the_whole_login_and_comes_back_unchanged() {
+    // A chat app sent a `state` of this length on 2026-12-20; the value here is made up (letters, digits,
+    // characters that a browser has to percent-encode, and a non-ASCII letter).
+    let state: String = "aZ09-_.~ {\"k\":[1,2]}&=?/가".chars().cycle().take(1110).collect();
+    assert_eq!(state.chars().count(), 1110);
+    let bench = bench("state1110", "");
+    let app = bench.app();
+    let mut query = form_urlencoded::Serializer::new(String::new());
+    query
+        .append_pair("response_type", "code")
+        .append_pair("client_id", &app)
+        .append_pair("redirect_uri", BACK)
+        .append_pair("code_challenge", CHALLENGE)
+        .append_pair("code_challenge_method", "S256")
+        .append_pair("state", &state);
+    let opened = login::authorize(&bench.remote, &bench.addresses(), &bench.settings(), &query.finish());
+    assert_eq!(opened.status, 303, "{opened:?}");
+    let ticket = opened.header("location").unwrap().split("ticket=").nth(1).unwrap().to_string();
+    // The page with the number, then the approval, then the return to the app.
+    let waiting = bench.page(&ticket);
+    assert_eq!(waiting.status, 200, "{waiting:?}");
+    let number = bench.remote.approvals().waiting(bench.remote.now()).last().unwrap().number.clone();
+    assert_eq!(bench.approve(&number, "view")["status"], "approved");
+    let back = bench.page(&ticket);
+    assert_eq!(back.status, 302, "{back:?}");
+    let to = back.header("location").unwrap();
+    assert!(to.starts_with(&format!("{BACK}?")), "{to}");
+    let returned: std::collections::BTreeMap<String, String> =
+        form_urlencoded::parse(to.split_once('?').unwrap().1.as_bytes())
+            .map(|(key, value)| (key.into_owned(), value.into_owned()))
+            .collect();
+    assert_eq!(returned.get("state"), Some(&state), "the state came back changed");
+    assert!(returned.contains_key("code") && returned.contains_key("iss"), "{to}");
+}
+
+#[test]
 fn an_app_over_its_share_is_told_so_and_pushes_nothing_out() {
     let bench = bench("share", "language = \"ko\"\n");
     let app = bench.app();

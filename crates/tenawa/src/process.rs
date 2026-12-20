@@ -168,6 +168,11 @@ pub struct Process {
     /// it yet: the service's rule ([`may_serve`]) is waiting for the phase that runs the service
     /// there.
     pub integrity: IntegrityReading,
+    /// The display language of the account that runs this process, as Windows names it (a language id,
+    /// `GetUserDefaultUILanguage`; decision 0108). `None`: not read, which is what every other operating
+    /// system gives, and what a process that a test makes up gives unless the test says one. Only
+    /// [`crate::lang::Lang::chosen`] reads it.
+    pub display_language: Option<u16>,
     /// Whether standard input is a terminal: somebody can be asked.
     pub stdin_terminal: bool,
     /// The local time in which a command shows a person a time: this
@@ -195,6 +200,7 @@ impl std::fmt::Debug for Process {
             .field("program", &self.program)
             .field("uid", &self.uid)
             .field("integrity", &self.integrity)
+            .field("display_language", &self.display_language)
             .field("stdin_terminal", &self.stdin_terminal)
             .field("local_zone", &self.local_zone)
             .field("restart_wait", &self.restart_wait)

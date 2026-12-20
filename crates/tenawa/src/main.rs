@@ -22,6 +22,7 @@ fn main() -> ExitCode {
         program: std::env::current_exe().ok(),
         uid: user_id(),
         integrity: process_integrity(),
+        display_language: display_language(),
         stdin_terminal: std::io::stdin().is_terminal(),
         // A person is shown times in the local time this computer keeps.
         // Nothing is looked up for it here: a command that has a time to
@@ -76,4 +77,24 @@ fn process_integrity() -> IntegrityReading {
         Ok(level) => IntegrityReading::Level(level),
         Err(why) => IntegrityReading::Unreadable(why),
     }
+}
+
+/// The display language of the account. Only Windows has one to read; elsewhere nothing is read (the
+/// language there is the one of the settings, and `tenawa setup` is the one command that looks at the
+/// environment: decision 0069).
+#[cfg(unix)]
+fn display_language() -> Option<u16> {
+    None
+}
+
+/// The display language of the account that runs this process (the language of its Windows screens), as a
+/// language id (decision 0108). Nothing is decided here: `Lang::chosen` says what it means, and only when the
+/// settings choose no language.
+#[cfg(windows)]
+fn display_language() -> Option<u16> {
+    // SAFETY: `GetUserDefaultUILanguage` takes no argument, reads and writes no memory of this program and
+    // returns a plain 16-bit value; it has no condition that the caller has to meet.
+    #[allow(unsafe_code)]
+    let language = unsafe { windows_sys::Win32::Globalization::GetUserDefaultUILanguage() };
+    Some(language)
 }

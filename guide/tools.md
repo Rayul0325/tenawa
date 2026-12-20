@@ -988,7 +988,7 @@ On Linux `systemctl --user disable --now tenawa.service` takes the unit away, an
 
 | Key | Values | When unset |
 |---|---|---|
-| `language` | `en`, `ko`: the language of text written for a person | English |
+| `language` | `en`, `ko`: the language of text written for a person | English. On Windows, where no command writes it: the display language of the Windows account (Korean if that is Korean, English otherwise) |
 | `role` | `main`, `member` | this computer is on its own, which works like `main` |
 | `engine_start` | `self`: the service starts the engine when it is down, in the environment of your login shell. `external`: something else (the Herdr app) starts it. Written by `tenawa setup` | tenawa never starts the engine |
 | `herdr_show_opened` | `true`: a session tenawa opens (`start_session`, `open_terminal`, `new_project`, `new_branch`) also gets the label `herdr.space` = `tenawa`, which makes the Herdr app list it as a tab in a space whose id is `tenawa` (the app names the space after the folder of the first session). `false`: it does not. The label is put on when the session starts; a session that already runs and a captured window never get it. Closing that tab or space in the app ends the session. Nothing writes this key unless you do, and a file with it is refused by a version of tenawa that does not know it: delete the line before you go back to such a version | on when `engine_start` is `external` (setup picks that when the Herdr app is on the computer; it may also be chosen without the app, and then the label does nothing), off with `self` or with no `engine_start` |

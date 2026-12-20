@@ -562,7 +562,7 @@ fn address_state(status: &Status, lang: Lang) -> Check {
     // a fragment may carry a secret, and the entrance does not use it.
     let Some((authority, _)) = outside_parts(address) else {
         return Check::unknown("outside_address", label, status::not_usable_address(lang))
-            .noted(not_usable_note(lang));
+            .noted(not_usable_note_here(status, lang));
     };
     match port_of(&authority) {
         Some(443) => {
@@ -589,6 +589,20 @@ pub(super) fn not_usable_note(lang: Lang) -> &'static str {
         "It has to be a plain `https://host[:port][/path]` address; `tenawa address set https://<its address>` writes one.",
         "`https://호스트[:포트][/경로]` 꼴의 평범한 주소여야 합니다. `tenawa address set https://<그 주소>` 로 적습니다.",
     )
+}
+
+/// [`not_usable_note`] for the computer this runs on: where there is no `tenawa address` (Windows, known from
+/// [`Status::choice_file`]) the way to write an address is not offered, because the service there has no
+/// outside entrance that would use one.
+fn not_usable_note_here(status: &Status, lang: Lang) -> &'static str {
+    if status.choice_file.is_some() {
+        lang.pick(
+            "tenawa on Windows does not use an outside address yet.",
+            "윈도우의 tenawa 는 아직 바깥 주소를 쓰지 않습니다.",
+        )
+    } else {
+        not_usable_note(lang)
+    }
 }
 
 /// What to know about an outside address that is not on port 443.
@@ -753,6 +767,16 @@ fn start_mode_check(status: &Status, lang: Lang) -> Check {
     let label = lang.pick("Start mode", "시작 모드");
     match &status.start_mode {
         Some(mode) => Check::ok("start_mode", label, mode.clone()),
+        // Where there is no `tenawa setup` (Windows, known from `choice_file`) the way to choose is not offered:
+        // no session is started there, so the mode is not used.
+        None if status.choice_file.is_some() => {
+            Check::unknown("start_mode", label, lang.pick("not chosen yet", "아직 정하지 않음")).noted(
+                lang.pick(
+                    "Not used on Windows yet: tenawa starts no sessions here.",
+                    "윈도우에서는 아직 쓰이지 않습니다. 여기서 tenawa 는 세션을 띄우지 않습니다.",
+                ),
+            )
+        }
         None => Check::unknown("start_mode", label, lang.pick("not chosen yet", "아직 정하지 않음")).noted(
             lang.pick(
                 "To choose it: `tenawa setup --start-mode ask|bypass`.",
@@ -791,8 +815,13 @@ fn next_step(facts: &Facts, to_fix: usize, remote_port: u16, lang: Lang) -> Stri
                 "the outside address in the settings is not one tenawa can use.",
                 "설정에 적힌 바깥 주소는 tenawa 가 쓸 수 없는 주소입니다."
             ),
-            not_usable_note(lang)
+            not_usable_note_here(status, lang)
         );
+    }
+    // Windows (known from `choice_file`): there is no outside address and no chat app connection, so
+    // neither is offered; what works there is said instead.
+    if status.choice_file.is_some() {
+        return format!("{} {}", nothing_to_fix(lang), what_works_on_windows(lang));
     }
     if status.outside_address.is_none() {
         return format!(
@@ -812,6 +841,14 @@ fn next_step(facts: &Facts, to_fix: usize, remote_port: u16, lang: Lang) -> Stri
 
 fn nothing_to_fix(lang: Lang) -> String {
     lang.pick("nothing is left to fix.", "고칠 것이 더는 없습니다.").to_string()
+}
+
+/// What there is to do on Windows when nothing is left to fix: only commands that Windows does not refuse.
+fn what_works_on_windows(lang: Lang) -> &'static str {
+    lang.pick(
+        "On Windows there is no outside address and no chat app connection yet; the commands that read, such as `tenawa ls` and `tenawa look`, work on this computer.",
+        "윈도우에는 아직 바깥 주소도 채팅 앱 연결도 없습니다. `tenawa ls`, `tenawa look` 같은 읽는 명령은 이 컴퓨터에서 됩니다.",
+    )
 }
 
 /// How a chat app is connected: the command that does it. The one place
@@ -1065,5 +1102,201 @@ mod tests {
     fn with_an_address_and_a_login_nothing_is_left_to_fix() {
         let login = vec![connection(ConnectionKind::Login)];
         assert_eq!(next(main_with(Some("https://h.example"), login), Lang::En), "nothing is left to fix.");
+    }
+
+    /// What Windows looks like to the report: `choice_file` is `Some` only there.
+    fn on_windows(status: Status) -> Status {
+        Status { choice_file: Some("a-folder/settings.toml".to_string()), ..status }
+    }
+
+    #[test]
+    fn on_windows_the_start_mode_is_not_sent_to_setup_and_says_it_is_not_used_yet() {
+        let said = |status: &Status, lang: Lang| start_mode_check(status, lang);
+        let windows = on_windows(Status::default());
+        let en = said(&windows, Lang::En);
+        assert_eq!(en.text, "not chosen yet");
+        assert_eq!(en.note.as_deref(), Some("Not used on Windows yet: tenawa starts no sessions here."));
+        let ko = said(&windows, Lang::Ko);
+        assert_eq!(ko.text, "아직 정하지 않음");
+        assert_eq!(
+            ko.note.as_deref(),
+            Some("윈도우에서는 아직 쓰이지 않습니다. 여기서 tenawa 는 세션을 띄우지 않습니다.")
+        );
+        // The check is still there, and still unknown (the contract: it is always one of the eight).
+        assert_eq!((en.id, en.state), ("start_mode", State::Unknown));
+        // A mode that is set is said as it always was.
+        let set = on_windows(Status { start_mode: Some("ask".to_string()), ..Status::default() });
+        assert_eq!(said(&set, Lang::En), Check::ok("start_mode", "Start mode", "ask"));
+        // The other computers: the sentence that has always been said.
+        let elsewhere = said(&Status::default(), Lang::En);
+        assert_eq!(elsewhere.note.as_deref(), Some("To choose it: `tenawa setup --start-mode ask|bypass`."));
+        let elsewhere = said(&Status::default(), Lang::Ko);
+        assert_eq!(
+            elsewhere.note.as_deref(),
+            Some("정하려면 `tenawa setup --start-mode ask|bypass` 를 실행하세요.")
+        );
+    }
+
+    #[test]
+    fn on_windows_with_nothing_to_fix_the_next_step_says_what_works_and_offers_no_address_or_chat_app() {
+        let en = "nothing is left to fix. On Windows there is no outside address and no chat app connection yet; the commands that read, such as `tenawa ls` and `tenawa look`, work on this computer.";
+        let ko = "고칠 것이 더는 없습니다. 윈도우에는 아직 바깥 주소도 채팅 앱 연결도 없습니다. `tenawa ls`, `tenawa look` 같은 읽는 명령은 이 컴퓨터에서 됩니다.";
+        let login = vec![connection(ConnectionKind::Login)];
+        for status in [
+            main_with(None, Vec::new()),
+            main_with(Some("https://h.example"), Vec::new()),
+            main_with(Some("https://h.example"), login),
+            Status::default(),
+        ] {
+            assert_eq!(next(on_windows(status.clone()), Lang::En), en, "{status:?}");
+            assert_eq!(next(on_windows(status), Lang::Ko), ko);
+        }
+        // A joined computer says what it always said.
+        let member = Status { role: Some("member".to_string()), ..Status::default() };
+        assert_eq!(next(on_windows(member), Lang::En), "nothing is left to fix.");
+        // The count of what is to fix is said as it always was.
+        let windows = on_windows(Status::default());
+        let said = next_step(&Facts { status: windows, start: Start::Never }, 2, 8362, Lang::En);
+        assert_eq!(said, "2 things to fix (the lines marked ✘).");
+        // Every command the sentence names is one that Windows does not refuse, and exists.
+        for name in ["ls", "look"] {
+            assert_eq!(super::super::refusal_on("windows", name, &[]), None, "{name}");
+        }
+        assert!(super::super::commands().iter().any(|spec| spec.name == "ls"));
+        assert!(crate::assemble::tool_set().unwrap().get("look").is_some());
+    }
+
+    #[test]
+    fn on_windows_an_outside_address_tenawa_cannot_use_is_not_sent_to_the_address_command() {
+        let en = "tenawa on Windows does not use an outside address yet.";
+        let ko = "윈도우의 tenawa 는 아직 바깥 주소를 쓰지 않습니다.";
+        let hand_written = "https://user:pw@h.example/x";
+        let status = on_windows(main_with(Some(hand_written), Vec::new()));
+        // The address line carries it as its note ...
+        let check = address_check(&status, Lang::En, None);
+        assert_eq!(check.note.as_deref(), Some(en));
+        assert_eq!(address_check(&status, Lang::Ko, None).note.as_deref(), Some(ko));
+        // ... and the last line says it after what it always says first.
+        assert_eq!(
+            next(status.clone(), Lang::En),
+            format!("the outside address in the settings is not one tenawa can use. {en}")
+        );
+        assert_eq!(
+            next(status, Lang::Ko),
+            format!("설정에 적힌 바깥 주소는 tenawa 가 쓸 수 없는 주소입니다. {ko}")
+        );
+        // The other computers: the sentence that has always been said, in the line and in the last line.
+        let elsewhere = main_with(Some(hand_written), Vec::new());
+        assert_eq!(
+            address_check(&elsewhere, Lang::En, None).note.as_deref(),
+            Some(not_usable_note(Lang::En))
+        );
+        assert!(next(elsewhere, Lang::En).ends_with(not_usable_note(Lang::En)));
+    }
+
+    /// Every string of a JSON value.
+    fn strings_of(value: &Value, into: &mut Vec<String>) {
+        match value {
+            Value::String(text) => into.push(text.clone()),
+            Value::Array(items) => items.iter().for_each(|item| strings_of(item, into)),
+            Value::Object(fields) => fields.values().for_each(|item| strings_of(item, into)),
+            _ => {}
+        }
+    }
+
+    /// The `<name>` of every backticked `tenawa <name>` in `text`.
+    fn commands_named(text: &str) -> Vec<String> {
+        let parts: Vec<&str> = text.split('`').collect();
+        assert!(parts.len() % 2 == 1, "an odd number of backticks: {text}");
+        parts
+            .iter()
+            .skip(1)
+            .step_by(2)
+            .filter_map(|quoted| quoted.strip_prefix("tenawa "))
+            .map(|rest| rest.split_whitespace().next().unwrap_or_default().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn on_windows_no_report_in_any_state_recommends_a_command_windows_refuses_or_names_the_local_address() {
+        let engines = [
+            EngineState::Running("0.1.21".to_string()),
+            EngineState::Down,
+            EngineState::TooOld("0.0.1".to_string()),
+            EngineState::Denied { at_medium: true },
+            EngineState::Denied { at_medium: false },
+            EngineState::Unknown("no answer".to_string()),
+        ];
+        let starts = [None, Some(EngineStart::External), Some(EngineStart::Own)];
+        let addresses = [None, Some("https://h.example"), Some("https://user:pw@h.example/x")];
+        // The two sentences that say, correctly, that `tenawa setup` is not there: the way a service that is down is
+        // said to be started, and the last sentence of the way an engine that is down is said to be started. Both are
+        // pinned word for word by their own tests; nothing else is taken out.
+        let said_not_there: Vec<String> = [Lang::En, Lang::Ko]
+            .into_iter()
+            .flat_map(|lang| {
+                let last = match lang {
+                    Lang::En => "`tenawa setup --engine-start self` is not available on Windows.",
+                    Lang::Ko => "`tenawa setup --engine-start self` 는 윈도우에서 쓸 수 없습니다.",
+                };
+                [service_start_hint(lang, true).to_string(), last.to_string()]
+            })
+            .collect();
+        let (mut saw_service_sentence, mut saw_engine_sentence) = (false, false);
+        let (mut states, mut named) = (0, std::collections::BTreeSet::new());
+        for engine in &engines {
+            for start in starts {
+                for service in [false, true] {
+                    for address in addresses {
+                        for logged_in in [false, true] {
+                            let connection_list =
+                                if logged_in { vec![connection(ConnectionKind::Login)] } else { Vec::new() };
+                            let status = on_windows(Status {
+                                engine: engine.clone(),
+                                engine_start: start,
+                                service: service.then(|| serde_json::json!({"pid": 1})),
+                                role: Some("main".to_string()),
+                                outside_address: address.map(str::to_string),
+                                connection_list,
+                                ..Status::default()
+                            });
+                            let facts = Facts { status, start: Start::Never };
+                            for lang in [Lang::En, Lang::Ko] {
+                                let report = report(&facts, 8362, lang, None);
+                                let mut shown = vec![report.as_text(lang)];
+                                strings_of(&report.as_json(), &mut shown);
+                                for text in shown {
+                                    states += 1;
+                                    saw_service_sentence |=
+                                        text.contains(&said_not_there[if lang == Lang::En { 0 } else { 2 }]);
+                                    saw_engine_sentence |=
+                                        text.contains(&said_not_there[if lang == Lang::En { 1 } else { 3 }]);
+                                    let mut text = text;
+                                    for sentence in &said_not_there {
+                                        text = text.replace(sentence.as_str(), "");
+                                    }
+                                    assert!(!text.contains("127.0.0.1"), "{text}");
+                                    for name in commands_named(&text) {
+                                        assert_eq!(
+                                            super::super::refusal_on("windows", &name, &[]),
+                                            None,
+                                            "`tenawa {name}` is recommended on Windows in: {text}"
+                                        );
+                                        named.insert(name);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // The matrix is not empty, and it really holds the states that show the two sentences taken out.
+        assert!(states > 1000, "{states}");
+        assert!(saw_service_sentence && saw_engine_sentence, "{saw_service_sentence} {saw_engine_sentence}");
+        // And the commands it does name are the ones it should (a sweep that finds none finds nothing).
+        for name in ["serve", "status", "ls", "look"] {
+            assert!(named.contains(name), "{named:?}");
+        }
     }
 }

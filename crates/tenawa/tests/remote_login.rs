@@ -164,6 +164,33 @@ fn an_app_logs_in_only_after_its_number_was_approved_with_a_level() {
 }
 
 #[test]
+fn a_state_of_the_longest_size_goes_through_the_real_entrance_and_comes_back_unchanged() {
+    // A `state` of 4096 characters, as long as the entrance takes: it has to pass the limit of the request line and
+    // headers of the listener, wait with the request and come back in the address of the page's answer. Two made-up
+    // values: one of characters that stand for themselves in an address, and the worst case for the request line, one
+    // of characters that all have to be percent-encoded (three times as long on the wire: 12288 bytes of the 16 KiB
+    // that the request line and headers may take).
+    let (space, service, http) = outside_service("");
+    let mut app = App::register(&http, "Chat App", BACK);
+    for state in ["aZ09-_.~".chars().cycle().take(4096).collect::<String>(), "{".repeat(4096)] {
+        app.state = state;
+        let (page, number) = app.open_page();
+        let (code, _, err) = cli(&space, &["approve", &number, "--level", "view"]);
+        assert_eq!(code, 0, "{err}");
+        let back = app.follow(&page);
+        assert!(back.starts_with(&format!("{BACK}?")), "{}", back.len());
+        assert_eq!(query_value(&back, "state").as_deref(), Some(app.state.as_str()));
+        assert!(!service.log().contains(&app.state), "the state is in the log");
+    }
+    // One more character and the app is told so, without its state.
+    app.state.push('x');
+    let refused = app.authorize_with(&[]);
+    assert_eq!(refused.status, 302, "{}", refused.text());
+    let to = refused.header("location").unwrap();
+    assert!(to.contains("error=invalid_request") && query_value(to, "state").is_none(), "{to}");
+}
+
+#[test]
 fn before_approval_nothing_works() {
     let (space, _service, http) = outside_service("");
     let app = App::register(&http, "Chat App", BACK);

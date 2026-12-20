@@ -102,7 +102,7 @@ use tenawa_core::descriptor::{Descriptor, Who, read_descriptor, sid_to_string};
 use tenawa_core::names::Dirs;
 use tenawa_core::service_pipe::{Verdict, judge_service_pipe, service_pipe_name};
 use tenawa_engine::{EngineExt, EngineStart, RunRequest, SocketEngine};
-use tenawa_store::{Mark, SETTINGS_FILE, ServicePipeError, Store, read_service_pipe};
+use tenawa_store::{Language, Mark, SETTINGS_FILE, ServicePipeError, Store, read_service_pipe};
 use tenawa_testkit::EngineSpace;
 use tenawa_testkit::guard::{find_helper_above, is_engine_pipe_of};
 use tenawa_testkit::rig::lowered::{self, HeldChild, Spec};
@@ -947,6 +947,7 @@ fn hide_marks_the_session_and_the_command_line_shows_it_as_hidden() {
     // is made by the real command, the row and the screen say hidden, the mark is in the file of the test folder,
     // and `unhide` takes all of it back.
     let mut scene = Scene::new("HIDE", true);
+    speak_english(&scene);
     let id = scene.open_session();
     scene.serve(false);
     scene.look_at_42(&id);
@@ -1083,6 +1084,7 @@ fn the_service_pipe_is_protected_to_system_and_the_account_on_every_instance() {
 #[test]
 fn a_name_taken_before_the_service_stops_serve_and_a_planted_pipe_gets_no_byte() {
     let scene = Scene::new("NAME-TAKEN", false);
+    speak_english(&scene);
     // The value that names the pipe, as the service would have made it (the store of this account makes it).
     let value = scene.must("the-value-that-names-the-pipe-cannot-be-made", scene.store().service_pipe());
     let name = service_pipe_name(value.expose())
@@ -1310,6 +1312,16 @@ fn choose_self(scene: &Scene) {
     scene.must(
         "the-setting-cannot-be-written",
         scene.store().update_settings(|settings| settings.engine_start = Some(EngineStart::Own)),
+    );
+}
+
+/// The settings say that the words of the commands are English, so that a test that compares words does not depend on the
+/// display language of the computer that runs it (without a language in the settings a Windows computer whose display
+/// language is Korean speaks Korean: decision 0108).
+fn speak_english(scene: &Scene) {
+    scene.must(
+        "the-language-cannot-be-written",
+        scene.store().update_settings(|settings| settings.language = Some(Language::En)),
     );
 }
 
@@ -1646,6 +1658,7 @@ fn the_serve_command_refuses_in_an_elevated_window_and_makes_nothing() {
         return;
     }
     let scene = Scene::new("SERVE-AT-HIGH", false);
+    speak_english(&scene);
     let before = (Scene::files_under(&scene.dirs.data), Scene::files_under(&scene.dirs.config));
     let (code, out, err) = run_high(&scene, &["serve"], Duration::from_secs(60))
         .unwrap_or_else(|why| scene.stop("serve-did-not-end-at-the-high-level", &why));
@@ -1931,6 +1944,7 @@ fn doctor_at_medium_names_an_engine_started_as_administrator() {
         return;
     }
     let scene = Scene::with_engine_at_the_level_of_this_process("DOCTOR-AT-MEDIUM");
+    speak_english(&scene);
     // The ordinary level: the command line as a person in an ordinary window runs it.
     let ordinary = scene.cli(&["doctor"]);
     let (high_code, high, high_err) = run_high(&scene, &["doctor"], Duration::from_secs(60))

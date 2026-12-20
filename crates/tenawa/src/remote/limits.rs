@@ -135,8 +135,16 @@ pub const MAX_REDIRECTS: usize = 8;
 pub const MAX_ADDRESS_CHARS: usize = 512;
 /// The longest name shown to a person, in characters.
 pub const MAX_NAME_CHARS: usize = 64;
-/// The longest `state` an app may ask to get back, in characters.
-pub const MAX_STATE_CHARS: usize = 1024;
+/// The longest `state` an app may ask to get back, in bytes (a `state` is plain
+/// ASCII in practice). A chat app sent one of 1110 characters on 2026-12-20,
+/// and RFC 6749 sets no limit on it, so 1024 was too small and this is four
+/// times that. What bounds what it costs: a request that waits holds its `state`
+/// in memory, and at most [`MAX_WAITING`] requests wait and [`MAX_HANDLED`]
+/// handled ones are remembered, so at most about 88 times this number of bytes
+/// is held. A `state` of this length also fits the request line and headers
+/// ([`MAX_HEAD_BYTES`]) when every character has to be percent-encoded (the
+/// test `a_state_of_the_longest_size_goes_through_the_real_entrance_and_comes_back_unchanged`).
+pub const MAX_STATE_CHARS: usize = 4096;
 
 /// How many requests may wait for approval at once.
 pub const MAX_WAITING: usize = 24;

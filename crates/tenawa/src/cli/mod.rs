@@ -305,7 +305,9 @@ fn run_on(os: &str, process: &Process, out: &mut Out<'_>) -> u8 {
         Some(dirs) => load_settings(&dirs.config).map_err(|error| error.to_string()),
         None => Ok(Settings::default()),
     };
-    let lang = settings.as_ref().map_or(Lang::En, Lang::of);
+    // The language of the settings; without one, on Windows the display language of the account (decision 0108).
+    // A settings file that could not be read chooses none.
+    let lang = Lang::chosen(settings.as_ref().ok(), process.display_language);
     let tools = match tool_set() {
         Ok(tools) => tools,
         Err(error) => {
@@ -816,6 +818,34 @@ mod tests {
         // And a command that only reads is not refused on Windows.
         let (_, _, err, _) = run_in_scratch("windows", &["agents"]);
         assert!(!err.contains("not supported on Windows yet"), "{err}");
+    }
+
+    #[test]
+    fn a_command_speaks_the_language_of_the_settings_then_the_display_language_then_english() {
+        use super::testing::{Scratch, process_in, run_line};
+        let said = |settings: Option<&str>, display: Option<u16>| {
+            let scratch = Scratch::new("language-choice");
+            let mut process = process_in(&scratch, &["help"]);
+            if let Some(text) = settings {
+                let folder = scratch.0.join("c");
+                std::fs::create_dir_all(&folder).unwrap();
+                std::fs::write(folder.join(tenawa_store::SETTINGS_FILE), text).unwrap();
+            }
+            process.display_language = display;
+            run_line(&process).1
+        };
+        let (korean, english) = (Some(0x0412), Some(0x0409));
+        // The settings win, whatever the display language is.
+        assert!(said(Some("language = \"en\"\n"), korean).contains("Usage:"));
+        assert!(said(Some("language = \"ko\"\n"), english).contains("사용법:"));
+        // No language in the settings, or no settings file: the display language, and English where none was read.
+        assert!(said(Some("engine_start = \"self\"\n"), korean).contains("사용법:"));
+        assert!(said(None, korean).contains("사용법:"));
+        assert!(said(None, english).contains("Usage:"));
+        assert!(said(None, None).contains("Usage:"));
+        // Settings that cannot be read choose nothing: the display language speaks, as it does without a file.
+        assert!(said(Some("this is not [ toml"), korean).contains("사용법:"));
+        assert!(said(Some("this is not [ toml"), None).contains("Usage:"));
     }
 
     #[test]

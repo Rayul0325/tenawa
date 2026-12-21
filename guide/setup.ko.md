@@ -12,7 +12,20 @@ English: [setup.md](setup.md)
 
 [guide/install.md](install.md)(영어)는 에이전트가 읽도록 쓴 글이고, 그 글이 하는 일은 아래 [에이전트에게 맡기기](#에이전트에게-맡기기)에 있습니다. 실제 에이전트가 그 글을 끝까지 따라 해 본 적은 아직 없습니다. 프로그램의 도움말과 시험에 맞춰 쓰고 읽어 보았을 뿐, 돌려 보지는 않았습니다.
 
-직접 하려면 계속 읽으세요. 지금 되는 방법은 소스에서 직접 만드는 것뿐입니다. `rustup` 으로 설치한 Rust 도구 모음이 필요합니다. 설치 방법은 Rust 프로젝트의 공식 페이지 <https://www.rust-lang.org/tools/install> 에 있습니다. 아래 2번에서 쓰는 `cargo` 명령이 거기에 들어 있습니다. 써야 할 Rust 버전은 소스의 `rust-toolchain.toml` 파일에 적혀 있고, `rustup` 이 그 파일을 읽어 알아서 그 버전을 씁니다.
+직접 하려면 계속 읽으세요. 방법은 둘입니다. npm(또는 bun)으로 설치하는 것과, 소스에서 직접 만드는 것입니다.
+
+**npm 으로.** Node 18 이상이 필요합니다. 그다음에는 이렇게 합니다.
+
+```sh
+npm install -g tenawa
+tenawa --version     # tenawa 0.1.0 을 출력합니다
+```
+
+npm 은 실행기 `tenawa` 를 `PATH` 에 놓고, 그 옆에 내 컴퓨터에 맞는 꾸러미 하나(`tenawa-darwin-arm64`, `tenawa-darwin-x64`, `tenawa-linux-arm64`, `tenawa-linux-x64` 중 하나)를 놓습니다. tenawa 의 꾸러미는 설치하는 동안 스크립트를 돌리지 않습니다. bun 으로는 `bun install -g tenawa` 입니다. 실행기는 Node 스크립트라서 bun 을 쓸 때도 컴퓨터에 Node 18 이상이 있어야 합니다. npm 이 전역 폴더에 쓸 수 없다고 하면 그것은 내 컴퓨터의 npm 설정 문제이니, 그것 때문에 `sudo` 를 쓰지 마세요. 윈도우용 꾸러미는 없습니다. 윈도우에서는 `tenawa` 가 그렇게 말하고, 아래처럼 소스에서 만들어야 합니다. 맥용 프로그램은 서명하지 않았습니다([guide/security.ko.md](security.ko.md)).
+
+**npm 으로 설치한 뒤 `tenawa setup` 이 적는 것.** `tenawa setup` 은 서비스를 시작하는 등록과 붙잡기 줄에 npm 이 둔 폴더 안의 프로그램 경로(`tenawa-<운영체제>-<프로세서>` 꾸러미의 `bin/tenawa`, 예: `tenawa-linux-x64`)를 적습니다. 그래서 지울 때는 `tenawa uninstall` 을 먼저 하고, 그다음에 `npm uninstall -g tenawa` 를 합니다. 순서를 바꾸면 지워진 파일을 가리키는 등록이 남습니다. nvm 처럼 Node 판마다 폴더가 따로인 도구에서는 그 Node 판을 지우면 프로그램도 함께 사라집니다. 이 내용은 코드를 읽어서 안 것이고, npm 으로 놓은 프로그램에서 `tenawa setup` 을 돌려 본 적은 아직 없습니다.
+
+**소스에서.** `rustup` 으로 설치한 Rust 도구 모음이 필요합니다. 설치 방법은 Rust 프로젝트의 공식 페이지 <https://www.rust-lang.org/tools/install> 에 있습니다. 아래 2번에서 쓰는 `cargo` 명령이 거기에 들어 있습니다. 써야 할 Rust 버전은 소스의 `rust-toolchain.toml` 파일에 적혀 있고, `rustup` 이 그 파일을 읽어 알아서 그 버전을 씁니다.
 
 1. 소스를 받습니다: `git clone https://github.com/Rayul0325/tenawa.git`.
 2. 소스 폴더에서 프로그램을 만듭니다.
@@ -24,9 +37,11 @@ English: [setup.md](setup.md)
 3. 파일 하나 `target/release/tenawa` 를 `PATH` 에 있는 폴더(예: `~/.local/bin`)에 복사합니다. `PATH` 는 터미널이 명령을 찾아보는 폴더들입니다.
 4. `tenawa --version` 이 `tenawa 0.1.0` 을 출력하는지 확인합니다. 터미널이 `tenawa` 를 찾지 못하면 3번의 폴더가 `PATH` 에 없는 것입니다.
 
-나중에 tenawa 를 지우려면 그 파일을 지우면 됩니다. `tenawa setup` 을 실행한 적이 있으면 먼저 `tenawa uninstall` 을 실행합니다([아래](#답을-바꾸거나-tenawa-걷어-내기)).
+직접 만든 tenawa 를 나중에 지우려면 그 파일을 지우면 됩니다. `tenawa setup` 을 실행한 적이 있으면 먼저 `tenawa uninstall` 을 실행합니다([아래](#답을-바꾸거나-tenawa-걷어-내기)). npm 으로 설치했다면 `npm uninstall -g tenawa` 도 `tenawa uninstall` 다음에 합니다.
 
-다른 설치 방법은 아직 없습니다. 릴리스에 맞춰 네 가지를 준비해 두었고, 어느 방법으로 설치해도 같은 프로그램이 놓입니다. 설치 스크립트, Homebrew, Rust 패키지 저장소, npm 입니다. 내놓은 것은 아직 하나도 없습니다. 내놓는 것은 프로젝트 주인이 하는 일입니다.
+이 둘 말고는 아직 설치하는 길이 없습니다. 세 가지를 더 준비해 두었고, 어느 방법으로 설치해도 같은 프로그램이 놓입니다. 설치 스크립트, Homebrew, Rust 패키지 저장소입니다. 이 셋 가운데 내놓은 것은 아직 없습니다. 내놓는 것은 프로젝트 주인이 하는 일입니다.
+
+이 글은 아무도 npm 등록소에서 이 릴리스를 설치해 보기 전에 쓰였습니다. 무엇을 보았는지는 [guide/tried.ko.md](tried.ko.md)에 있습니다.
 
 **엔진.** tenawa 에는 엔진 0.1.21 이상이 필요합니다. 엔진을 내가 따로 설치할 필요도, 엔진이 있는지 미리 알아볼 필요도 없습니다. `tenawa setup` 은 컴퓨터에 있는 엔진을 그대로 쓰고, 없으면 0.1.21 을 설치합니다. 둘 중 어느 쪽이었는지는 준비 명령이 끝에 보여 주는 목록의 첫 줄에 나옵니다.
 
@@ -231,7 +246,7 @@ tenawa connect
 - **끝까지 걷어 내지 못한 것이 있으면** 그것은 그대로 두고, 직접 마무리하는 방법을 알려 준 뒤 종료 코드 1(실패했다는 표시)로 끝납니다.
   - 서비스를 켜 주는 등록은, 먼저 운영체제에 등록을 내려 달라고 하고 그다음에야 등록 파일을 지웁니다. 그래서 내리지 못한 등록은 파일도 그대로 남습니다. `launchctl` 을 실행할 수 없는 맥에서는 내가 직접 실행할 명령 두 개를 보여 줍니다. 등록을 내리는 `launchctl bootout` 과 등록 파일을 지우는 `rm` 입니다.
   - tenawa 의 자료에는 준비 명령이 무엇을 만들었는지가 적혀 있고, 나중에 `tenawa uninstall` 이 그것을 걷어 내려면 그 기록이 있어야 합니다. 그래서 준비 명령이 만든 것이 하나라도 남아 있는 동안에는 `--purge` 가 아무것도 지우지 않습니다. `tenawa uninstall` 이 알려 준 일을 마친 뒤 같은 명령을 다시 실행하세요.
-- **프로그램 자체를 지우려면** [설치](#설치)에서 복사한 파일을 지웁니다.
+- **프로그램 자체를 지우려면** [설치](#설치)에서 복사한 파일을 지웁니다. npm 으로 설치했다면 `tenawa uninstall` 을 한 다음에 `npm uninstall -g tenawa` 를 합니다(그 앞에 하지 않습니다: [설치](#설치) 참고).
 
 경우별 설명은 [guide/tools.md](tools.md#tenawa-uninstall)(영어)에 있습니다.
 

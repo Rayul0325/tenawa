@@ -65,8 +65,7 @@ impl Drop for Scratch {
 }
 
 fn make_program(path: &Path, script: &str) {
-    std::fs::write(path, script).unwrap();
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    tenawa_testkit::write_program(path, script).unwrap();
 }
 
 /// A stand-in engine program: it writes down who it is and how it was called.

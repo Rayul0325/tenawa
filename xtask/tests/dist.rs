@@ -143,8 +143,7 @@ impl Scratch {
     fn executable(&self, inside: &str, content: &str) -> PathBuf {
         let path = self.path(inside);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(&path, content).unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        tenawa_testkit::write_program(&path, content).unwrap();
         path
     }
 
@@ -866,7 +865,7 @@ fn the_launcher_picks_the_package_by_platform_and_explains_the_rest() {
         assert_eq!(locate(platform, arch)["path"], format!("/found/{package}/bin/tenawa"));
     }
     for (platform, arch, sentence) in [
-        ("win32", "x64", "does not run on Windows yet"),
+        ("win32", "x64", "has no npm package for Windows yet"),
         ("freebsd", "x64", "no build for this computer (freebsd x64)"),
         ("linux", "riscv64", "no build for this computer (linux riscv64)"),
         ("darwin", "ia32", "no build for this computer (darwin ia32)"),
@@ -874,6 +873,11 @@ fn the_launcher_picks_the_package_by_platform_and_explains_the_rest() {
         let found = locate(platform, arch);
         assert!(found.get("path").is_none(), "{platform} {arch}");
         assert!(found["message"].as_str().unwrap().contains(sentence), "{found}");
+    }
+    // What Windows has is what the README says: the service, the commands that read, hide and unhide.
+    let windows = locate("win32", "x64")["message"].as_str().unwrap().to_string();
+    for part in ["tenawa serve", "the commands that read", "hide and unhide"] {
+        assert!(windows.contains(part), "the Windows sentence lacks `{part}`: {windows}");
     }
 }
 
@@ -932,6 +936,13 @@ fn every_install_path_names_the_same_four_builds() {
 /// sends anything out. Returns the code of the workflow, lower-cased, without
 /// its comment lines.
 fn assert_a_button_that_reads_and_publishes_nothing(file: &str) -> String {
+    assert_a_button_that_reads(file, &BUTTON_FORBIDDEN_WORDS)
+}
+
+/// The checks of `assert_a_button_that_reads_and_publishes_nothing` with the list of forbidden
+/// words given: `npm-try.yml` installs a package, so it may hold the word `npm ` that the list of
+/// the other buttons keeps out (its own test looks at every word that follows it).
+fn assert_a_button_that_reads(file: &str, forbidden_words: &[&str]) -> String {
     let workflow = fs::read_to_string(root().join(file)).unwrap();
     let code: Vec<&str> = workflow.lines().filter(|line| !line.trim_start().starts_with('#')).collect();
 
@@ -968,7 +979,7 @@ fn assert_a_button_that_reads_and_publishes_nothing(file: &str) -> String {
     }
     // It runs no publishing command.
     let text = code.join("\n").to_lowercase();
-    for forbidden in BUTTON_FORBIDDEN_WORDS {
+    for forbidden in forbidden_words {
         assert!(!text.contains(forbidden), "{file} must not contain `{forbidden}`");
     }
     text
@@ -1200,6 +1211,290 @@ fn the_first_run_workflow_picks_among_four_named_computers_and_every_job_has_a_t
     // What is installed is what the scripts pack and install, as for a release.
     assert!(text.contains("sh dist/pack.sh"), "{file} packs through dist/pack.sh");
     assert!(text.contains("sh dist/install.sh"), "{file} installs through dist/install.sh");
+}
+
+/// `npm-try.yml` is a button that installs the package of the registry on the four computers of
+/// `FIRST_RUN_RUNNERS`, asks it for its version and publishes nothing. It is read as text, like
+/// the other buttons (nothing is run). It shares the checks of `assert_a_button_that_reads` with
+/// them (the button is the only trigger, the permission is `contents: read`, no word of
+/// publishing, of secrets or of a token) with the one word `npm ` taken off the list, and adds:
+/// every word after `npm ` is `install` or `--version`, the computers are the four, every job has
+/// a time limit of 10 minutes at most, no action of anybody else is used, the input reaches the
+/// shell only as one environment variable and is refused first if it is not a version, the
+/// installs go into scratch folders from the registry, the program is called by its full path and
+/// must say `tenawa <version>`, nothing sets up, serves or starts anything, and the bun step can
+/// never be red.
+#[test]
+fn the_npm_try_workflow_starts_by_hand_installs_from_the_registry_on_four_named_computers_and_publishes_nothing()
+ {
+    let file = ".github/workflows/npm-try.yml";
+    let mut forbidden: Vec<&str> =
+        BUTTON_FORBIDDEN_WORDS.iter().copied().filter(|word| *word != "npm ").collect();
+    assert_eq!(forbidden.len(), BUTTON_FORBIDDEN_WORDS.len() - 1, "`npm ` is on the list once");
+    // Other ways to run a command that was fetched, or to hide the word after `npm`.
+    forbidden.extend([
+        "npx",
+        "bunx",
+        "bun x",
+        "node -e",
+        "node --eval",
+        "node -p",
+        "node --print",
+        "${ifs}",
+        "$ifs",
+    ]);
+    let text = assert_a_button_that_reads(file, &forbidden);
+    let lines: Vec<&str> = text.lines().collect();
+    let indent = |line: &str| line.len() - line.trim_start().len();
+    // The lines under the line `at` (deeper than it), blank lines left out.
+    let under = |at: usize| -> Vec<&str> {
+        lines[at + 1..]
+            .iter()
+            .copied()
+            .take_while(|line| line.trim().is_empty() || indent(line) > indent(lines[at]))
+            .filter(|line| !line.trim().is_empty())
+            .collect()
+    };
+    let line_of = |wanted: &str| {
+        lines
+            .iter()
+            .position(|line| line.trim() == wanted)
+            .unwrap_or_else(|| panic!("{file}: a line `{wanted}`"))
+    };
+
+    // The one input is `version`, a required string.
+    let inputs = under(line_of("inputs:"));
+    let keys: Vec<&str> =
+        inputs.iter().copied().filter(|line| indent(line) == indent(inputs[0])).map(str::trim).collect();
+    assert_eq!(keys, ["version:"], "{file}: the one input");
+    assert!(inputs.iter().any(|line| line.trim() == "type: string"), "{file}: the version is a string");
+    assert!(inputs.iter().any(|line| line.trim() == "required: true"), "{file}: the version is required");
+
+    // The input is read in one place, as an environment variable; no other `${{` reaches a script.
+    let mut inputs_read = 0;
+    for (n, line) in lines.iter().enumerate().filter(|(_, line)| line.contains("${{")) {
+        match line.trim() {
+            "name: install from the registry (${{ matrix.os }})" | "runs-on: ${{ matrix.os }}" => {}
+            "version: ${{ inputs.version }}" => {
+                inputs_read += 1;
+                assert_eq!(
+                    lines[n - 1].trim(),
+                    "env:",
+                    "{file}: the input is read only as an environment variable"
+                );
+            }
+            other => {
+                panic!("{file}: `{other}` puts an expression where only the version and the computer go")
+            }
+        }
+    }
+    assert_eq!(inputs_read, 3, "{file}: each of the three steps gets the version as an environment variable");
+
+    // No action of anybody else (so there is none to pin) and no checkout.
+    assert!(
+        !lines.iter().any(|line| line.trim().trim_start_matches("- ").starts_with("uses:")),
+        "{file} uses an action"
+    );
+    assert!(
+        !text.contains("actions/") && !text.contains("checkout"),
+        "{file} fetches an action or the source"
+    );
+
+    // Exactly the four computers of the first run, in one matrix of the one key `os`, and no other
+    // name of a computer anywhere.
+    let matrix = under(line_of("matrix:"));
+    let matrix_keys: Vec<&str> =
+        matrix.iter().copied().filter(|line| indent(line) == indent(matrix[0])).map(str::trim).collect();
+    assert_eq!(matrix_keys, ["os:"], "{file}: the matrix has the one key `os`");
+    let mut named: Vec<&str> = matrix.iter().filter_map(|line| line.trim().strip_prefix("- ")).collect();
+    named.sort_unstable();
+    let mut expected = FIRST_RUN_RUNNERS.to_vec();
+    expected.sort_unstable();
+    assert_eq!(named, expected, "{file}: the matrix names the four computers of the first run");
+    for word in text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.')) {
+        assert!(word != "self-hosted", "{file} names a self-hosted runner");
+        if word.starts_with("ubuntu-") || word.starts_with("macos-") || word.starts_with("windows-") {
+            assert!(
+                FIRST_RUN_RUNNERS.contains(&word),
+                "{file} names the computer `{word}`, not one of the four"
+            );
+        }
+    }
+    let runs_on: Vec<&str> =
+        lines.iter().copied().filter(|line| line.trim_start().starts_with("runs-on:")).collect();
+    assert_eq!(runs_on.len(), 1, "{file}: one `runs-on:`");
+    assert_eq!(runs_on[0].trim(), "runs-on: ${{ matrix.os }}", "{file}: the computer comes from the matrix");
+
+    // Every job has a time limit, none above 10 minutes.
+    let jobs = under(line_of("jobs:"));
+    let job_indent = indent(jobs[0]);
+    let mut counted = 0;
+    for (n, job) in jobs.iter().enumerate().filter(|(_, line)| indent(line) == job_indent) {
+        counted += 1;
+        let body: Vec<&str> =
+            jobs[n + 1..].iter().copied().take_while(|line| indent(line) > job_indent).collect();
+        let key_indent = indent(body[0]);
+        let limit = body
+            .iter()
+            .find_map(|line| {
+                (indent(line) == key_indent)
+                    .then(|| line.trim_start().strip_prefix("timeout-minutes:"))
+                    .flatten()
+            })
+            .unwrap_or_else(|| panic!("{file}: the job {} has no `timeout-minutes`", job.trim()));
+        let minutes: u32 =
+            limit.trim().parse().unwrap_or_else(|_| panic!("{file}: `{limit}` is not minutes"));
+        assert!(
+            (1..=10).contains(&minutes),
+            "{file}: the job {} may run {minutes} minutes; the limit is 10",
+            job.trim()
+        );
+    }
+    assert_eq!(counted, 1, "{file}: one job, run on the four computers by the matrix");
+
+    // The three steps, in order: the refusal of a version that is not one, the install with npm
+    // and the check of the program, and bun (written down, never red).
+    let steps_at: Vec<usize> =
+        (0..lines.len()).filter(|n| lines[*n].trim_start().starts_with("- name:")).collect();
+    assert_eq!(steps_at.len(), 3, "{file}: three steps");
+    let step = |n: usize| lines[steps_at[n]..*steps_at.get(n + 1).unwrap_or(&lines.len())].join("\n");
+    let (refusal, install, bun) = (step(0), step(1), step(2));
+    assert!(
+        refusal.contains("*[!0-9a-za-z.-]*") && refusal.contains("exit 1"),
+        "{file}: the first step refuses a version"
+    );
+    assert!(
+        !refusal.contains("npm") && !refusal.contains("bun"),
+        "{file}: the refusal comes before anything is installed"
+    );
+
+    // Every word after `npm` (a space or a tab between) is `install` or `--version`: no
+    // `publish`, `exec`, `login`, `pack`... After `npm` there is no backslash, `$`, quote or
+    // backtick that could hide the word that follows.
+    let mut installs = 0;
+    for (at, _) in text.match_indices("npm") {
+        match text[at + 3..].chars().next() {
+            Some(' ' | '\t') => {
+                let word = text[at + 3..].split_whitespace().next().unwrap_or("");
+                assert!(
+                    ["install", "--version"].contains(&word),
+                    "{file}: `npm {word}` is not `npm install` or `npm --version`"
+                );
+                installs += usize::from(word == "install");
+            }
+            Some(hiding @ ('\\' | '$' | '"' | '\'' | '`')) => {
+                panic!("{file}: `npm{hiding}` could hide the word after `npm`")
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(installs, 2, "{file}: two installs with npm (tenawa, and bun)");
+    // The program of bun is asked for `install` and `--version` and nothing else (`bun x` runs a
+    // fetched command).
+    for (at, _) in text.match_indices("\"$bun\"") {
+        let word = text[at + 6..].split_whitespace().next().unwrap_or("").trim_end_matches(';');
+        assert!(["install", "--version"].contains(&word), "{file}: `\"$bun\" {word}`");
+    }
+    for word in text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-')) {
+        assert!(!["exec", "eval", "xargs"].contains(&word), "{file} must not contain the word `{word}`");
+    }
+    // No `if:` key anywhere: a step or the job with `if: false` is skipped, and a job whose
+    // install step was skipped ends green without having installed anything.
+    for line in text.lines() {
+        let key = line.trim().trim_start_matches("- ").split(':').next().unwrap_or("");
+        assert!(
+            key.trim().trim_matches(|c| c == '"' || c == '\'') != "if",
+            "{file} must not have an `if:` key (a skipped step would end green): {line}"
+        );
+    }
+    // The one place where a failure may be ignored is the bun step: `continue-on-error` is in
+    // the file once, as a key of that step (not of the job, not of another step), and the step has
+    // a time limit of its own, so that nothing of bun can end the job red, even by hanging.
+    assert_eq!(text.matches("continue-on-error").count(), 1, "{file}: `continue-on-error` once");
+    let bun_head: Vec<&str> =
+        bun.lines().take_while(|line| line.trim() != "env:").map(|line| line.trim_end()).collect();
+    assert!(
+        bun_head.contains(&"        continue-on-error: true"),
+        "{file}: the bun step has `continue-on-error: true`"
+    );
+    assert!(
+        bun_head.contains(&"        timeout-minutes: 4"),
+        "{file}: the bun step has a limit of 4 minutes"
+    );
+    assert_eq!(text.matches("timeout-minutes").count(), 2, "{file}: the limits of the job and of bun");
+    // The two steps that must be red when something is wrong stop at the first failing command.
+    for (name, body) in [("refusal", &refusal), ("install", &install)] {
+        assert!(body.contains("\n          set -eu\n"), "{file}: the {name} step runs with `set -eu`");
+    }
+    assert_eq!(install.matches("|| true").count(), 1, "{file}: only the listing may fail quietly");
+    // Each install goes into a scratch folder of the run, from the registry, without the audit
+    // request; the first one is the package of the version that was asked for.
+    for line in lines.iter().filter(|line| line.contains("npm install")) {
+        for needed in [" -g --prefix \"$", "--registry https://registry.npmjs.org/ ", "--no-audit"] {
+            assert!(line.contains(needed), "{file}: `{}` lacks `{needed}`", line.trim());
+        }
+    }
+    assert!(install.contains("\"tenawa@$version\""), "{file}: the package that is installed");
+    assert!(
+        text.matches("https://").count() == text.matches("https://registry.npmjs.org/").count(),
+        "{file}: an address other than the registry"
+    );
+    // The program is asked by its full path, and must say `tenawa <version>` and end with 0.
+    assert!(install.contains("program=\"$prefix/bin/tenawa\"") && install.contains("\"$program\" --version"));
+    // The check is an exact inequality of the output and `tenawa <version>`, and then a failing
+    // exit (not a pattern, not a substring, not an inverted test), and the install itself ends
+    // the step with a failing exit when it fails.
+    let install_lines: Vec<&str> = install.lines().map(str::trim).collect();
+    for guard in ["if [ \"$got\" != \"tenawa $version\" ]; then", "if ! npm install -g --prefix"] {
+        let at = install_lines
+            .iter()
+            .position(|line| line.starts_with(guard))
+            .unwrap_or_else(|| panic!("{file}: the npm step lacks `{guard}`"));
+        let body: Vec<&str> =
+            install_lines[at + 1..].iter().copied().take_while(|line| *line != "fi").collect();
+        assert!(body.contains(&"exit 1"), "{file}: `{guard}` is not followed by `exit 1`");
+        assert!(
+            body.iter().any(|line| line.contains(">> \"$github_step_summary\"")),
+            "{file}: `{guard}` does not write why the job is red to the summary"
+        );
+    }
+    assert!(
+        !install.contains("[[") && !install.contains("case "),
+        "{file}: no pattern match in the npm step"
+    );
+    // bun: put in place by npm in a folder of its own, tenawa installed with it under a scratch
+    // `BUN_INSTALL` that is set before the install; what it does is written to the summary and
+    // never makes the job red.
+    let set_at = bun.find("export bun_install=\"$runner_temp/").expect("a scratch BUN_INSTALL");
+    let install_at = bun.find("\"$bun\" install -g \"tenawa@$version\"").expect("the install with bun");
+    assert!(set_at < install_at, "{file}: BUN_INSTALL is set before bun installs");
+    assert!(
+        bun.contains("$github_step_summary") && bun.contains("\"tenawa $version\""),
+        "{file}: bun is written down"
+    );
+    assert!(!bun.contains("set -e"), "{file}: a failure of bun makes the job red");
+    let bun_words: Vec<&str> = bun.split_whitespace().collect();
+    for (n, word) in bun_words.iter().enumerate() {
+        if *word == "exit" {
+            // (`exit code 0` is how the messages of the step speak.)
+            assert!(
+                matches!(bun_words.get(n + 1), Some(&"0" | &"code")),
+                "{file}: an `exit` of the bun step that is not `exit 0`"
+            );
+        }
+        assert!(*word != "false", "{file}: a bare `false` in the bun step");
+    }
+    assert!(bun.trim_end().ends_with("exit 0"), "{file}: the bun step ends with 0 whatever bun did");
+
+    // It sets nothing up, serves nothing, starts no engine or service and fetches nothing but the
+    // registry's packages.
+    for word in text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-')) {
+        assert!(
+            !["setup", "serve", "herdr", "herdr-core", "launchctl", "systemctl", "curl", "wget"]
+                .contains(&word),
+            "{file} must not contain the word `{word}`"
+        );
+    }
 }
 
 /// The code of `windows-probe.yml` (comment lines left out), and its jobs by name.

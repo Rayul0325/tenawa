@@ -3714,8 +3714,7 @@ mod tests {
             let bin = scratch.0.join("bin");
             std::fs::create_dir_all(&bin).unwrap();
             let program = bin.join("loginctl");
-            std::fs::write(&program, "#!/bin/sh\n").unwrap();
-            std::fs::set_permissions(&program, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+            tenawa_testkit::write_program(&program, "#!/bin/sh\n").unwrap();
             let noted = std::cell::RefCell::new(Vec::new());
             let boundary = Loginctl { answers: std::cell::RefCell::new(answers), noted: &noted };
             let path = bin.display().to_string();

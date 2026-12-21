@@ -142,11 +142,15 @@ impl Drop for Scratch {
     }
 }
 
-/// Write a file that may be run.
+/// Write a file that may be run. A child process writes it and sets its
+/// mode (`tenawa_testkit::write_program`), and it has ended when this
+/// returns: this process never holds the file open for writing. A file
+/// written by this process and run straight away is refused on Linux with
+/// `Text file busy` when a program started by another thread of the test
+/// holds a copy of the open handle.
 pub fn write_program(path: &Path, text: &str) {
     fs::create_dir_all(path.parent().unwrap()).unwrap();
-    fs::write(path, text).unwrap();
-    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    tenawa_testkit::write_program(path, text).unwrap();
 }
 
 /// The permission bits of a file.

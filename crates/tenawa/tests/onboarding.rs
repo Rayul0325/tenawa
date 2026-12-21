@@ -37,7 +37,6 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::SocketAddr;
-use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -2725,8 +2724,8 @@ impl SetupBench {
     fn stand_in(&self, name: &str, body: &str) {
         let path = self.bin().join(name);
         let log = self.root().join("calls.log");
-        fs::write(&path, format!("#!/bin/sh\necho \"{name} $*\" >> '{}'\n{body}", log.display())).unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        let text = format!("#!/bin/sh\necho \"{name} $*\" >> '{}'\n{body}", log.display());
+        tenawa_testkit::write_program(&path, &text).unwrap();
     }
 
     /// How the stand-ins were called so far, one call per line.

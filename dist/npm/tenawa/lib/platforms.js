@@ -25,8 +25,9 @@ function unsupportedMessage(platform, arch) {
   const supported = PLATFORMS.map((row) => `${row.os} ${row.cpu}`).join(", ");
   if (platform === "win32") {
     return (
-      "tenawa does not run on Windows yet; it supports macOS and Linux. " +
-      "Inside WSL, install it there and it runs as the Linux build."
+      "tenawa has no npm package for Windows yet; the npm packages are for macOS and Linux. " +
+      "Built from source on Windows it has the service (tenawa serve), the commands that read, and hide and unhide (see the README). " +
+      "Inside WSL, npm installs the Linux build, and that is the one that runs."
     );
   }
   return `tenawa has no build for this computer (${platform} ${arch}). It supports: ${supported}.`;

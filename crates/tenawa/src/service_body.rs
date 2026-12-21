@@ -1966,11 +1966,9 @@ mod handed_in {
     fn engine_that_cannot_start(folder: &Path, config: &mut EngineConfig) {
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
             let program = folder.join("engine");
             let script = format!("#!/bin/sh\necho tried >> '{}'\nexit 1\n", folder.join("tries").display());
-            fs::write(&program, script).unwrap();
-            fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+            tenawa_testkit::write_program(&program, &script).unwrap();
             config.program = program;
             config.env = [("HOME".to_string(), folder.display().to_string())].into();
         }

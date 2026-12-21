@@ -14,7 +14,6 @@ mod common;
 
 use common::{PATIENCE, Pty, prompt_line, shell_installed, startup_file, without_system_completion};
 use std::io::Write;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Output, Stdio};
 use std::time::{Duration, Instant};
@@ -65,8 +64,7 @@ impl Home {
             answer = home.join("answer").display(),
             status = home.join("status").display(),
         );
-        std::fs::write(path, script).unwrap();
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        tenawa_testkit::write_program(path, &script).unwrap();
     }
 
     /// The start-up file: the capture line first, then a fixed prompt.

@@ -118,9 +118,8 @@ impl Bench {
     /// Put a stand-in on the scratch `PATH`: it notes its call, then does `body`.
     fn stand_in(&self, name: &str, body: &str) {
         let path = self.bin().join(name);
-        fs::write(&path, format!("#!/bin/sh\necho \"{name} $*\" >> '{}'\n{body}", self.log().display()))
-            .unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        let text = format!("#!/bin/sh\necho \"{name} $*\" >> '{}'\n{body}", self.log().display());
+        tenawa_testkit::write_program(&path, &text).unwrap();
     }
 
     /// How the stand-ins were called so far, one call per line.
@@ -1406,8 +1405,7 @@ fn release_folder(bench: &Bench, engine: &str, damaged: bool) -> String {
     let source = bench.root().join("build-source");
     for program in [source.join("herdr-core"), source.join("Herdr Core.app/Contents/MacOS/herdr-core")] {
         fs::create_dir_all(program.parent().unwrap()).unwrap();
-        fs::write(&program, engine).unwrap();
-        fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+        tenawa_testkit::write_program(&program, engine).unwrap();
     }
     fs::create_dir_all(&version).unwrap();
     let archive = version.join("hc.tar.gz");

@@ -1446,10 +1446,8 @@ mod tests {
             let program = scratch.0.join("engine");
             #[cfg(unix)]
             {
-                use std::os::unix::fs::PermissionsExt;
-                std::fs::write(&program, format!("#!/bin/sh\necho tried >> '{}'\nexit 1\n", tries.display()))
-                    .unwrap();
-                std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+                let script = format!("#!/bin/sh\necho tried >> '{}'\nexit 1\n", tries.display());
+                tenawa_testkit::write_program(&program, &script).unwrap();
             }
             let engine_config = EngineConfig {
                 socket: scratch.0.join("no-engine.sock"),
@@ -1561,7 +1559,6 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn an_engine_started_from_the_install_folder_is_said_in_the_log_in_one_line() {
-        use std::os::unix::fs::PermissionsExt;
         let mut service = NoStart::new("install-folder");
         let root = service._scratch.0.clone();
         let config = &mut service.upkeep.engine_config;
@@ -1584,12 +1581,8 @@ mod tests {
         // "comes up" (its socket opens) once it has been run.
         let folder = tenawa_core::engine::install_dir(&root);
         std::fs::create_dir_all(&folder).unwrap();
-        std::fs::write(
-            folder.join("hc"),
-            format!("#!/bin/sh\necho tried >> '{}'\nexit 0\n", service.tries.display()),
-        )
-        .unwrap();
-        std::fs::set_permissions(folder.join("hc"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let script = format!("#!/bin/sh\necho tried >> '{}'\nexit 0\n", service.tries.display());
+        tenawa_testkit::write_program(&folder.join("hc"), &script).unwrap();
         let (tries, socket) = (service.tries.clone(), service.upkeep.engine_config.socket.clone());
         let up = tokio::spawn(async move {
             while !tries.exists() {

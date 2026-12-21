@@ -252,8 +252,7 @@ impl World {
             World::real_program("git").display()
         );
         let file = folder.join("git");
-        fs::write(&file, script).unwrap();
-        fs::set_permissions(&file, fs::Permissions::from_mode(0o755)).unwrap();
+        tenawa_testkit::write_program(&file, &script).unwrap();
         folder
     }
 

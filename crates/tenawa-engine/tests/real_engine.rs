@@ -379,10 +379,8 @@ async fn a_failed_start_is_engine_down_at_once() {
 }
 
 fn executable(space: &EngineSpace, name: &str, script: &str) -> std::path::PathBuf {
-    use std::os::unix::fs::PermissionsExt;
     let path = space.root().join(name);
-    std::fs::write(&path, script).unwrap();
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    tenawa_testkit::write_program(&path, script).unwrap();
     path
 }
 

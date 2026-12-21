@@ -1,0 +1,145 @@
+name: npm-try
+
+# What a first user does with the npm package on a computer nobody owns:
+# install `tenawa@<version>` from the npm registry into a scratch folder and
+# see that the installed program prints `tenawa <version>`; then the same with
+# bun, which is only written down (a bun that cannot be put in place or cannot
+# install the package is a line in the step summary, not a red job).
+#
+# It runs only when someone presses the button, on the four computers GitHub
+# hands out for one run and throws away: no computer of anybody's is touched.
+# It reads the registry and nothing else: it installs a package into a folder
+# under the temporary folder of the run, and calls the installed program by its
+# full path with `--version`. It never runs `tenawa setup`, never starts an
+# engine or a service, and sends nothing out. It needs no checkout of the
+# repository and uses no action of anybody else, so there is no action to pin.
+#
+# `npm install -g bun` runs bun's own install script on the throwaway computer
+# of the run: that script is not read here and not part of this repository.
+#
+# The version is passed to the shell as an environment variable and never put
+# into a script by the workflow; the first step refuses anything that is not
+# made of digits, letters, dots and hyphens. Tests (xtask/tests/dist.rs) read
+# this file and fail if it gets another trigger than the button, any permission
+# but `contents: read`, a word of publishing or of secrets, a command of the
+# package manager other than `install` and `--version`, a way to run a fetched
+# command (`npx`, `bunx`, `bun x`, `exec`, `eval`, `node -e`, `${IFS}`), a
+# computer that is not one of the four named below, a job without a time limit
+# of 10 minutes at most, a step that uses an action, or a use of the input
+# anywhere but its one environment variable. They pin the one place where a
+# failure may be ignored: `continue-on-error` is there once, on the bun step,
+# which has a time limit of 4 minutes of its own; the npm step ends red when
+# its install or its version check fails; there is no `if:` key anywhere, so
+# no step is skipped. They do not look for other ways to
+# send something out: whoever changes this file reads for those.
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "The version of tenawa to install from the registry, for example 0.1.0 (digits, letters, dots and hyphens only)."
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  try:
+    name: install from the registry (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - ubuntu-latest
+          - ubuntu-24.04-arm
+          - macos-latest
+          - macos-15-intel
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - name: Refuse a version that is not made of digits, letters, dots and hyphens
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -eu
+          export LC_ALL=C
+          case "$VERSION" in
+            "" | *[!0-9A-Za-z.-]*)
+              echo "refused: the version may hold only digits, letters, dots and hyphens" >&2
+              exit 1
+              ;;
+          esac
+          echo "version: $VERSION"
+
+      - name: Install tenawa from the registry into a scratch folder and ask it for its version
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -eu
+          echo "computer: $RUNNER_OS $RUNNER_ARCH"
+          node --version
+          npm --version
+          prefix="$RUNNER_TEMP/try-tenawa"
+          mkdir -p "$prefix"
+          if ! npm install -g --prefix "$prefix" --registry https://registry.npmjs.org/ --no-audit --no-fund "tenawa@$VERSION"; then
+            echo "FAILED: the install of tenawa@$VERSION from the registry" >&2
+            echo "- npm: FAILED, the install of tenawa@$VERSION from the registry did not end with exit code 0 ($RUNNER_OS $RUNNER_ARCH)" >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          echo "packages that were placed next to the launcher:"
+          ls -1 "$prefix/lib/node_modules/tenawa/node_modules" || true
+          program="$prefix/bin/tenawa"
+          if ! got="$("$program" --version)"; then
+            echo "FAILED: $program --version did not end with exit code 0" >&2
+            echo "- npm: FAILED, the installed program did not end with exit code 0 ($RUNNER_OS $RUNNER_ARCH)" >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          echo "the program says: $got"
+          if [ "$got" != "tenawa $VERSION" ]; then
+            echo "FAILED: expected 'tenawa $VERSION'" >&2
+            echo "- npm: FAILED, the program said '$got' and not 'tenawa $VERSION' ($RUNNER_OS $RUNNER_ARCH)" >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          echo "- npm: worked, '$got' with exit code 0 ($RUNNER_OS $RUNNER_ARCH)" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Install bun into a scratch folder, then tenawa with bun (written down, never red)
+        continue-on-error: true
+        timeout-minutes: 4
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -u
+          note() {
+            echo "$1"
+            echo "- $1 ($RUNNER_OS $RUNNER_ARCH)" >> "$GITHUB_STEP_SUMMARY"
+          }
+          bunfolder="$RUNNER_TEMP/try-bun-program"
+          mkdir -p "$bunfolder"
+          if ! npm install -g --prefix "$bunfolder" --registry https://registry.npmjs.org/ --no-audit --no-fund bun; then
+            note "bun: not seen, bun could not be put in place"
+            exit 0
+          fi
+          bun="$bunfolder/bin/bun"
+          if ! "$bun" --version; then
+            note "bun: not seen, the bun that was put in place does not answer"
+            exit 0
+          fi
+          export BUN_INSTALL="$RUNNER_TEMP/try-bun-home"
+          mkdir -p "$BUN_INSTALL"
+          if ! "$bun" install -g "tenawa@$VERSION"; then
+            note "bun: failed, it could not install tenawa@$VERSION"
+            exit 0
+          fi
+          program="$BUN_INSTALL/bin/tenawa"
+          if ! got="$("$program" --version)"; then
+            note "bun: failed, the program that bun installed did not end with exit code 0"
+            exit 0
+          fi
+          echo "the program says: $got"
+          if [ "$got" = "tenawa $VERSION" ]; then
+            note "bun: worked, '$got' with exit code 0"
+          else
+            note "bun: failed, the program said '$got' and not 'tenawa $VERSION'"
+          fi
+          exit 0

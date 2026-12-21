@@ -12,7 +12,20 @@ How to install tenawa, set it up, check it, connect to it and remove it. The wor
 
 [guide/install.md](install.md) is the page written for the agent, and [Ask your agent](#ask-your-agent) below says what it does. No real agent has followed that page end to end yet: it was written and read against the program's help and the tests, not run.
 
-To do it yourself, read on. Today the only way is to build tenawa from source. You need the Rust toolchain, installed with `rustup`. The Rust project's own page says how to get it: <https://www.rust-lang.org/tools/install>. `cargo`, the command in step 2, comes with it. The Rust version to use is written in the file `rust-toolchain.toml` of the source. `rustup` reads it there and uses that version by itself.
+To do it yourself, read on. There are two ways: npm (or bun), and building from source.
+
+**With npm.** You need Node 18 or newer. Then:
+
+```sh
+npm install -g tenawa
+tenawa --version     # prints tenawa 0.1.0
+```
+
+npm puts the launcher `tenawa` on your `PATH` and, next to it, the one package that fits your computer: `tenawa-darwin-arm64`, `tenawa-darwin-x64`, `tenawa-linux-arm64` or `tenawa-linux-x64`. tenawa's packages run no script while they install. With bun it is `bun install -g tenawa`; the launcher is a Node script, so bun needs Node 18 or newer on the computer too. If npm says it cannot write to its global folder, that is a matter of how npm is set up on your computer; do not use `sudo` for it. There is no package for Windows: there, `tenawa` says so, and you build from source (below). The macOS programs are not signed ([guide/security.md](security.md)).
+
+**After an npm install, what `tenawa setup` writes.** `tenawa setup` writes the path of the program inside npm's own folder (the `bin/tenawa` of the package `tenawa-<os>-<cpu>`, for example `tenawa-linux-x64`) into the registration that starts the service and into the capture line. So remove in this order: `tenawa uninstall` first, then `npm uninstall -g tenawa`. The other way round leaves a registration that points at a file that is gone. With a tool that keeps a separate folder for each Node version (nvm, for example), removing that Node version removes the program with it. This comes from reading the code: nobody has run `tenawa setup` from a program that npm placed yet.
+
+**From source.** You need the Rust toolchain, installed with `rustup`. The Rust project's own page says how to get it: <https://www.rust-lang.org/tools/install>. `cargo`, the command in step 2, comes with it. The Rust version to use is written in the file `rust-toolchain.toml` of the source. `rustup` reads it there and uses that version by itself.
 
 1. Get the source: `git clone https://github.com/Rayul0325/tenawa.git`.
 2. In the source folder, build the program:
@@ -24,9 +37,11 @@ To do it yourself, read on. Today the only way is to build tenawa from source. Y
 3. Copy the one file `target/release/tenawa` into a folder on your `PATH` (the folders your terminal looks in for commands), for example `~/.local/bin`.
 4. Check it: `tenawa --version` prints `tenawa 0.1.0`. If the terminal does not find `tenawa`, the folder of step 3 is not on your `PATH`.
 
-To remove tenawa later, delete that file. If you have run `tenawa setup`, run `tenawa uninstall` first ([below](#change-an-answer-or-remove-tenawa)).
+To remove a tenawa that you built, delete that file. If you have run `tenawa setup`, run `tenawa uninstall` first ([below](#change-an-answer-or-remove-tenawa)); the same goes for `npm uninstall -g tenawa` after an install with npm.
 
-No other way works yet. Four more are prepared for the release, and all of them put the same program on your computer: an install script, Homebrew, the Rust package registry and npm. None of them is published. Publishing them is a step for the project's owner.
+Nothing else installs tenawa yet. Three more ways are prepared, and all of them would put the same program on your computer: an install script, Homebrew and the Rust package registry. None of these three is published. Publishing them is a step for the project's owner.
+
+This copy of the page was written before anybody installed the release from the npm registry; [guide/tried.md](tried.md) says what has been seen.
 
 **The engine.** tenawa needs the engine in version 0.1.21 or newer. You do not install it yourself, and you do not have to find out whether you have it. `tenawa setup` uses the engine that is on the computer and installs version 0.1.21 where it finds none. When it has finished, setup lists what it did, and the first line of that list says which of the two happened.
 
@@ -231,7 +246,7 @@ Nothing is allowed before step 3. To let the app answer your agents it needs `fu
 - **When uninstall cannot take something away,** it leaves that thing exactly as it is, says how to finish by hand, and ends with exit code 1 (the sign of a failed command).
   - It first tells the system to drop the registration that starts the service, and deletes the registration's file only afterwards. A registration that cannot be dropped keeps its file. On a Mac where `launchctl` cannot be run, uninstall prints the two commands to run yourself: `launchctl bootout` for the registration, then `rm` of its file.
   - tenawa's own files hold the record of what setup made, and a later `tenawa uninstall` needs that record. So while anything setup made is still there, `--purge` deletes nothing. Finish what uninstall told you, then run the same command again.
-- **To remove the program itself,** delete the file you copied in [Install](#install).
+- **To remove the program itself,** delete the file you copied in [Install](#install), or, if you installed with npm, run `npm uninstall -g tenawa` after `tenawa uninstall` (not before: see [Install](#install)).
 
 [guide/tools.md](tools.md#tenawa-uninstall) has every case.
 

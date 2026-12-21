@@ -13,7 +13,6 @@ mod common;
 use common::TENAWA;
 use std::collections::BTreeMap;
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use tenawa_testkit::EngineSpace;
@@ -41,8 +40,7 @@ impl Computer {
     fn stand_in(&self, name: &str, body: &str) {
         let path = self.bin().join(name);
         let note = format!("echo \"{name} $*\" >> '{}'\n", self.log().display());
-        fs::write(&path, format!("#!/bin/sh\n{note}{body}")).unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        tenawa_testkit::write_program(&path, &format!("#!/bin/sh\n{note}{body}")).unwrap();
     }
 
     fn log(&self) -> PathBuf {

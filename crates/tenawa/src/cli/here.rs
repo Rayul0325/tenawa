@@ -433,8 +433,7 @@ mod tests {
             std::fs::create_dir_all(folder).unwrap();
         }
         let program = real.join("tenawa");
-        std::fs::write(&program, "#!/bin/sh\n").unwrap();
-        std::fs::set_permissions(&program, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        tenawa_testkit::write_program(&program, "#!/bin/sh\n").unwrap();
         std::os::unix::fs::symlink(&program, bin.join("tenawa")).unwrap();
         std::fs::copy(&program, other.join("tenawa")).unwrap();
 

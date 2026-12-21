@@ -109,13 +109,11 @@ status_args = ["--report-status"]
 /// Put the program of the stand-in agent `onpath` into `bin`, a folder on
 /// the search path of the programs a test starts.
 pub fn write_onpath_program(bin: &Path) {
-    use std::os::unix::fs::PermissionsExt;
     let script = format!(
         "#!/bin/sh\nprintf '%s\\0' \"$@\" > {STANDIN_ARGS_FILE}.part\n/bin/mv {STANDIN_ARGS_FILE}.part {STANDIN_ARGS_FILE}\nprintf '\\033]7501;state=idle\\033\\\\'\nwhile read -r line; do :; done\n"
     );
     let program = bin.join(ONPATH_PROGRAM);
-    std::fs::write(&program, script).unwrap();
-    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    tenawa_testkit::write_program(&program, &script).unwrap();
 }
 
 /// The built-in definitions plus the stand-ins, followed in their folder

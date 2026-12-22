@@ -241,6 +241,29 @@ async fn the_folder_tools_start_a_bare_program_through_the_launcher_too() {
     assert_eq!(bench.runs()[1]["argv"], json!([LAUNCHER, "cat"]));
 }
 
+/// The same way-out sentence through `new_branch`: the launcher's 127, a call that named an agent
+/// and a computer whose default is another one. The message carries it, and what was made for the
+/// start is taken back as before. (A call handed to a joined computer builds nothing here: the
+/// joined computer's own tool answers from its own settings, which this bench cannot stand in for.)
+#[tokio::test]
+async fn a_not_found_start_through_new_branch_carries_the_way_out_and_the_branch_is_taken_back() {
+    let bench = Bench::ready();
+    let repo = repository(&bench);
+    let before = branches(&bench.home, &repo);
+    bench.fake.answer_next(
+        "terminal.wait",
+        json!({"terminal": "t1", "ended": true, "reason": "exit", "exit_code": 127, "turn": 0, "children": []}),
+    );
+    let input = json!({"repo": repo.display().to_string(), "branch": "feature/x", "agent": "bare"});
+    let error = refused(bench.cli("new_branch", input).await, ErrorCode::EngineError);
+    assert_eq!(
+        error.message,
+        "cannot start `cat`: the program, or an interpreter it needs, was not found on the engine's search path. \
+         This computer has a default agent: a call that leaves `agent` out asks for that one."
+    );
+    assert_eq!(branches(&bench.home, &repo), before, "the branch is taken back");
+}
+
 #[tokio::test]
 async fn nothing_is_made_for_a_program_that_cannot_be_started_by_its_name() {
     let bench = Bench::ready();

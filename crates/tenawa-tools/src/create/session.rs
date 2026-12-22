@@ -2,6 +2,7 @@
 //! terminal as an `opened` session, ending one this call started, and
 //! handing a call over to another computer.
 
+use super::words;
 use crate::input::invalid;
 use crate::{Call, Input, Kind};
 use serde_json::{Map, Value, json};
@@ -29,7 +30,10 @@ const LAUNCH_LOOK: Duration = Duration::from_millis(300);
 /// Added to an engine-side wait so that the engine answers before tenawa
 /// stops waiting.
 const ANSWER_MARGIN: Duration = Duration::from_secs(5);
-/// The launcher's exit code when no program of that name is on the search path.
+/// The launcher's exit code when it found nothing to run: the program, or
+/// an interpreter named on the program's first line (`#!/usr/bin/env node`),
+/// is not on the search path. A program that itself ends with this code
+/// within the short look gives the same code, which tenawa cannot tell apart.
 const NOT_FOUND: i64 = 127;
 /// The launcher's exit code when what it found cannot be run.
 const NOT_RUNNABLE: i64 = 126;
@@ -135,6 +139,9 @@ pub(crate) async fn agent_started(
     if let Some(program) = bare
         && let Some(mut error) = launcher_gave_up(call, &terminal.address, program).await
     {
+        if error.engine_kind() == Some(words::PROGRAM_NOT_FOUND) && names_another_than_default(call, launch) {
+            error = noted(error, DEFAULT_AGENT_WAY_OUT);
+        }
         if !ended(call, &terminal.address).await {
             error = noted(error, &format!("The terminal {} could not be removed again.", terminal.address));
         }
@@ -144,18 +151,44 @@ pub(crate) async fn agent_started(
     Ok(terminal)
 }
 
+/// The way out that a start the launcher gave up on ("not found") gets as one more
+/// sentence when the computer has a default agent other than the one the call asked
+/// for. It says what leaving `agent` out DOES (asks for the default), not what will
+/// happen: the default's own program may be missing too, or `default_agent` may name a
+/// definition that is gone (the retry then gets `unknown_agent`). The default is not
+/// named: which definition is the default is not exposed before a start (the definition
+/// names are: `unknown_agent` lists them), and that a default exists is no news to a
+/// `full` caller either, so the sentence only says what leaving `agent` out does.
+pub(crate) const DEFAULT_AGENT_WAY_OUT: &str =
+    "This computer has a default agent: a call that leaves `agent` out asks for that one.";
+
+/// Whether the call asked for an agent whose name is not the computer's default.
+/// A call that left `agent` out always started the default, so a launch whose
+/// agent differs from the default had its agent named by the call.
+fn names_another_than_default(call: &Call, launch: &Launch) -> bool {
+    call.settings().default_agent.as_deref().is_some_and(|default| default != launch.agent)
+}
+
 /// Why the launcher in the terminal `id` could not start `program`, when it
 /// has given up by now. A look the engine does not answer says nothing.
 async fn launcher_gave_up(call: &Call, id: &str, program: &str) -> Option<ToolError> {
     let params = json!({"terminal": id, "timeout": LAUNCH_LOOK.as_secs_f64()});
     let limit = Some(LAUNCH_LOOK + ANSWER_MARGIN);
     let waited = call.engine().call("terminal.wait", params, limit).await.ok()?;
-    let why = match waited.get("exit_code").and_then(Value::as_i64)? {
-        NOT_FOUND => "no program of that name is on the search path",
-        NOT_RUNNABLE => "what the search path has under that name cannot be run",
+    let (why, word) = match waited.get("exit_code").and_then(Value::as_i64)? {
+        NOT_FOUND => (
+            "the program, or an interpreter it needs, was not found on the engine's search path",
+            words::PROGRAM_NOT_FOUND,
+        ),
+        NOT_RUNNABLE => {
+            ("what the search path has under that name cannot be run", words::PROGRAM_NOT_RUNNABLE)
+        }
         _ => return None,
     };
-    Some(ToolError::new(ErrorCode::EngineError, format!("cannot start `{program}`: {why}.")))
+    Some(
+        ToolError::new(ErrorCode::EngineError, format!("cannot start `{program}`: {why}."))
+            .with_engine_kind(Some(word)),
+    )
 }
 
 /// Start `argv` (empty: this computer's own shell) in `folder` as a session

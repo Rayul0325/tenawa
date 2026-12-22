@@ -1053,6 +1053,8 @@ struct Report {
     done: Vec<Done>,
     /// Whether a step failed (the others were still carried out).
     failed: bool,
+    /// Whether the program file lies inside a `node_modules` folder (`here::in_a_package_folder`).
+    in_a_package_folder: bool,
 }
 
 impl Report {
@@ -1079,7 +1081,24 @@ impl Report {
                 "준비 명령이 만든 것을 모두 걷어 내려면 (엔진과 tenawa 자료는 남습니다):"
             )
         ));
+        if self.in_a_package_folder {
+            text.push_str(&format!("{}\n", package_order(lang)));
+        }
         text
+    }
+}
+
+/// The line that says in which order to take tenawa away when the program file lies inside a
+/// `node_modules` folder. It says what the path shows (a package manager put it there) and not
+/// which one: bun, pnpm and yarn use that folder too, so npm is only the example.
+fn package_order(lang: Lang) -> String {
+    match lang {
+        Lang::En => format!(
+            "To take tenawa away later, run `{PROGRAM} uninstall` first, and only then remove the program with the package manager that installed it (with npm: `npm uninstall -g {PROGRAM}`): the program is inside a `node_modules` folder, where a package manager puts what it installs."
+        ),
+        Lang::Ko => format!(
+            "나중에 tenawa 를 지울 때는 `{PROGRAM} uninstall` 을 먼저 실행하고, 그다음에 프로그램을 설치한 패키지 관리자로 프로그램을 지우세요 (npm 이면 `npm uninstall -g {PROGRAM}`). 프로그램이 `node_modules` 폴더 안에 있고, 패키지 관리자는 설치한 것을 그 폴더에 둡니다."
+        ),
     }
 }
 
@@ -1104,7 +1123,12 @@ fn carry_out(
             return EXIT_USAGE;
         }
     };
-    let mut report = Report { lang, done: Vec::new(), failed: false };
+    let mut report = Report {
+        lang,
+        done: Vec::new(),
+        failed: false,
+        in_a_package_folder: super::here::in_a_package_folder(&place.program),
+    };
 
     // 1. The engine. Without one that works, setup stops here.
     let engine = match ensure_engine(place) {
@@ -2893,6 +2917,31 @@ mod tests {
         );
     }
 
+    #[test]
+    fn the_order_to_take_tenawa_away_in_is_said_only_for_a_program_in_a_package_folder_in_both_languages() {
+        let report = |lang: Lang, in_a_package_folder: bool| Report {
+            lang,
+            done: Vec::new(),
+            failed: false,
+            in_a_package_folder,
+        };
+        for (lang, line) in [
+            (
+                Lang::En,
+                "To take tenawa away later, run `tenawa uninstall` first, and only then remove the program with the package manager that installed it (with npm: `npm uninstall -g tenawa`): the program is inside a `node_modules` folder, where a package manager puts what it installs.",
+            ),
+            (
+                Lang::Ko,
+                "나중에 tenawa 를 지울 때는 `tenawa uninstall` 을 먼저 실행하고, 그다음에 프로그램을 설치한 패키지 관리자로 프로그램을 지우세요 (npm 이면 `npm uninstall -g tenawa`). 프로그램이 `node_modules` 폴더 안에 있고, 패키지 관리자는 설치한 것을 그 폴더에 둡니다.",
+            ),
+        ] {
+            let with = report(lang, true).text();
+            let without = report(lang, false).text();
+            assert_eq!(with, format!("{without}{line}\n"), "{lang:?}");
+            assert!(!without.contains("node_modules"), "{without}");
+        }
+    }
+
     /// (What the next step is, and its English line, are pinned by the tests of the command.)
     #[test]
     fn the_next_step_is_one_line_in_korean_too() {
@@ -3583,7 +3632,8 @@ mod tests {
     #[test]
     fn a_unit_systemd_cannot_take_makes_the_report_a_failed_one() {
         let step = |os: Os, load: Load| {
-            let mut report = Report { lang: Lang::En, done: Vec::new(), failed: false };
+            let mut report =
+                Report { lang: Lang::En, done: Vec::new(), failed: false, in_a_package_folder: false };
             let registered = Registered { file: "/h/entry".into(), wrote: true, load };
             autostart_step(
                 &mut report,
@@ -3667,7 +3717,8 @@ mod tests {
     fn the_step_says_something_of_lingering_on_linux_only_and_not_when_the_unit_could_not_be_taken() {
         let seen = LingerSeen { before: Linger::Off, now: Linger::On, recorded: true };
         let step = |os: Os, load: Load| {
-            let mut report = Report { lang: Lang::En, done: Vec::new(), failed: false };
+            let mut report =
+                Report { lang: Lang::En, done: Vec::new(), failed: false, in_a_package_folder: false };
             let registered = Registered { file: "/h/entry".into(), wrote: true, load };
             autostart_step(
                 &mut report,

@@ -1,0 +1,6 @@
+                                                  Commands                                  esc
+                                                  Search
+                                                  Connect a provider
+                                                  Switch session
+                                                  Open the settings
+  /work/example

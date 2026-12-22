@@ -20,5 +20,5 @@ workspace = true
 # this process and reads three things from it (the version the other crates use, so nothing new
 # enters Cargo.lock but these edges); `tenawa-core` turns the bytes into values.
 [target.'cfg(windows)'.dependencies]
-tenawa-core = { version = "0.1.0", path = "../tenawa-core" }
+tenawa-core = { version = "0.2.0", path = "../tenawa-core" }
 windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Threading"] }

@@ -1,0 +1,9 @@
+  pong
+  Do two things and report two numbers.
+    Explored available MCP tools example
+    $ example my_turn | head -5 12s
+    … 3 output lines hidden · ctrl+o to expand
+  1, 5
+  → Add a follow-up
+  Codex 5.3 Low · 5.1%
+  /work/example · main

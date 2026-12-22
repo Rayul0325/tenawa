@@ -3,12 +3,16 @@
 //! ledger and fake receivers. Nothing here sleeps or touches a file.
 
 use std::collections::{BTreeMap, BTreeSet};
-use tenawa_alerts::{Action, Decider, SendId, SessionChange, SessionFacts, SessionNow, Standing};
+use tenawa_alerts::{
+    Action, Decider, EXIT_GRACE_SECONDS, SendId, SessionChange, SessionFacts, SessionNow, Standing,
+};
 use tenawa_session::{SessionState, WaitKind};
 use tenawa_store::chrono::{DateTime, TimeDelta, Utc};
 use tenawa_store::{Alert, AlertKind, AlertSettings, AlertTarget, DeliveryError, TargetKind};
 
 const HOST: &str = "studio";
+/// How long a silent session is given before its exit is born, in seconds.
+const GRACE: i64 = EXIT_GRACE_SECONDS as i64;
 const ALL: [AlertKind; 4] = [AlertKind::NeedsYou, AlertKind::Error, AlertKind::Done, AlertKind::Exited];
 const URGENT: [AlertKind; 2] = [AlertKind::NeedsYou, AlertKind::Error];
 
@@ -48,6 +52,7 @@ fn facts(state: SessionState, turn: u64) -> SessionFacts {
         turn,
         standing: Standing::Watched,
         muted: false,
+        told_by_screen: false,
     }
 }
 
@@ -303,11 +308,13 @@ fn exited_is_born_when_the_status_vanishes_from_working_or_blocked_once_per_turn
     let mut bench = everything();
     bench.feed("t1", facts(SessionState::Working, 3));
     bench.feed("t1", quiet(4));
+    bench.pass(GRACE);
     assert_eq!(bench.kinds(), [AlertKind::Exited]);
     assert_eq!(bench.ledger[0].turn, Some(4));
     // Waiting again without having worked, and gone again: the same turn.
     bench.feed("t1", facts(SessionState::Blocked, 4));
     bench.feed("t1", quiet(4));
+    bench.pass(GRACE);
     assert_eq!(bench.kinds(), [AlertKind::Exited, AlertKind::NeedsYou]);
     // The session really ending afterwards adds nothing.
     bench.end("t1");
@@ -317,7 +324,169 @@ fn exited_is_born_when_the_status_vanishes_from_working_or_blocked_once_per_turn
     let mut bench = everything();
     bench.feed("t1", facts(SessionState::Idle, 3));
     bench.feed("t1", quiet(3));
+    bench.pass(GRACE);
     assert!(bench.ledger.is_empty());
+}
+
+// ---- 9.2 the grace of an exit -----------------------------------------------
+
+/// `facts` as a wait that only the screen told.
+fn told(turn: u64) -> SessionFacts {
+    SessionFacts { told_by_screen: true, ..facts(SessionState::Blocked, turn) }
+}
+
+#[test]
+fn an_exit_is_born_only_when_the_status_is_still_gone_after_the_grace_and_the_watcher_wakes_for_it() {
+    let mut bench = everything();
+    bench.feed("t1", facts(SessionState::Working, 3));
+    bench.feed("t1", quiet(4));
+    assert!(bench.ledger.is_empty(), "not at once");
+    assert_eq!(bench.decider.next_due(bench.now), Some(bench.now + TimeDelta::seconds(GRACE)));
+    bench.pass(GRACE - 1);
+    assert!(bench.ledger.is_empty(), "still inside the grace");
+    bench.pass(1);
+    assert_eq!(bench.kinds(), [AlertKind::Exited]);
+    assert_eq!(bench.ledger[0].turn, Some(4));
+    // Said once, then nothing to wake for but the batch that was just born.
+    bench.pass(100);
+    assert_eq!(bench.kinds(), [AlertKind::Exited]);
+    assert_eq!(bench.decider.next_due(bench.now), None);
+    // The same for a wait the agent reported.
+    let mut bench = everything();
+    bench.feed("t1", facts(SessionState::Blocked, 3));
+    bench.feed("t1", quiet(3));
+    assert_eq!(bench.kinds(), [AlertKind::NeedsYou]);
+    bench.pass(GRACE);
+    assert_eq!(bench.kinds(), [AlertKind::NeedsYou, AlertKind::Exited]);
+}
+
+#[test]
+fn a_status_that_comes_back_within_the_grace_is_no_exit_and_leaves_nothing_in_the_ledger() {
+    let mut bench = everything();
+    bench.feed("t1", facts(SessionState::Working, 3));
+    bench.feed("t1", quiet(3));
+    bench.pass(GRACE - 5);
+    bench.feed("t1", facts(SessionState::Working, 3));
+    assert_eq!(bench.decider.next_due(bench.now), None, "nothing waits any more");
+    bench.pass(GRACE * 5);
+    assert!(bench.ledger.is_empty(), "{:?}", bench.ledger);
+    assert!(bench.sent.is_empty());
+    // Silent again: a new grace of its own, counted from then.
+    bench.feed("t1", quiet(3));
+    bench.pass(GRACE - 1);
+    assert!(bench.ledger.is_empty());
+    bench.pass(1);
+    assert_eq!(bench.kinds(), [AlertKind::Exited]);
+}
+
+#[test]
+fn a_session_that_really_ends_while_its_exit_waits_is_alerted_at_once_and_only_once() {
+    let mut bench = everything();
+    bench.feed("t1", facts(SessionState::Working, 3));
+    bench.feed("t1", quiet(4));
+    bench.pass(5);
+    assert!(bench.ledger.is_empty());
+    bench.end("t1");
+    assert_eq!(bench.kinds(), [AlertKind::Exited], "at once, not after the grace");
+    assert_eq!(bench.ledger[0].turn, Some(4));
+    bench.pass(GRACE * 5);
+    assert_eq!(bench.kinds(), [AlertKind::Exited], "and no second one when the grace would have been over");
+    assert_eq!(bench.decider.next_due(bench.now), None);
+}
+
+#[test]
+fn an_exit_that_waits_is_dropped_with_nothing_said_when_the_session_is_hidden_or_forgotten() {
+    for how in ["hidden", "forgotten"] {
+        let mut bench = everything();
+        bench.feed("t1", facts(SessionState::Working, 1));
+        bench.feed("t1", quiet(1));
+        bench.pass(5);
+        match how {
+            "hidden" => bench.feed("t1", hidden(1)),
+            _ => bench.decider.forget_session(HOST, "t1"),
+        }
+        bench.pass(GRACE * 3);
+        assert!(bench.ledger.is_empty(), "{how}: {:?}", bench.ledger);
+        // Shown again and still silent: it was not busy in what is known, so nothing.
+        bench.feed("t1", quiet(1));
+        bench.pass(GRACE * 3);
+        assert!(bench.ledger.is_empty(), "{how}");
+        assert_eq!(bench.decider.next_due(bench.now), None, "{how}");
+    }
+}
+
+#[test]
+fn an_exit_that_waits_for_a_computer_out_of_reach_is_born_when_it_can_be_told() {
+    let mut bench = everything();
+    bench.feed_member("t1", SessionNow::Running(facts(SessionState::Working, 1)));
+    bench.feed_member("t1", SessionNow::Running(quiet(1)));
+    bench.decider.unreachable(MEMBER);
+    bench.pass(GRACE * 3);
+    assert!(bench.ledger.is_empty(), "nobody can tell whether the silence goes on");
+    assert_eq!(bench.decider.next_due(bench.now), None, "nothing to wake for while it is out of reach");
+    bench.decider.reachable(MEMBER);
+    bench.run();
+    assert_eq!(bench.kinds(), [AlertKind::Exited]);
+}
+
+#[test]
+fn a_muted_session_leaves_no_exit_after_the_grace_either() {
+    let mut bench = everything();
+    bench.feed("t1", facts(SessionState::Working, 1));
+    bench.feed("t1", SessionFacts { muted: true, ..quiet(1) });
+    bench.pass(GRACE * 3);
+    assert!(bench.ledger.is_empty());
+    assert_eq!(bench.decider.next_due(bench.now), None);
+}
+
+// ---- 9.2 a wait that only the screen told ----------------------------------------
+
+#[test]
+fn a_wait_told_by_the_screen_is_alerted_like_any_wait_and_is_not_busy() {
+    let mut bench = everything();
+    bench.feed("t1", told(1));
+    assert_eq!(bench.kinds(), [AlertKind::NeedsYou]);
+    assert_eq!(bench.ledger[0].wait_kind.as_deref(), Some("permission"));
+    // Answered: the row goes back to `unknown`, which is no exit.
+    bench.feed("t1", quiet(1));
+    bench.pass(GRACE * 5);
+    assert_eq!(bench.kinds(), [AlertKind::NeedsYou], "no exit was born, now or later");
+    assert_eq!(bench.decider.next_due(bench.now), None);
+    // The session then ends: nothing was busy.
+    bench.end("t1");
+    assert_eq!(bench.kinds(), [AlertKind::NeedsYou]);
+    // It ends while it still waits: the same.
+    bench.feed("t2", told(1));
+    bench.end("t2");
+    assert_eq!(bench.kinds(), [AlertKind::NeedsYou, AlertKind::NeedsYou]);
+    // A wait the agent reported itself is busy, as before.
+    bench.feed("t3", facts(SessionState::Blocked, 1));
+    bench.end("t3");
+    assert_eq!(bench.kinds().len(), 4);
+    assert_eq!(bench.kinds()[3], AlertKind::Exited);
+}
+
+#[test]
+fn a_session_that_was_working_and_then_waits_by_the_screen_is_still_busy_by_what_was_reported() {
+    let mut bench = everything();
+    bench.feed("t1", facts(SessionState::Working, 1));
+    bench.feed("t1", told(1));
+    bench.feed("t1", quiet(1));
+    bench.pass(GRACE * 3);
+    assert_eq!(bench.kinds(), [AlertKind::NeedsYou], "what was told is not what was reported");
+}
+
+#[test]
+fn what_the_main_computer_remembers_from_a_joined_computer_keeps_the_mark() {
+    let mut bench = everything();
+    bench.decider.was(MEMBER, "t1", told(1));
+    bench.feed_member("t1", SessionNow::Running(quiet(1)));
+    bench.pass(GRACE * 3);
+    assert!(bench.ledger.is_empty(), "{:?}", bench.ledger);
+    bench.decider.was(MEMBER, "t2", facts(SessionState::Blocked, 1));
+    bench.feed_member("t2", SessionNow::Running(quiet(1)));
+    bench.pass(GRACE);
+    assert_eq!(bench.kinds(), [AlertKind::Exited]);
 }
 
 #[test]
@@ -687,11 +856,12 @@ fn the_window_follows_the_setting() {
 #[test]
 fn what_is_no_longer_so_when_the_batch_goes_out_is_left_out() {
     let mut bench = Bench::new(vec![webhook("w", &ALL)]);
+    bench.feed("back", facts(SessionState::Working, 1));
+    bench.feed("back", quiet(2));
+    bench.pass(GRACE);
     bench.feed("seen", facts(SessionState::Done, 1));
     bench.feed("next", facts(SessionState::Done, 1));
     bench.feed("stays", facts(SessionState::Done, 1));
-    bench.feed("back", facts(SessionState::Working, 1));
-    bench.feed("back", quiet(2));
     bench.feed("gone", facts(SessionState::Working, 1));
     bench.end("gone");
     bench.pass(10);
@@ -1019,8 +1189,9 @@ fn a_message_held_for_a_computer_out_of_reach_is_not_due_and_goes_when_it_is_bac
     bench.failing.insert("w".to_string(), DeliveryError::Http5xx);
     bench.feed_member("t1", SessionNow::Running(facts(SessionState::Working, 1)));
     bench.feed_member("t1", SessionNow::Running(quiet(1)));
-    // The batch goes out, fails, and its next try is 5 s on.
-    bench.pass(20);
+    // The exit is born when the grace is over; the batch goes out, fails,
+    // and its next try is 5 s on.
+    bench.pass(GRACE + 20);
     assert_eq!((bench.sent.len(), bench.sent[0].ok), (1, false));
     assert_eq!(bench.decider.next_due(bench.now), Some(bench.now + TimeDelta::seconds(5)));
 
@@ -1068,6 +1239,7 @@ fn an_exit_is_said_once_per_turn_also_when_the_session_then_really_ends() {
     let mut bench = everything();
     bench.feed("t1", facts(SessionState::Working, 3));
     bench.feed("t1", quiet(4));
+    bench.pass(GRACE);
     bench.feed("t1", facts(SessionState::Blocked, 4));
     bench.end("t1");
     assert_eq!(bench.kinds(), [AlertKind::Exited, AlertKind::NeedsYou]);
@@ -1289,6 +1461,7 @@ fn a_wait_that_was_over_before_its_computer_came_back_is_never_born() {
     // Blocked, then silent but alive: the exit of that turn as well.
     bench.decider.was(MEMBER, "t5", facts(SessionState::Blocked, 1));
     bench.feed_member("t5", SessionNow::Running(quiet(2)));
+    bench.pass(GRACE);
     assert_eq!(bench.kinds(), [AlertKind::Exited, AlertKind::Exited]);
 }
 
@@ -1423,7 +1596,7 @@ fn what_waits_in_the_batch_about_a_session_is_withdrawn_when_it_ends_hidden() {
     // Both stop reporting while alive: two exits wait for their batch.
     bench.feed("t1", quiet(1));
     bench.feed("t2", quiet(1));
-    bench.pass(5);
+    bench.pass(GRACE + 5);
     // One ended with the hidden mark, the other as it was.
     bench.decider.forget_session(HOST, "t1");
     bench.end("t2");
@@ -1438,7 +1611,7 @@ fn what_waits_in_the_batch_about_a_session_is_withdrawn_the_moment_it_is_hidden(
     let mut bench = everything();
     bench.feed("t1", facts(SessionState::Working, 1));
     bench.feed("t1", quiet(1));
-    bench.pass(5);
+    bench.pass(GRACE + 5);
     // Hidden, and ended with nobody saying that it ended hidden (its mark
     // was forgotten before anybody looked): nothing all the same.
     bench.feed("t1", hidden(1));
@@ -1450,6 +1623,7 @@ fn what_waits_in_the_batch_about_a_session_is_withdrawn_the_moment_it_is_hidden(
     // gone for good, and the same silence is no second exit.
     bench.feed("t2", facts(SessionState::Working, 1));
     bench.feed("t2", quiet(1));
+    bench.pass(GRACE);
     bench.feed("t2", hidden(1));
     bench.feed("t2", quiet(1));
     bench.pass(60);
@@ -1462,13 +1636,13 @@ fn a_batch_that_was_emptied_does_not_shorten_the_collecting_time_of_the_next_ale
     let mut bench = everything();
     bench.feed("t1", facts(SessionState::Working, 1));
     bench.feed("t1", quiet(1));
-    bench.pass(15);
+    bench.pass(GRACE + 15);
     bench.decider.forget_session(HOST, "t1");
-    // Born 15 s later: collected for 20 s from then, not until the end of
-    // the time of a batch that no longer exists.
+    // Born 15 s after the exit: collected for 20 s from then, not until the
+    // end of the time of a batch that no longer exists.
     bench.feed("t2", facts(SessionState::Done, 1));
     bench.pass(60);
-    assert_eq!(bench.times("w"), [35]);
+    assert_eq!(bench.times("w"), [GRACE + 35]);
     assert_eq!(bench.sent[0].seqs(), [2]);
 }
 
@@ -1480,12 +1654,12 @@ fn a_batch_that_is_tried_again_no_longer_carries_what_was_withdrawn() {
     bench.feed("t2", facts(SessionState::Working, 1));
     bench.feed("t1", quiet(1));
     bench.feed("t2", quiet(1));
-    bench.pass(20);
+    bench.pass(GRACE + 20);
     assert_eq!(bench.sent[0].seqs(), [1, 2], "the first try, which failed");
     // Before the second try one of the two ends hidden.
     bench.decider.forget_session(HOST, "t1");
     bench.pass(5);
-    assert_eq!(bench.times("w"), [20, 25]);
+    assert_eq!(bench.times("w"), [GRACE + 20, GRACE + 25]);
     assert_eq!(bench.sent[1].seqs(), [2]);
 }
 
@@ -1495,8 +1669,8 @@ fn a_message_under_way_whose_alerts_were_all_withdrawn_is_not_given_up_on_the_re
     bench.failing.insert("w".to_string(), DeliveryError::Http5xx);
     bench.feed("t1", facts(SessionState::Working, 1));
     bench.feed("t1", quiet(1));
-    bench.pass(34);
-    assert_eq!(bench.times("w"), [20, 25], "two tries failed");
+    bench.pass(GRACE + 34);
+    assert_eq!(bench.times("w"), [GRACE + 20, GRACE + 25], "two tries failed");
     // The third try is under way when the session ends hidden.
     bench.now += TimeDelta::seconds(1);
     let actions = bench.decider.work(bench.now);
@@ -1505,7 +1679,7 @@ fn a_message_under_way_whose_alerts_were_all_withdrawn_is_not_given_up_on_the_re
     bench.decider.delivered(*send, Err(DeliveryError::Http5xx), bench.now);
     bench.pass(600);
     assert!(bench.notes.is_empty(), "nothing about a message that held nothing any more: {:?}", bench.notes);
-    assert_eq!(bench.times("w"), [20, 25], "and it is not tried again");
+    assert_eq!(bench.times("w"), [GRACE + 20, GRACE + 25], "and it is not tried again");
 }
 
 #[test]
@@ -1515,6 +1689,7 @@ fn what_is_held_back_for_a_computer_out_of_reach_is_withdrawn_too() {
         bench.feed_member(id, SessionNow::Running(facts(SessionState::Working, 1)));
         bench.feed_member(id, SessionNow::Running(quiet(1)));
     }
+    bench.pass(GRACE);
     // Out of reach before the batch goes out: both exits are held back.
     bench.decider.unreachable(MEMBER);
     bench.pass(300);
@@ -1522,7 +1697,7 @@ fn what_is_held_back_for_a_computer_out_of_reach_is_withdrawn_too() {
     // Back: one of the two ended hidden meanwhile.
     bench.decider.forget_session(MEMBER, "t1");
     bench.said(&[("t2", quiet(1))], &[]);
-    assert_eq!(bench.times("w"), [300]);
+    assert_eq!(bench.times("w"), [GRACE + 300]);
     assert_eq!(bench.sent[0].seqs(), [2]);
 }
 
@@ -1544,7 +1719,7 @@ fn what_waits_about_a_joined_computers_session_stays_only_when_that_computer_say
         bench.feed_member(id, SessionNow::Running(facts(SessionState::Working, 1)));
         bench.feed_member(id, SessionNow::Running(quiet(1)));
     }
-    bench.pass(5);
+    bench.pass(GRACE + 5);
     // Its computer lists only one of the three any more. Of the two others
     // it says of one that it ended without the hidden mark, and nothing of
     // the other: that one may have ended hidden.
@@ -1562,11 +1737,12 @@ fn what_waits_about_a_running_session_of_a_computer_that_left_is_not_said() {
     // its computer said so itself.
     bench.feed_member("t1", SessionNow::Running(facts(SessionState::Working, 1)));
     bench.feed_member("t1", SessionNow::Running(quiet(1)));
-    bench.feed_member("t2", SessionNow::Running(facts(SessionState::Working, 1)));
-    bench.feed_member("t2", SessionNow::Ended);
     // And one of this computer fell silent too.
     bench.feed("t1", facts(SessionState::Working, 1));
     bench.feed("t1", quiet(1));
+    bench.pass(GRACE);
+    bench.feed_member("t2", SessionNow::Running(facts(SessionState::Working, 1)));
+    bench.feed_member("t2", SessionNow::Ended);
     bench.pass(5);
     // The joined computer is removed before the batch goes out: nobody can
     // be asked any more whether its running session was hidden meanwhile.
@@ -1574,7 +1750,7 @@ fn what_waits_about_a_running_session_of_a_computer_that_left_is_not_said() {
     bench.pass(60);
     assert_eq!(bench.kinds().len(), 3);
     assert_eq!(bench.sent.len(), 1, "{:?}", bench.sent);
-    assert_eq!(bench.sent[0].seqs(), [2, 3], "the exit it said itself, and this computer's own");
+    assert_eq!(bench.sent[0].seqs(), [2, 3], "this computer's own, and the exit the joined one said itself");
 }
 
 #[test]
@@ -1739,7 +1915,7 @@ fn a_delivery_under_way_is_called_back_when_its_session_ended_hidden() {
     // A batched message under way too: an exit of a session that fell silent.
     bench.feed("t4", facts(SessionState::Working, 1));
     bench.feed("t4", quiet(1));
-    bench.pass(20);
+    bench.pass(GRACE + 20);
     assert_eq!(bench.under_way.len(), 3, "{:?}", bench.under_way);
     let (first, second, parcel) = (bench.under_way_with(1), bench.under_way_with(2), bench.under_way_with(3));
     assert!(bench.recalled.is_empty());
@@ -1788,7 +1964,7 @@ fn a_delivery_under_way_is_called_back_when_its_computer_left() {
     // A message of the batched class about a session of that computer.
     bench.feed_member("t3", SessionNow::Running(facts(SessionState::Working, 1)));
     bench.feed_member("t3", SessionNow::Running(quiet(1)));
-    bench.pass(20);
+    bench.pass(GRACE + 20);
     assert_eq!(bench.under_way.len(), 4, "{:?}", bench.under_way);
     let (first, second, own) = (bench.under_way_with(1), bench.under_way_with(2), bench.under_way_with(3));
 

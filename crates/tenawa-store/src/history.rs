@@ -2,7 +2,10 @@
 //!
 //! A line says when, who, which tool, which session and computer, how it
 //! ended and how long it took. It has no field for sent text, screen text or
-//! secrets, so none can be recorded.
+//! secrets, so none can be recorded. The one thing it keeps of why a call
+//! failed, besides the error code, is a word of the engine's fixed
+//! vocabulary (`kind`), and only when the word has the shape of one
+//! ([`kind_word`]).
 
 use crate::Store;
 use crate::error::Result;
@@ -33,6 +36,26 @@ pub struct HistoryEntry {
     pub error: Option<ErrorCode>,
     /// How long the call took, in milliseconds.
     pub ms: u64,
+    /// The engine's own word for why it refused the call (`data.kind`:
+    /// `blocked`, `not_found`, ...), when the call failed because it did and
+    /// the word has the shape [`kind_word`] allows. A word, never the
+    /// engine's sentence. Left out of the line when there is none, so a line
+    /// without it is the line every earlier version wrote.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+}
+
+/// The longest word of the engine that is kept, in characters.
+pub const MAX_KIND_CHARS: usize = 40;
+
+/// `word` when it has the shape of a word of the engine's fixed vocabulary:
+/// 1 to [`MAX_KIND_CHARS`] characters, lower-case ASCII letters, digits and
+/// underscore only. Anything else is not kept: the history has no room for
+/// text, and a word of another shape could be one.
+pub fn kind_word(word: &str) -> Option<String> {
+    let shaped = (1..=MAX_KIND_CHARS).contains(&word.len())
+        && word.bytes().all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_');
+    shaped.then(|| word.to_string())
 }
 
 /// Which history lines to read.
@@ -131,6 +154,7 @@ mod tests {
             ok: false,
             error: Some(ErrorCode::NeedsAnswer),
             ms: 42,
+            kind: None,
         };
         store.append_history(&entry).unwrap();
         assert_eq!(scratch.store().history(&HistoryQuery::newest(10)).unwrap(), std::slice::from_ref(&entry));
@@ -142,6 +166,117 @@ mod tests {
         assert_eq!(json["caller_kind"], "cli");
         assert_eq!(json["error"], "needs_answer");
         assert_eq!(json["at"], "2026-03-01T10:00:00Z");
+    }
+
+    /// The word of the engine is the one thing of why a call failed that the
+    /// line keeps. It is a field of its own: present when there is a word, and
+    /// absent otherwise, so a line without one is the line of every earlier
+    /// version.
+    #[test]
+    fn a_line_with_a_word_of_the_engine_has_one_field_more_and_one_without_is_as_before() {
+        let scratch = Scratch::new();
+        let store = scratch.store();
+        let mut entry = call("2026-03-01T10:00:00Z", "bot", "say");
+        entry.ok = false;
+        entry.error = Some(ErrorCode::EngineError);
+        entry.kind = Some("status_mismatch".to_string());
+        store.append_history(&entry).unwrap();
+        assert_eq!(store.history(&HistoryQuery::newest(10)).unwrap(), std::slice::from_ref(&entry));
+        let json = serde_json::to_value(&entry).unwrap();
+        let mut fields: Vec<&str> = json.as_object().unwrap().keys().map(String::as_str).collect();
+        fields.sort_unstable();
+        assert_eq!(
+            fields,
+            ["at", "caller", "caller_kind", "error", "host", "kind", "ms", "ok", "session", "tool"]
+        );
+        let plain = serde_json::to_value(call("2026-03-01T10:00:00Z", "bot", "say")).unwrap();
+        assert!(plain.get("kind").is_none(), "no word, no field: {plain}");
+    }
+
+    /// This version rewrites the history file when it prunes it, and a line it keeps comes out
+    /// with its word, as it went in. (An older program that prunes the same file drops the word:
+    /// decision 0114.)
+    #[test]
+    fn a_prune_that_keeps_a_line_keeps_its_word() {
+        let scratch = Scratch::new();
+        let store = scratch.store();
+        let mut old = call("2026-01-01T10:00:00Z", "bot", "say");
+        old.kind = Some("blocked".to_string());
+        let mut recent = call("2026-03-01T10:00:00Z", "bot", "look");
+        recent.ok = false;
+        recent.error = Some(ErrorCode::EngineError);
+        recent.kind = Some("status_mismatch".to_string());
+        store.append_history(&old).unwrap();
+        store.append_history(&recent).unwrap();
+        assert_eq!(store.prune_history(at("2026-03-02T10:00:00Z"), 30).unwrap(), 1);
+        let kept = store.history(&HistoryQuery::newest(10)).unwrap();
+        assert_eq!(kept, [recent]);
+        assert_eq!(kept[0].kind.as_deref(), Some("status_mismatch"));
+        let text = std::fs::read_to_string(scratch.store().data_file(HISTORY_FILE)).unwrap();
+        assert!(text.contains("\"kind\":\"status_mismatch\""), "{text}");
+    }
+
+    /// A line written before the field existed is read as it was, and an
+    /// earlier program, whose entry has no such field, reads a line that has
+    /// it: the line is not refused for knowing more.
+    #[test]
+    fn a_line_without_the_field_is_read_and_an_earlier_shape_reads_a_line_with_it() {
+        let old = r#"{"at":"2026-03-01T10:00:00Z","caller":"bot","caller_kind":"connection","tool":"say","host":null,"session":null,"ok":false,"error":"engine_error","ms":5}"#;
+        let entry: HistoryEntry = serde_json::from_str(old).unwrap();
+        assert_eq!(entry.kind, None);
+        assert_eq!(entry.error, Some(ErrorCode::EngineError));
+
+        // The entry of the version before the field, frozen.
+        #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+        struct EarlierEntry {
+            at: DateTime<Utc>,
+            caller: String,
+            caller_kind: CallerKind,
+            tool: String,
+            #[serde(default)]
+            host: Option<String>,
+            #[serde(default)]
+            session: Option<String>,
+            ok: bool,
+            #[serde(default)]
+            error: Option<ErrorCode>,
+            ms: u64,
+        }
+        let mut newer = entry.clone();
+        newer.kind = Some("blocked".to_string());
+        let line = serde_json::to_string(&newer).unwrap();
+        assert!(line.contains("\"kind\":\"blocked\""));
+        let earlier: EarlierEntry = serde_json::from_str(&line).unwrap();
+        assert_eq!(
+            (earlier.tool.as_str(), earlier.ms, earlier.error),
+            ("say", 5, Some(ErrorCode::EngineError))
+        );
+    }
+
+    /// Only a word of the shape of the engine's fixed vocabulary is kept:
+    /// 1 to 40 lower-case ASCII letters, digits and underscores.
+    #[test]
+    fn only_a_word_of_the_shape_of_the_engines_vocabulary_is_kept() {
+        for good in ["blocked", "not_found", "status_mismatch", "a", "x1_2", &"z".repeat(MAX_KIND_CHARS)] {
+            assert_eq!(kind_word(good).as_deref(), Some(good), "{good}");
+        }
+        let long = "z".repeat(MAX_KIND_CHARS + 1);
+        for bad in [
+            "",
+            "Blocked",
+            "has space",
+            "dash-ed",
+            "dot.ted",
+            "tab\tbed",
+            "line\nbreak",
+            "no/slash",
+            "한글",
+            "naïve",
+            "a b c: the engine said something long",
+            long.as_str(),
+        ] {
+            assert_eq!(kind_word(bad), None, "{bad:?}");
+        }
     }
 
     #[test]

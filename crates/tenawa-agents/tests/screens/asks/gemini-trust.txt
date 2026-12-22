@@ -1,0 +1,13 @@
+ ╭──────────────────────────────────────────────────────────────────────────
+ │                                                                          
+ │ Do you trust the files in this folder?                                   
+ │                                                                          
+ │ Trusting a folder allows Gemini CLI to load its local configurations,    
+ │ including custom commands, hooks, MCP servers, agent skills, and         
+ │ settings.                                                                
+ │                                                                          
+ │ ● 1. Trust folder (example)                                              
+ │   2. Trust parent folder (work)                                          
+ │   3. Don't trust                                                         
+ │                                                                          
+ ╰──────────────────────────────────────────────────────────────────────────

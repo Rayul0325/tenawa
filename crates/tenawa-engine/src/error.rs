@@ -133,8 +133,10 @@ impl EngineError {
             ),
             EngineError::Refused(refusal) if self.is_not_found() => {
                 ToolError::new(ErrorCode::NotFound, refusal.message.clone())
+                    .with_engine_kind(refusal.kind.as_deref())
             }
-            EngineError::Refused(refusal) => ToolError::new(ErrorCode::EngineError, refusal.message.clone()),
+            EngineError::Refused(refusal) => ToolError::new(ErrorCode::EngineError, refusal.message.clone())
+                .with_engine_kind(refusal.kind.as_deref()),
             EngineError::NotLocal { .. } => ToolError::new(ErrorCode::NotFound, self.to_string()),
             EngineError::Excluded { .. } => ToolError::new(ErrorCode::Excluded, self.to_string()),
             EngineError::StreamEnded | EngineError::Protocol(_) => {

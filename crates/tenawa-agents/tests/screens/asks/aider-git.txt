@@ -1,0 +1,2 @@
+──────────────────────────────────────────────────────────────────────────
+No git repo found, create one to track aider's changes (recommended)? (Y)es/(N)o [Yes]:

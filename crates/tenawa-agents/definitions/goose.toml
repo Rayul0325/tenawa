@@ -46,3 +46,31 @@ bypass_args = []
 # No option that would make the program report its status was found in its
 # help, and the one run showed `unknown` (at the consent question).
 status_args = []
+
+# What the first question looks like on the screen. The agent reports no
+# status while it asks (the row stays `unknown`), so tenawa reads the visible
+# screen of a session of this agent that reports nothing, and a screen that
+# matches a table below is a wait of its kind (`blocked`). Pieces are the
+# question's own words, copied from a captured screen (2026-12-17, goose 1.63.0);
+# never a path, a folder name, a version or an account. A status the agent
+# reports always wins.
+#
+# Class: a step prompt that changes its marker when it is answered. The question is
+# drawn with a filled diamond and the choice with a filled dot (`◆  Share
+# ...?`, `● Yes  / ○ No`); an answered step is drawn with the marker changed
+# and stays on the screen above the next step. The pieces carry the marker
+# as captured, so an answered form with another marker does not match. That
+# the answered form has another marker is how this prompt style behaves, and
+# it was NOT captured for goose: no screen after the answer was seen.
+#
+# Evidence that the answered question leaves the tail of the screen: only an
+# assumption, as above. `tail_lines` is added on top at no cost: in the capture
+# (2026-12-17) the question is at 3 and the choice at 2 from the end (the box
+# closes with `└` on the last line), so `tail_lines = 7` leaves room for
+# wrapped lines, and an unanswered form that stayed on the screen with the
+# marker unchanged would stop matching once more than that was printed below.
+
+[[screens]]
+kind = "question"
+all = ["◆ Share anonymous usage data to help improve goose?", "● Yes / ○ No"]
+tail_lines = 7

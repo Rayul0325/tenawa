@@ -1,23 +1,52 @@
 name: first-run
 
-# What a first user does on a computer nobody owns: install tenawa from a local
-# archive, let `tenawa setup` fetch, check and place the engine (there is none
-# on the computer), see the service run, open a shell session, type into it,
-# read its screen, end it, then uninstall and purge.
+# What a first user does on a computer nobody owns: install tenawa (from a
+# local archive made by this checkout, or from the package registry), let
+# `tenawa setup` fetch, check and place the engine (there is none on the
+# computer), see the service run, open a shell session, type into it, read its
+# screen, end it, then uninstall and purge.
+#
+# Three inputs, all choices (no free text):
+#   install  archive (default): build this checkout, pack it and install it with
+#                    dist/install.sh into ~/.local/bin.
+#            npm:    skip the build and the packing; install the published
+#                    package of the version this checkout says (the workspace
+#                    version) from the registry into a scratch folder of the run
+#                    and call the launcher a person would type. The version must
+#                    be in the registry: run it from a branch whose version is
+#                    published, or the install stage says so and is FAIL.
+#   remove   tenawa-first (default): `tenawa uninstall`, then `--purge`.
+#            npm-first (with install = npm only): remove the package first, write
+#                    down what is left (notes that cannot turn the job red),
+#                    install it again, then `tenawa uninstall`, then `--purge`.
+#   agents   none (default).
+#            two (with install = archive only): after the first use, put the
+#                    official packages of Claude Code and of Codex into a scratch
+#                    folder, start each once WITHOUT any login (no key, no model
+#                    call) through a user definition file of another name, write
+#                    down for 60 seconds what the session list says of it and the
+#                    first 20 lines of its screen, and end it. Notes only: that
+#                    step cannot turn the job red.
 #
 # It runs only when someone presses the button, on the computers GitHub hands
 # out for one run and throws away: no computer of anybody's is touched. That is
 # the one place where the real setup and the real engine may run (decision
-# 0090). It has no step that publishes anything and keeps nothing: the results
-# are the log and the step summary of the run. Two tests (xtask/tests/dist.rs)
-# read this file and fail if it gets another trigger than the button, any
-# permission but `contents: read` (also at job level or as a quoted value), a
-# `secrets:` line, one of the listed words of commands that publish (see the
-# tests), a runner label that is not one of the four named below (a key `os`
-# must be written exactly `"os": "<name>"`, in any spelling it is found), a job without `runs-on` or with a time limit
-# above 20 minutes, or a `targets` input that is free text. They do not look
-# for other ways to send something out (a `curl` that posts, an artifact
-# upload): whoever changes this file reads for those.
+# 0090), and where the published package and the two agents may be placed and
+# started (decision 0111). It has no step that publishes anything and keeps
+# nothing: the results are the log and the step summary of the run. Tests
+# (xtask/tests/dist.rs) read this file and fail if it gets another trigger than
+# the button, any permission but `contents: read` (also at job level or as a
+# quoted value), a `secrets:` line, one of the listed words of commands that
+# publish (see the tests), a runner label that is not one of the four named
+# below (a key `os` must be written exactly `"os": "<name>"`, in any spelling it
+# is found), a job without `runs-on` or with a time limit above 20 minutes, a
+# `targets`, `install`, `remove` or `agents` input that is free text or has other
+# options than the listed ones, a word after `npm` that is not `install` or
+# `uninstall`, a package other than tenawa and the two agent packages, or an
+# install or uninstall of the package manager that does not go into a scratch
+# folder of the run (`--prefix "$FR/..."`). They do not look for other ways to
+# send something out (a `curl` that posts, an artifact upload): whoever changes
+# this file reads for those.
 #
 # Every step is written here and nowhere else, on purpose: no script of the
 # repository can start the real setup on somebody's computer by mistake.
@@ -25,6 +54,11 @@ name: first-run
 # Each stage records one line in a table (stages.tsv) that ends in the step
 # summary. Later stages run even when an earlier one failed, where that still
 # means something; the job is red when any stage is FAIL.
+#
+# The word that follows the package manager's name is checked by a test, in
+# every line that is not a comment: so the messages of the stages never use that
+# name as a word, and the inputs are compared with `archive`, never with the
+# name of the package manager in quotes.
 
 on:
   workflow_dispatch:
@@ -42,6 +76,30 @@ on:
           - linux-arm64
           - mac-arm64
           - mac-intel
+      install:
+        description: "How tenawa gets onto the computer. archive = built from this checkout and installed with the install script. The other choice = the package of the registry, of the version this checkout says."
+        required: true
+        type: choice
+        default: archive
+        options:
+          - archive
+          - npm
+      remove:
+        description: "In what order it is taken away (only when installed from the registry). tenawa-first = tenawa uninstall, then the package. The other choice = the package first, then installed again and tenawa uninstall."
+        required: true
+        type: choice
+        default: tenawa-first
+        options:
+          - tenawa-first
+          - npm-first
+      agents:
+        description: "two = also place Claude Code and Codex and start each once without a login (install = archive only, notes only). none = not."
+        required: true
+        type: choice
+        default: none
+        options:
+          - none
+          - two
       advisories:
         description: "Also look up the known problems of the dependencies (one extra job on Linux, printed only)."
         required: false
@@ -90,6 +148,9 @@ jobs:
       TARGET: ${{ matrix.target }}
       COMPUTER: ${{ matrix.name }}
       RUNNER_LABEL: ${{ matrix.os }}
+      INSTALL: ${{ inputs.install }}
+      REMOVE: ${{ inputs.remove }}
+      AGENTS: ${{ inputs.agents }}
       # The C parts (the `ring` package) of the static Linux builds.
       CC_x86_64_unknown_linux_musl: musl-gcc
       CC_aarch64_unknown_linux_musl: musl-gcc
@@ -103,7 +164,14 @@ jobs:
           echo "FR=$FR" >> "$GITHUB_ENV"
           cat > "$FR/lib.sh" <<'LIB'
           # Helpers of this run's stage table. Sourced by every step.
-          TENAWA="$HOME/.local/bin/tenawa"
+          # install = archive: the install script puts the program in ~/.local/bin.
+          # Otherwise: the launcher the package puts in a scratch folder, the file
+          # a person types (it runs under node).
+          if [ "${INSTALL:-archive}" = archive ]; then
+              TENAWA="$HOME/.local/bin/tenawa"
+          else
+              TENAWA="$FR/npm-global/bin/tenawa"
+          fi
           ENGINE_DIR="$HOME/.local/bin"
           case "$(uname -s)" in
               Darwin) AUTOSTART_FILE="$HOME/Library/LaunchAgents/tenawa.service.plist" ;;
@@ -128,6 +196,19 @@ jobs:
           }
           # tenawa, run as a person who has not put its folder on the PATH runs it.
           tw() { env PATH="$(clean_path)" "$TENAWA" "$@"; }
+          # The only lines of this file that install or remove with the package
+          # manager of the computer. Both go into a scratch folder of the run.
+          npm_install_tenawa() {
+              npm install -g --prefix "$FR/npm-global" --registry https://registry.npmjs.org/ --no-audit --no-fund "tenawa@$WS_VERSION"
+          }
+          npm_remove_tenawa() {
+              npm uninstall -g --prefix "$FR/npm-global" tenawa
+          }
+          # The path of the program the registration file names (the first that
+          # ends in /bin/tenawa), or nothing.
+          registered_program() {
+              grep -o '/[^<>" =]*/bin/tenawa' "$AUTOSTART_FILE" 2>/dev/null | head -n 1 || true
+          }
           engine_program() {
               for n in hc herdr-core; do
                   if [ -x "$ENGINE_DIR/$n" ]; then
@@ -213,16 +294,16 @@ jobs:
       - uses: actions/checkout@v4
         if: ${{ !cancelled() }}
       - name: Rust toolchain (pinned in rust-toolchain.toml) and the target
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && inputs.install == 'archive' }}
         run: |
           rustup show
           rustup target add "$TARGET"
       - uses: Swatinem/rust-cache@v2
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && inputs.install == 'archive' }}
         with:
           key: first-run-${{ matrix.target }}
       - name: C compiler for the static Linux build
-        if: ${{ !cancelled() && runner.os == 'Linux' }}
+        if: ${{ !cancelled() && inputs.install == 'archive' && runner.os == 'Linux' }}
         run: |
           sudo apt-get update
           sudo apt-get install -y musl-tools
@@ -232,9 +313,21 @@ jobs:
         timeout-minutes: 2
         run: |
           . "$FR/lib.sh"
-          if ! ws="$(cargo metadata --locked --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "tenawa") | .version')"; then
-              bad versions "could not read the workspace version"
-              exit 1
+          if [ "$INSTALL" = archive ]; then
+              if ! ws="$(cargo metadata --locked --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "tenawa") | .version')"; then
+                  bad versions "could not read the workspace version"
+                  exit 1
+              fi
+          else
+              # No Rust toolchain is set up for this choice: the workspace version is
+              # read from the text of Cargo.toml (the line `version` of the section
+              # `[workspace.package]`). It goes into an install command, so it must
+              # look like a version.
+              ws="$(sed -n '/^\[workspace\.package\]/,/^\[/{s/^version = "\([^"]*\)"$/\1/p;}' Cargo.toml | head -n 1)"
+              if [ "$(printf '%s\n' "$ws" | grep -c .)" != 1 ] || ! printf '%s\n' "$ws" | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' >/dev/null; then
+                  bad versions "could not read the workspace version from Cargo.toml (got '$ws')"
+                  exit 1
+              fi
           fi
           # The tested engine version is read from its constant, without building
           # anything (`cargo run -p xtask -- engine-version` prints the same value
@@ -249,7 +342,7 @@ jobs:
           note versions "tenawa $ws; the engine tenawa is tested with: $engine"
 
       - name: Build for this computer
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && inputs.install == 'archive' }}
         timeout-minutes: 8
         run: |
           . "$FR/lib.sh"
@@ -263,7 +356,7 @@ jobs:
           fi
 
       - name: Pack, install with the install script (default folder), and ask for the version
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && inputs.install == 'archive' }}
         run: |
           . "$FR/lib.sh"
           if [ ! -x "target/$TARGET/release/tenawa" ] || [ -z "${WS_VERSION:-}" ]; then
@@ -288,6 +381,52 @@ jobs:
               exit 1
           fi
           ok install "installed by dist/install.sh into ~/.local/bin; reports '$reported'"
+
+      - name: Install tenawa from the registry into a scratch folder, and ask it for the version
+        if: ${{ !cancelled() && inputs.install != 'archive' }}
+        timeout-minutes: 4
+        run: |
+          . "$FR/lib.sh"
+          skip build "install is not archive: nothing is built, the program is the package of the registry"
+          if [ -z "${WS_VERSION:-}" ]; then
+              skip install "there is no version (an earlier stage failed)"
+              exit 0
+          fi
+          node --version
+          npm --version
+          mkdir -p "$FR/npm-global"
+          rc=0
+          npm_install_tenawa >"$FR/registry-install.out" 2>&1 || rc=$?
+          echo "----- the whole output of the install from the registry (exit code $rc)"
+          cat "$FR/registry-install.out"
+          echo "-----"
+          if [ "$rc" != 0 ]; then
+              missing="$(grep -m 1 -E 'E404|ETARGET|notarget|No matching version' "$FR/registry-install.out" | cut -c1-300 || true)"
+              if [ -n "$missing" ]; then
+                  bad install "tenawa@$WS_VERSION is not in the registry (the registry said: $missing)"
+              else
+                  bad install "the install of tenawa@$WS_VERSION from the registry ended with exit code $rc: $(head -n 3 "$FR/registry-install.out" | tr '\n' ' ' | cut -c1-300)"
+              fi
+              exit 1
+          fi
+          echo "packages that were placed next to the launcher:"
+          ls -1 "$FR/npm-global/lib/node_modules/tenawa/node_modules" 2>&1 || true
+          ls -l "$TENAWA" 2>&1 || true
+          # The launcher runs under node. tenawa is run (by `tw`) with the folder of
+          # the engine and of the install script taken off the PATH: node must still
+          # be found on what is left.
+          if node_at="$(env PATH="$(clean_path)" sh -c 'command -v node' 2>/dev/null)" && [ -n "$node_at" ]; then
+              ok node-on-path "node is found on the PATH that tenawa is run with: $node_at ($(node --version))"
+          else
+              bad node-on-path "node is not found on the PATH that tenawa is run with (the PATH of this step without ~/.local/bin)"
+          fi
+          reported="$(tw --version 2>&1 || true)"
+          echo "tenawa --version: $reported"
+          if [ "$reported" != "tenawa $WS_VERSION" ]; then
+              bad install "the installed launcher reports '$reported', not 'tenawa $WS_VERSION'"
+              exit 1
+          fi
+          ok install "tenawa@$WS_VERSION installed from the registry into $FR/npm-global; the launcher reports '$reported'"
 
       - name: The service manager of this computer
         if: ${{ !cancelled() }}
@@ -654,6 +793,113 @@ jobs:
           fi
           [ "$FAILED" = 0 ]
 
+      - name: Two agents, started once each without a login, looked at for 60 seconds (agents = two)
+        if: ${{ !cancelled() && inputs.agents == 'two' && inputs.install == 'archive' }}
+        # Notes only: nothing of this step may turn the job red, not even its own
+        # time limit. No login, no key, no model call: the two programs are started
+        # signed out and only looked at.
+        continue-on-error: true
+        timeout-minutes: 6
+        run: |
+          set +e
+          . "$FR/lib.sh"
+          used=$(( $(date +%s) - $(cat "$FR/t0" 2>/dev/null || date +%s) ))
+          if [ "$used" -gt 420 ]; then
+              note agents "not run: $used s have passed since the job began (the later stages need the time)"
+              exit 0
+          fi
+          need_tenawa agents || exit 0
+          mkdir -p "$FR/agents" "$FR/agents-work" "$CONFIG_DIR/agents"
+          # The official packages, by name (the names are in the documents of the two
+          # products), into a scratch folder of the run.
+          npm install -g --prefix "$FR/agents" --registry https://registry.npmjs.org/ --no-audit --no-fund @anthropic-ai/claude-code@latest >"$FR/agent-claude-install.out" 2>&1
+          rc_claude=$?
+          npm install -g --prefix "$FR/agents" --registry https://registry.npmjs.org/ --no-audit --no-fund @openai/codex@latest >"$FR/agent-codex-install.out" 2>&1
+          rc_codex=$?
+          echo "install of the Claude Code package: exit code $rc_claude"
+          tail -n 5 "$FR/agent-claude-install.out"
+          echo "install of the Codex package: exit code $rc_codex"
+          tail -n 5 "$FR/agent-codex-install.out"
+          ls -l "$FR/agents/bin" 2>&1
+          node_path="$(command -v node)"
+          # The engine looks for a program only on the PATH it was started with, and
+          # the built-in names cannot be given another meaning: so each agent gets a
+          # user definition of another name whose command is a full path. A program
+          # that is a script for node is started as node (full path) and the script.
+          define() {
+              # $1 name of the definition, $2 name of the program in the folder of the package
+              bin="$FR/agents/bin/$2"
+              if [ ! -e "$bin" ]; then
+                  echo "no program at $bin"
+                  return 1
+              fi
+              if [ "$(head -c 2 "$bin" 2>/dev/null)" = '#!' ]; then
+                  command_list="\"$node_path\", \"$bin\""
+                  form="a script for node, started as node and the script"
+              else
+                  command_list="\"$bin\""
+                  form="a program of its own, started directly"
+              fi
+              {
+                  printf 'name = "%s"\n' "$1"
+                  printf 'programs = ["%s"]\n' "$2"
+                  printf 'interpreters = ["node"]\n'
+                  printf 'command = [%s]\n' "$command_list"
+              } >"$CONFIG_DIR/agents/$1.toml"
+              echo "definition $1: $form"
+              cat "$CONFIG_DIR/agents/$1.toml"
+          }
+          define fr-claude claude
+          has_claude=$?
+          define fr-codex codex
+          has_codex=$?
+          echo "===== the definitions the service reads"
+          tw agents --json 2>&1 | jq -c '{user: [.agents[]? | select(.source == "user") | {name, command}], rejected: .rejected}' 2>&1 | cut -c1-600
+          for pair in "fr-claude $has_claude" "fr-codex $has_codex"; do
+              set -- $pair
+              if [ "$2" = 0 ]; then
+                  tw start_session --folder "$FR/agents-work" --agent "$1" --name "$1" >"$FR/start-$1.json" 2>&1
+                  started_rc=$?
+                  echo "start_session $1: exit code $started_rc"
+                  head -c 400 "$FR/start-$1.json"
+                  echo
+              fi
+          done
+          rows_claude=""
+          rows_codex=""
+          t=0
+          while [ "$t" -lt 60 ]; do
+              sleep 10
+              t=$((t + 10))
+              tw ls --json >"$FR/agent-ls.json" 2>/dev/null
+              for n in fr-claude fr-codex; do
+                  row="$(jq -c --arg n "$n" '[.[] | select(.name == $n)][0] | if . == null then "no row" else {program, agent, state, wait_kind} end' "$FR/agent-ls.json" 2>/dev/null)"
+                  [ -n "$row" ] || row="unreadable"
+                  case "$n" in
+                      fr-claude) rows_claude="$rows_claude t=$t $row;" ;;
+                      *) rows_codex="$rows_codex t=$t $row;" ;;
+                  esac
+              done
+          done
+          for n in fr-claude fr-codex; do
+              echo "===== the first 20 lines of the screen of $n, after 60 seconds"
+              tw look --id "$n" >"$FR/agent-look-$n.json" 2>&1
+              jq -r '.screen // empty' "$FR/agent-look-$n.json" 2>/dev/null | head -n 20 | tee "$FR/agent-screen-$n.txt"
+              echo "====="
+          done
+          for n in fr-claude fr-codex; do
+              tw end_session --id "$n" >/dev/null 2>&1
+              ended_rc=$?
+              echo "end_session $n: exit code $ended_rc"
+          done
+          rm -f "$CONFIG_DIR/agents/fr-claude.toml" "$CONFIG_DIR/agents/fr-codex.toml"
+          screen_claude="$(grep -v '^[[:space:]]*$' "$FR/agent-screen-fr-claude.txt" 2>/dev/null | head -n 20 | paste -sd'/' - | cut -c1-900)"
+          screen_codex="$(grep -v '^[[:space:]]*$' "$FR/agent-screen-fr-codex.txt" 2>/dev/null | head -n 20 | paste -sd'/' - | cut -c1-900)"
+          version_claude="$("$FR/agents/bin/claude" --version 2>&1 | head -n 1 | cut -c1-80)"
+          note agent-claude "package install exit code $rc_claude, version '${version_claude:-none}'; session rows (program, agent, state, wait_kind):$rows_claude screen (non-empty lines of the first 20, joined by /): ${screen_claude:-none}"
+          note agent-codex "package install exit code $rc_codex; session rows (program, agent, state, wait_kind):$rows_codex screen (non-empty lines of the first 20, joined by /): ${screen_codex:-none}"
+          exit 0
+
       - name: What the service manager has of the service, before the uninstall removes it
         if: ${{ !cancelled() }}
         timeout-minutes: 1
@@ -683,7 +929,66 @@ jobs:
               journalctl --user -u tenawa.service --no-pager -n 60 2>&1
           fi
           note service-snapshot "printed before the uninstall: the registration file, the manager's view of the service and the service log (see this step)"
+          if [ "$INSTALL" != archive ]; then
+              program="$(registered_program)"
+              case "$program" in
+                  '') inside="not known: no path ending in /bin/tenawa in the registration file" ;;
+                  *node_modules*) inside="yes" ;;
+                  *) inside="no" ;;
+              esac
+              note registration-program "the program path in the registration file: ${program:-none}; inside node_modules: $inside"
+          fi
           exit 0
+
+      - name: Remove the package first, write down what is left, install it again (remove is the other choice)
+        if: ${{ !cancelled() && inputs.install != 'archive' && inputs.remove == 'npm-first' }}
+        timeout-minutes: 4
+        run: |
+          . "$FR/lib.sh"
+          need_tenawa npm-first-removed || exit 0
+          uid="$(id -u)"
+          program_before="$(registered_program)"
+          rc=0
+          npm_remove_tenawa >"$FR/registry-remove-first.out" 2>&1 || rc=$?
+          echo "----- the whole output of the removal of the package (exit code $rc)"
+          cat "$FR/registry-remove-first.out"
+          echo "-----"
+          launcher=no
+          if [ -e "$TENAWA" ]; then launcher=yes; fi
+          folder=no
+          if [ -e "$FR/npm-global/lib/node_modules/tenawa" ]; then folder=yes; fi
+          note npm-first-removed "the removal of the package ended with exit code $rc; the launcher is still there: $launcher; the package folder is still there: $folder"
+          registration=no
+          if [ -e "$AUTOSTART_FILE" ]; then registration=yes; fi
+          named=no
+          if [ -n "$program_before" ] && [ -e "$program_before" ]; then named=yes; fi
+          if [ "$RUNNER_OS" = macOS ]; then
+              manager="$(launchctl print "gui/$uid/tenawa.service" 2>&1 || true)"
+              echo "--- launchctl print gui/$uid/tenawa.service (head)"
+              printf '%s\n' "$manager" | head -n 40
+              says="$(printf '%s\n' "$manager" | grep -E '^[[:space:]]*(state|pid|last exit code|program) = ' | tr -s ' ' | paste -sd';' - | cut -c1-300 || true)"
+          else
+              systemctl --user show tenawa.service --no-pager --property=ActiveState,SubState,MainPID,ExecMainStatus,ExecStart 2>&1 || true
+              says="$(systemctl --user show tenawa.service --no-pager --property=ActiveState,SubState,MainPID 2>&1 | paste -sd';' - | cut -c1-300 || true) is-enabled: $(systemctl --user is-enabled tenawa.service 2>&1 | head -n 1 || true)"
+          fi
+          echo "--- the registration file"
+          cat "$AUTOSTART_FILE" 2>&1 || true
+          echo "--- processes of tenawa and the engine"
+          ps -eo pid,etime,args 2>/dev/null | grep -E 'tenawa|herdr|[ /]hc ' | grep -v grep || true
+          note npm-first-left "after the removal: registration file there: $registration; the program it names: ${program_before:-none found} (still there: $named); the service manager says: ${says:-nothing}"
+          rc=0
+          npm_install_tenawa >"$FR/registry-install-again.out" 2>&1 || rc=$?
+          echo "----- the whole output of the second install (exit code $rc)"
+          cat "$FR/registry-install-again.out"
+          echo "-----"
+          reported="$(tw --version 2>&1 || true)"
+          echo "tenawa --version: $reported"
+          if [ "$rc" = 0 ] && [ "$reported" = "tenawa $WS_VERSION" ]; then
+              ok npm-first-reinstall "installed again from the registry; the launcher reports '$reported'"
+          else
+              bad npm-first-reinstall "second install: exit code $rc; the launcher reports '$reported', expected 'tenawa $WS_VERSION'"
+          fi
+          [ "$FAILED" = 0 ]
 
       - name: Uninstall
         if: ${{ !cancelled() }}
@@ -781,8 +1086,36 @@ jobs:
           else
               bad engine-kept "the engine is gone from $ENGINE_DIR"
           fi
-          if [ -e "$TENAWA" ]; then
+          if [ "$INSTALL" = archive ] && [ -e "$TENAWA" ]; then
               note tenawa-file "the program file the install script put in place is still there (uninstall does not remove it; its undo line is rm)"
+          fi
+          [ "$FAILED" = 0 ]
+
+      - name: Remove the package and see that nothing of the registration is left
+        if: ${{ !cancelled() && inputs.install != 'archive' }}
+        timeout-minutes: 2
+        run: |
+          . "$FR/lib.sh"
+          rc=0
+          npm_remove_tenawa >"$FR/registry-remove.out" 2>&1 || rc=$?
+          echo "----- the whole output of the removal of the package (exit code $rc)"
+          cat "$FR/registry-remove.out"
+          echo "-----"
+          left=""
+          if [ "$rc" != 0 ]; then left="$left removal-exit-$rc"; fi
+          if [ -e "$TENAWA" ]; then left="$left launcher"; fi
+          if [ -e "$FR/npm-global/lib/node_modules/tenawa" ]; then left="$left package-folder"; fi
+          if [ -e "$AUTOSTART_FILE" ]; then left="$left registration-file"; fi
+          if [ "$RUNNER_OS" = macOS ]; then
+              if launchctl print "gui/$(id -u)/tenawa.service" >/dev/null 2>&1; then left="$left launchd-lists-it"; fi
+          else
+              if systemctl --user is-enabled tenawa.service >/dev/null 2>&1; then left="$left enabled"; fi
+              if systemctl --user is-active --quiet tenawa.service >/dev/null 2>&1; then left="$left active"; fi
+          fi
+          if [ -z "$left" ]; then
+              ok npm-removed "the package is removed, the launcher and the package folder are gone, and no registration file is left and the service manager does not list the service"
+          else
+              bad npm-removed "left after the removal of the package:$left"
           fi
           [ "$FAILED" = 0 ]
 
@@ -798,7 +1131,14 @@ jobs:
           . "$FR/lib.sh"
           # A step that ended by its own time limit (or crashed) leaves no row: the
           # stages that are always expected and have none are failures, listed here.
-          for expected in no-engine-before computer versions build install service-manager setup engine-placed first-look engine-untouched doctor-ok session-opened session-listed screen-42 session-ended uninstall autostart-gone purge folders-gone engine-kept; do
+          expected_stages="no-engine-before computer versions build install service-manager setup engine-placed first-look engine-untouched doctor-ok session-opened session-listed screen-42 session-ended uninstall autostart-gone purge folders-gone engine-kept"
+          # What only the registry choice has: the PATH that finds node, the removal
+          # of the package, and (the other order) the second install.
+          if [ "${INSTALL:-archive}" != archive ]; then
+              expected_stages="$expected_stages node-on-path npm-removed"
+              if [ "${REMOVE:-tenawa-first}" = npm-first ]; then expected_stages="$expected_stages npm-first-reinstall"; fi
+          fi
+          for expected in $expected_stages; do
               if ! cut -f1 "$FR/stages.tsv" | grep -x "$expected" >/dev/null; then
                   record "$expected" FAIL "no row: the step ended before it recorded this stage (its time limit, or a crash) or an earlier stage stopped it"
               fi

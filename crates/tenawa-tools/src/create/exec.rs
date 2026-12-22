@@ -77,7 +77,8 @@ pub(crate) async fn ran(
         _ => Err(ToolError::new(
             ErrorCode::EngineError,
             format!("The engine's answer about running `{program}` could not be read."),
-        )),
+        )
+        .with_engine_kind(Some(super::words::ENGINE_ANSWER_UNREADABLE))),
     }
 }
 
@@ -180,6 +181,7 @@ mod tests {
         engine.answer_next("machine.exec", json!({"code": 0, "stdout": "!!", "stderr": ""}));
         let error = ran(&engine, &["git", "x"], Path::new("/w"), Duration::from_secs(10)).await.unwrap_err();
         assert_eq!(error.code, ErrorCode::EngineError);
+        assert_eq!(error.engine_kind(), Some("engine_answer_unreadable"));
 
         // What the engine refuses is passed on in its words.
         let error = ran(&engine, &["git", "x"], Path::new("/w"), Duration::from_secs(10)).await.unwrap_err();

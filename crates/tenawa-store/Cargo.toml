@@ -20,7 +20,7 @@ chrono = { version = "0.4.45", default-features = false, features = ["std", "clo
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 sha2 = "0.11.1"
-tenawa-core = { version = "0.1.0", path = "../tenawa-core" }
+tenawa-core = { version = "0.2.0", path = "../tenawa-core" }
 thiserror = "2.0.21"
 toml = "1.2.1"
 
@@ -28,7 +28,7 @@ toml = "1.2.1"
 # and making them with a descriptor of their own (decision 0101), and the system's random
 # generator. The version tenawa-engine uses, so nothing new enters Cargo.lock but this edge.
 [target.'cfg(windows)'.dependencies]
-tenawa-win = { version = "0.1.0", path = "../tenawa-win" }
+tenawa-win = { version = "0.2.0", path = "../tenawa-win" }
 windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Security_Cryptography", "Win32_Storage_FileSystem", "Win32_System_Threading"] }
 
 # The tests that run a child at the medium integrity level (`tests/windows_medium.rs`) use the rig of

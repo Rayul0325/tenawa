@@ -407,6 +407,17 @@ pub struct WireFacts {
     pub turn: u64,
     pub standing: WireStanding,
     pub muted: bool,
+    /// The `blocked` was told by the session's screen, not reported by the
+    /// agent: such a wait is no proof that the session was busy. Left out
+    /// of the message when not set, so that a computer that does not set it
+    /// says what every version said; an older computer reads the message
+    /// without it and drops it (it knows no such field).
+    #[serde(default, skip_serializing_if = "is_unset")]
+    pub told_by_screen: bool,
+}
+
+fn is_unset(flag: &bool) -> bool {
+    !*flag
 }
 
 impl From<&SessionFacts> for WireFacts {
@@ -425,6 +436,7 @@ impl From<&SessionFacts> for WireFacts {
                 Standing::Watched => WireStanding::Watched,
             },
             muted: facts.muted,
+            told_by_screen: facts.told_by_screen,
         }
     }
 }
@@ -445,6 +457,7 @@ impl From<WireFacts> for SessionFacts {
                 WireStanding::Watched => Standing::Watched,
             },
             muted: facts.muted,
+            told_by_screen: facts.told_by_screen,
         }
     }
 }
@@ -696,6 +709,29 @@ mod tests {
             pub order: Order,
         }
 
+        /// What the earlier main computer reads of one session in a picture
+        /// (the version of the facts before a wait could be told by the
+        /// screen): every field it knows, and nothing that is not there.
+        #[derive(Debug, PartialEq, Deserialize)]
+        pub struct Facts {
+            pub name: Option<String>,
+            pub title: String,
+            pub state: SessionState,
+            pub wait_kind: Option<WaitKind>,
+            pub msg: String,
+            pub turn: u64,
+            pub standing: WireStanding,
+            pub muted: bool,
+        }
+
+        #[derive(Debug, PartialEq, Deserialize)]
+        pub struct Session {
+            pub id: String,
+            pub facts: Facts,
+            #[serde(default)]
+            pub was: Option<Facts>,
+        }
+
         /// What the earlier joined computer reads of the main computer.
         #[derive(Debug, PartialEq, Deserialize)]
         #[serde(tag = "kind", rename_all = "snake_case")]
@@ -704,6 +740,56 @@ mod tests {
             Orders { orders: Vec<Envelope>, main_host: String, hosts: Vec<String> },
             Done,
         }
+    }
+
+    /// A wait that only the screen told is said with one more field, left
+    /// out when it is not set: the message of every other session is the
+    /// message of every earlier version, byte for byte, and an earlier main
+    /// computer reads the one that says more and drops what it does not know.
+    #[test]
+    fn a_wait_told_by_the_screen_is_one_optional_field_that_an_earlier_reader_drops() {
+        let facts = |told: bool| SessionFacts {
+            name: Some("api".to_string()),
+            title: "codex".to_string(),
+            state: SessionState::Blocked,
+            wait_kind: Some(WaitKind::Permission),
+            msg: String::new(),
+            turn: 3,
+            standing: Standing::Watched,
+            muted: false,
+            told_by_screen: told,
+        };
+        let frozen = json!({
+            "name": "api", "title": "codex", "state": "blocked", "wait_kind": "permission",
+            "msg": "", "turn": 3, "standing": "watched", "muted": false
+        });
+        // Not set: the message is the earlier one, byte for byte.
+        let plain = serde_json::to_value(WireFacts::from(&facts(false))).unwrap();
+        assert_eq!(plain, frozen);
+        // Set: one field more, which the earlier reader reads past.
+        let told = serde_json::to_value(WireFacts::from(&facts(true))).unwrap();
+        let mut more = frozen.clone();
+        more["told_by_screen"] = json!(true);
+        assert_eq!(told, more);
+        let before: earlier::Facts = serde_json::from_value(told.clone()).unwrap();
+        assert_eq!(before, serde_json::from_value::<earlier::Facts>(frozen.clone()).unwrap());
+        assert_eq!((before.state, before.wait_kind), (SessionState::Blocked, Some(WaitKind::Permission)));
+        // Inside a picture, as it travels.
+        let picture = Up::Picture {
+            sessions: vec![WireSession { id: "t1".into(), facts: WireFacts::from(&facts(true)), was: None }],
+            ended: vec![],
+            ended_shown: vec![],
+        };
+        let said = serde_json::to_value(&picture).unwrap();
+        let sessions: Vec<earlier::Session> = serde_json::from_value(said["sessions"].clone()).unwrap();
+        assert_eq!(sessions[0].id, "t1");
+        assert_eq!(serde_json::from_value::<Up>(said).unwrap(), picture);
+        // An earlier joined computer says it without: it is not told by the screen.
+        let from_before: WireFacts = serde_json::from_value(frozen).unwrap();
+        assert!(!from_before.told_by_screen);
+        assert!(!SessionFacts::from(from_before).told_by_screen);
+        // And the mark is the same on both ends of the line.
+        assert!(SessionFacts::from(serde_json::from_value::<WireFacts>(told).unwrap()).told_by_screen);
     }
 
     #[test]

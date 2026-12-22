@@ -118,7 +118,13 @@ impl fmt::Display for ErrorCode {
 }
 
 /// A failed tool call: `{error: <code>, message: <one sentence>, ...extra}`.
-#[derive(Debug, Clone, PartialEq)]
+///
+/// It also carries, for tenawa's own bookkeeping and never for a caller, the
+/// engine's stable word for the refusal that caused it ([`ToolError::engine_kind`]).
+/// That word is no part of the error's value: it is left out of
+/// [`ToolError::to_json`], out of `extra`, and out of equality (two errors
+/// that say the same to a caller are equal, whatever the engine said).
+#[derive(Debug, Clone)]
 pub struct ToolError {
     pub code: ErrorCode,
     /// One sentence for the caller. Never contains secrets or screen text.
@@ -126,11 +132,38 @@ pub struct ToolError {
     /// Extra fields some codes carry (`candidates`, `retry_after_s`, `screen`,
     /// `screen_token`, ...). Never uses the keys `error` or `message`.
     pub extra: Map<String, Value>,
+    /// The engine's own word for the refusal (`data.kind`), as it said it and
+    /// not yet checked. Not serialized: see [`ToolError::engine_kind`].
+    engine_kind: Option<String>,
+}
+
+impl PartialEq for ToolError {
+    fn eq(&self, other: &ToolError) -> bool {
+        self.code == other.code && self.message == other.message && self.extra == other.extra
+    }
 }
 
 impl ToolError {
     pub fn new(code: ErrorCode, message: impl Into<String>) -> Self {
-        ToolError { code, message: message.into(), extra: Map::new() }
+        ToolError { code, message: message.into(), extra: Map::new(), engine_kind: None }
+    }
+
+    /// Keep the engine's word for the refusal that caused this error. The
+    /// word is only carried here, as tenawa's own note: it is never sent to a
+    /// caller (not in [`ToolError::to_json`], not in `extra`) and is not
+    /// read back by [`ToolError::from_json`]. Its use is to be written down
+    /// in the call history after a shape check (see `tenawa-store`).
+    #[must_use]
+    pub fn with_engine_kind(mut self, word: Option<&str>) -> Self {
+        self.engine_kind = word.map(str::to_string);
+        self
+    }
+
+    /// The engine's word for the refusal that caused this error, if the error
+    /// came from one and the engine gave a word. Unchecked text from outside
+    /// tenawa: whoever stores it has to check its shape first.
+    pub fn engine_kind(&self) -> Option<&str> {
+        self.engine_kind.as_deref()
     }
 
     /// The failure of an operation that cannot work on Windows yet: the code
@@ -170,7 +203,7 @@ impl ToolError {
             .filter(|(key, _)| key.as_str() != "error" && key.as_str() != "message")
             .map(|(key, value)| (key.clone(), value.clone()))
             .collect();
-        Some(ToolError { code, message, extra })
+        Some(ToolError { code, message, extra, engine_kind: None })
     }
 }
 
@@ -189,6 +222,38 @@ pub type ToolResult<T = Value> = Result<T, ToolError>;
 mod tests {
     use super::*;
     use std::collections::HashSet;
+
+    /// The engine's word is tenawa's own note: no caller is sent it, it is not
+    /// in `extra`, it is not read back from a wire object, and it is no part
+    /// of what makes two errors equal.
+    #[test]
+    fn the_engine_word_is_carried_and_never_sent() {
+        let error = ToolError::new(ErrorCode::EngineError, "the engine said no")
+            .with_engine_kind(Some("status_mismatch"));
+        assert_eq!(error.engine_kind(), Some("status_mismatch"));
+        let json = error.to_json();
+        assert_eq!(json, serde_json::json!({"error": "engine_error", "message": "the engine said no"}));
+        assert!(!json.to_string().contains("status_mismatch"));
+        assert!(error.extra.is_empty());
+        let back = ToolError::from_json(&json).unwrap();
+        assert_eq!(back.engine_kind(), None);
+        assert_eq!(back, error, "the word takes no part in equality");
+        assert_eq!(error.clone().with_engine_kind(None).engine_kind(), None);
+    }
+
+    /// An error object that comes back as JSON (from a joined computer, say) is read as what it
+    /// says to a caller: whatever it carries under `kind`, or any other key, is not the engine's
+    /// word, which only the conversion of an engine refusal on this computer sets.
+    #[test]
+    fn an_error_read_back_from_json_has_no_word_of_the_engine_whatever_it_carries() {
+        for key in ["kind", "engine_kind", "data"] {
+            let mut wire = serde_json::json!({"error": "engine_error", "message": "the engine said no"});
+            wire[key] = serde_json::json!("blocked");
+            let back = ToolError::from_json(&wire).unwrap();
+            assert_eq!(back.engine_kind(), None, "{key}");
+            assert_eq!(back.code, ErrorCode::EngineError);
+        }
+    }
 
     #[test]
     fn there_are_exactly_27_distinct_codes() {

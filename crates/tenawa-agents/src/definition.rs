@@ -2,12 +2,27 @@
 
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+use tenawa_session::WaitKind;
 
 /// The text in `prompt_args` that is replaced by the prompt.
 pub const PROMPT_PLACEHOLDER: &str = "{prompt}";
 
 /// The longest allowed definition name, in characters.
 pub const MAX_NAME_LEN: usize = 32;
+
+/// How many `[[screens]]` tables one definition may hold.
+pub const MAX_SCREENS: usize = 8;
+/// How many text pieces one `[[screens]]` table may hold in each of its two
+/// lists (`all` and `last_line`).
+pub const MAX_SCREEN_PIECES: usize = 8;
+/// The shortest and the longest text piece, in characters (whitespace
+/// runs counted as one space, as pieces are compared).
+pub const MIN_PIECE_CHARS: usize = 3;
+pub const MAX_PIECE_CHARS: usize = 120;
+/// The most `tail_lines` a `[[screens]]` table may name: the number of
+/// non-empty lines at the end of the screen in which its pieces of `all`
+/// must occur. The least is 1.
+pub const MAX_TAIL_LINES: usize = 60;
 
 /// The description of one agent program. Read from a TOML file (see the crate
 /// documentation for the format) and checked before it is handed out, so a
@@ -44,6 +59,108 @@ pub struct AgentDefinition {
     pub history: Option<History>,
     /// How the account limits are read.
     pub limits: Option<LimitsMethod>,
+    /// What the agent's first questions look like on the screen, for an
+    /// agent that does not report them (see [`ScreenPattern`]). Empty for
+    /// most agents: the screen of a session is read only for a definition
+    /// that lists patterns.
+    pub screens: Vec<ScreenPattern>,
+}
+
+/// A question an agent puts on its screen before it reports any status
+/// (a folder to trust, a login, a consent), told by its own words.
+///
+/// The question is on the screen when **every** piece of `all` occurs in the
+/// visible screen text **and** every piece of `last_line` occurs in the last
+/// non-empty line of it (what a person typed after the prompt on that line
+/// does not matter). Pieces are literal text, no pattern language: the
+/// question's own words and its option line, never a path, a name or a
+/// version. Runs of whitespace (a line break included) count as one space on
+/// both sides, so a question that wraps at a word is still the question.
+///
+/// Both lists exist because a question stays on a screen after it is answered
+/// in two different ways. A program that redraws its whole screen when it is
+/// answered (a trust box, a menu) puts the question's own words in `all` and
+/// must also name the line that carries the active choice, since that line
+/// is what changes. A program that prints a prompt and reads one line of
+/// answer leaves the prompt behind as scrollback, so the prompt's own text
+/// goes in `last_line`: once the program prints anything below it the prompt
+/// is no longer the last line. At least one of the two lists is not empty.
+///
+/// A third way exists, seen with a real program (2026-12-21, Gemini CLI): a
+/// program that is answered by restarting itself does not clear the screen but
+/// draws its next screen below the old one, so the answered question stays on
+/// the visible screen, unchanged, above new content. Neither list can tell
+/// that. `tail_lines` can: a question is asked of the program at the end of
+/// the screen, so when it is given, every piece of `all` must occur within the
+/// last `tail_lines` non-empty lines of the screen, and the old question that
+/// has scrolled further up is no longer read. (A `tail_lines` is a number of
+/// non-empty lines of the screen as it is wrapped, so a narrow terminal that
+/// wraps the question's lines pushes it further from the end: the question is
+/// then missed and the session stays `unknown`, the safe side.)
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScreenPattern {
+    /// Why the session waits: `permission` (a folder to trust), `auth` (a
+    /// login or a key), or `question` (a consent, or any other question).
+    pub kind: WaitKind,
+    /// The text pieces that must occur anywhere on the screen, each already
+    /// in the form they are compared in.
+    pub all: Vec<String>,
+    /// The text pieces that must occur in the last non-empty line of the
+    /// screen, in the same form.
+    pub last_line: Vec<String>,
+    /// When given (1 to [`MAX_TAIL_LINES`]), the pieces of `all` must occur
+    /// within the last that many non-empty lines of the screen; `None` says
+    /// that the whole visible screen counts. Only a pattern with `all` has
+    /// one.
+    pub tail_lines: Option<usize>,
+}
+
+/// `text` with every run of whitespace turned into one space and the ends
+/// trimmed: the form pieces and screens are compared in.
+fn squeezed(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+impl ScreenPattern {
+    /// Whether every piece of `all` occurs in the screen, or in its last
+    /// `tail_lines` lines when that is given, and every piece of `last_line`
+    /// occurs in the last line. `lines` are the squeezed non-empty lines of
+    /// one screen (see [`squeezed_lines`]); `whole` is the same lines joined
+    /// by one space, the form a piece is compared in.
+    fn matches_squeezed(&self, lines: &[String], whole: &str) -> bool {
+        if self.all.is_empty() && self.last_line.is_empty() {
+            return false;
+        }
+        let last_line = lines.last().map_or("", String::as_str);
+        let tail;
+        let searched = match self.tail_lines {
+            Some(count) if count < lines.len() => {
+                tail = lines[lines.len() - count..].join(" ");
+                tail.as_str()
+            }
+            _ => whole,
+        };
+        self.all.iter().all(|piece| searched.contains(piece.as_str()))
+            && self.last_line.iter().all(|piece| last_line.contains(piece.as_str()))
+    }
+}
+
+/// The lines of `screen` that hold anything but whitespace, each with its
+/// whitespace squeezed (so trailing spaces are gone).
+fn squeezed_lines(screen: &str) -> Vec<String> {
+    screen.lines().map(squeezed).filter(|line| !line.is_empty()).collect()
+}
+
+/// The kind of the first pattern of `patterns` that `screen` matches, if any.
+///
+/// A pure function of the two: nothing is read, kept or logged.
+pub fn screen_question(patterns: &[ScreenPattern], screen: &str) -> Option<WaitKind> {
+    if patterns.is_empty() {
+        return None;
+    }
+    let lines = squeezed_lines(screen);
+    let whole = lines.join(" ");
+    patterns.iter().find(|pattern| pattern.matches_squeezed(&lines, &whole)).map(|pattern| pattern.kind)
 }
 
 /// Which prompts a definition with prompt arguments puts on the command line.
@@ -186,6 +303,21 @@ struct RawDefinition {
     status_args: Vec<String>,
     history: Option<History>,
     limits: Option<LimitsMethod>,
+    #[serde(default)]
+    screens: Vec<RawScreen>,
+}
+
+/// One `[[screens]]` table as written.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawScreen {
+    kind: String,
+    #[serde(default)]
+    all: Vec<String>,
+    #[serde(default)]
+    last_line: Vec<String>,
+    /// Read as a signed number so that a value out of range is named by its key.
+    tail_lines: Option<i64>,
 }
 
 /// A failure to read the text, by kind and position only. The parser's
@@ -280,6 +412,8 @@ impl AgentDefinition {
             return Err(invalid("history.path", "must be an absolute path or start with `~/`"));
         }
 
+        let screens = screen_patterns(&raw.screens)?;
+
         Ok(AgentDefinition {
             name: raw.name,
             programs: raw.programs,
@@ -292,7 +426,14 @@ impl AgentDefinition {
             status_args: raw.status_args,
             history: raw.history,
             limits: raw.limits,
+            screens,
         })
+    }
+
+    /// What the visible `screen` of a session of this agent asks, when it
+    /// shows one of this definition's first questions ([`screen_question`]).
+    pub fn screen_question(&self, screen: &str) -> Option<WaitKind> {
+        screen_question(&self.screens, screen)
     }
 
     /// The folder holding this agent's conversation logs, with `~` replaced
@@ -310,6 +451,84 @@ impl AgentDefinition {
     pub fn history_format(&self) -> Option<HistoryFormat> {
         self.history.as_ref().map(|history| history.format)
     }
+}
+
+/// The `[[screens]]` tables, checked: at most [`MAX_SCREENS`] of them, a
+/// `kind` of the three words, and in `all` and `last_line` together at least
+/// one piece (each list at most [`MAX_SCREEN_PIECES`]) of [`MIN_PIECE_CHARS`]
+/// to [`MAX_PIECE_CHARS`] characters each, and a `tail_lines` that is absent or
+/// from 1 to [`MAX_TAIL_LINES`].
+fn screen_patterns(raw: &[RawScreen]) -> Result<Vec<ScreenPattern>, DefinitionError> {
+    if raw.len() > MAX_SCREENS {
+        return Err(invalid(
+            "screens",
+            format!("holds {} tables; at most {MAX_SCREENS} are allowed", raw.len()),
+        ));
+    }
+    let mut patterns = Vec::with_capacity(raw.len());
+    for table in raw {
+        let Some(kind) = WaitKind::parse(&table.kind) else {
+            let shown: String = table.kind.chars().take(40).collect();
+            return Err(invalid(
+                "screens.kind",
+                format!("must be `permission`, `auth` or `question` (found `{shown}`)"),
+            ));
+        };
+        if table.all.is_empty() && table.last_line.is_empty() {
+            return Err(invalid("screens.all", "a table needs `all` or `last_line` to hold a text piece"));
+        }
+        let all = screen_pieces("screens.all", &table.all)?;
+        let last_line = screen_pieces("screens.last_line", &table.last_line)?;
+        let tail_lines = tail_lines(table)?;
+        patterns.push(ScreenPattern { kind, all, last_line, tail_lines });
+    }
+    Ok(patterns)
+}
+
+/// The `tail_lines` of a `[[screens]]` table: absent, or a whole number from 1
+/// to [`MAX_TAIL_LINES`] in a table that has pieces in `all` (it narrows where
+/// they may occur, and alone it would be read and do nothing).
+fn tail_lines(table: &RawScreen) -> Result<Option<usize>, DefinitionError> {
+    let Some(count) = table.tail_lines else { return Ok(None) };
+    match usize::try_from(count) {
+        Ok(count) if (1..=MAX_TAIL_LINES).contains(&count) => {
+            if table.all.is_empty() {
+                return Err(invalid(
+                    "screens.tail_lines",
+                    "is read only with `all`: it says in which last lines its pieces must occur",
+                ));
+            }
+            Ok(Some(count))
+        }
+        _ => Err(invalid("screens.tail_lines", format!("must be a whole number from 1 to {MAX_TAIL_LINES}"))),
+    }
+}
+
+/// One list of pieces of a `[[screens]]` table: at most [`MAX_SCREEN_PIECES`],
+/// each of [`MIN_PIECE_CHARS`] to [`MAX_PIECE_CHARS`] characters once its
+/// whitespace is squeezed.
+fn screen_pieces(key: &'static str, raw: &[String]) -> Result<Vec<String>, DefinitionError> {
+    if raw.len() > MAX_SCREEN_PIECES {
+        return Err(invalid(
+            key,
+            format!("must hold at most {MAX_SCREEN_PIECES} text pieces (found {})", raw.len()),
+        ));
+    }
+    let mut pieces = Vec::with_capacity(raw.len());
+    for piece in raw {
+        let piece = squeezed(piece);
+        let length = piece.chars().count();
+        if !(MIN_PIECE_CHARS..=MAX_PIECE_CHARS).contains(&length) {
+            return Err(invalid(
+                key,
+                format!(
+                    "must hold pieces of {MIN_PIECE_CHARS} to {MAX_PIECE_CHARS} characters (found one of {length})"
+                ),
+            ));
+        }
+        pieces.push(piece);
+    }
+    Ok(pieces)
 }
 
 fn invalid(key: &'static str, problem: impl Into<String>) -> DefinitionError {

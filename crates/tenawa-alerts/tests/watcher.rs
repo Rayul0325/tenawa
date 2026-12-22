@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tenawa_agents::AgentSet;
-use tenawa_alerts::{Watcher, WatcherOptions};
+use tenawa_alerts::{EXIT_GRACE_SECONDS, Watcher, WatcherOptions};
 use tenawa_core::engine::LABEL_SEEN;
 use tenawa_engine::fake::FakeEngine;
 use tenawa_engine::{
@@ -143,9 +143,104 @@ async fn a_status_that_vanishes_while_working_is_an_exit_of_a_living_session() {
     bench.look().await;
     bench.engine.set_status(&session, None);
     bench.look().await;
+    // Not at once: the status may come back.
+    assert!(bench.kinds().is_empty());
+    bench.pass(EXIT_GRACE_SECONDS - 1).await;
+    assert!(bench.kinds().is_empty(), "still inside the grace");
+    bench.pass(1).await;
     assert_eq!(bench.kinds(), [AlertKind::Exited]);
     bench.pass(20).await;
     assert_eq!(bench.webhooks.seqs(), [vec![1]]);
+}
+
+#[tokio::test]
+async fn a_status_that_comes_back_within_the_grace_is_no_exit_and_leaves_nothing_behind() {
+    let mut bench = Bench::new();
+    bench.webhook(ADDRESS, &ALL, None);
+    let session = bench.agent("api", Some("working"));
+    bench.look().await;
+    bench.engine.set_status(&session, None);
+    bench.look().await;
+    bench.pass(EXIT_GRACE_SECONDS - 5).await;
+    bench.state(&session, "working");
+    bench.pass(EXIT_GRACE_SECONDS * 3).await;
+    assert!(bench.ledger().is_empty(), "nothing is written to the ledger: {:?}", bench.kinds());
+    assert_eq!(bench.webhooks.count(), 0);
+    // Silent again for good: the exit of that stop.
+    bench.engine.set_status(&session, None);
+    bench.pass(EXIT_GRACE_SECONDS + 1).await;
+    assert_eq!(bench.kinds(), [AlertKind::Exited]);
+}
+
+#[tokio::test]
+async fn a_session_that_really_ends_while_its_exit_waits_is_alerted_once() {
+    let mut bench = Bench::new();
+    bench.webhook(ADDRESS, &ALL, None);
+    let session = bench.agent("api", Some("working"));
+    bench.look().await;
+    bench.engine.set_status(&session, None);
+    bench.pass(5).await;
+    assert!(bench.kinds().is_empty());
+    bench.engine.finish(&session, 0);
+    bench.pass(EXIT_GRACE_SECONDS * 2).await;
+    assert_eq!(bench.kinds(), [AlertKind::Exited], "exactly one exit for that turn");
+}
+
+/// The first question of the built-in agent `codex`, and what follows it.
+const TRUST: &str = "Folder access\n/work/example\n\nTrust this folder? Codex can read, edit, and run files here.\n\n› 1. Trust and continue\n  2. Back to Agent Command Center\n";
+const PROMPT: &str = "OpenAI Codex\n/work/example\n\n› Ask Codex to do anything\n";
+
+/// A terminal running `codex` that reports no status, showing `screen`.
+fn silent_agent(bench: &Bench, name: &str, screen: &str) -> String {
+    let address = bench.engine.add_terminal(json!({
+        "name": name, "cwd": format!("/work/{name}"),
+        "foreground": {"name": "codex", "argv": ["codex"], "cwd": format!("/work/{name}"), "pid": 7}
+    }));
+    bench.engine.set_screen(&address, screen);
+    address
+}
+
+#[tokio::test]
+async fn an_agent_that_never_reports_asks_its_first_question_and_is_answered_without_an_exit() {
+    let mut bench = Bench::new();
+    bench.webhook(ADDRESS, &ALL, None);
+    let session = silent_agent(&bench, "api", PROMPT);
+    bench.look().await;
+    assert!(bench.ledger().is_empty(), "nothing to say about an agent that is only silent");
+
+    // The question comes up: a wait, said at once, once.
+    bench.engine.set_screen(&session, TRUST);
+    bench.pass(2).await;
+    assert_eq!(bench.kinds(), [AlertKind::NeedsYou]);
+    assert_eq!(bench.ledger()[0].wait_kind.as_deref(), Some("permission"));
+    bench.pass(10).await;
+    assert_eq!(bench.kinds(), [AlertKind::NeedsYou], "one stop is one alert");
+
+    // Answered: the row goes back to `unknown`, and no exit is born, however long it is watched.
+    bench.engine.set_screen(&session, PROMPT);
+    bench.pass(EXIT_GRACE_SECONDS * 4).await;
+    assert_eq!(bench.kinds(), [AlertKind::NeedsYou]);
+    // Ending afterwards says nothing either: it never reported anything busy.
+    bench.engine.finish(&session, 0);
+    bench.pass(EXIT_GRACE_SECONDS * 2).await;
+    assert_eq!(bench.kinds(), [AlertKind::NeedsYou]);
+}
+
+#[tokio::test]
+async fn sessions_whose_read_is_skipped_by_the_cap_keep_their_wait_and_leave_no_exit_when_answered() {
+    let mut bench = Bench::new();
+    bench.webhook(ADDRESS, &ALL, None);
+    let count = tenawa_tools::first_question::QUESTIONS_PER_CALL + 4;
+    let sessions: Vec<String> = (0..count).map(|n| silent_agent(&bench, &format!("s{n}"), TRUST)).collect();
+    bench.pass(4).await;
+    assert_eq!(bench.kinds().len(), count, "every session told its question, read by the cap or not");
+    assert!(bench.kinds().iter().all(|kind| *kind == AlertKind::NeedsYou));
+    // Every one is answered; some are looked at later than others.
+    for session in &sessions {
+        bench.engine.set_screen(session, PROMPT);
+    }
+    bench.pass(EXIT_GRACE_SECONDS * 3).await;
+    assert_eq!(bench.kinds().len(), count, "no exit, and no second wait: {:?}", bench.kinds());
 }
 
 #[tokio::test]
@@ -1226,6 +1321,7 @@ fn member_facts(name: &str, state: SessionState, turn: u64) -> SessionFacts {
         turn,
         standing: Standing::Watched,
         muted: false,
+        told_by_screen: false,
     }
 }
 
@@ -1394,6 +1490,7 @@ async fn a_hidden_session_of_a_joined_computer_is_told_without_its_text_and_neve
             turn: rows[0].turn,
             standing: Standing::Unwatched,
             muted: false,
+            told_by_screen: false,
         }
     );
     // A session that is not hidden is told as it is.

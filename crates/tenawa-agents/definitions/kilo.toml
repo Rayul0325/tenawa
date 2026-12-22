@@ -91,3 +91,10 @@ status_args = []
 # background servers and a relay; even `--help` writes cache, state and data
 # folders into the home (`~/.cache/kilo`, `~/.local/state/kilo`,
 # `~/.local/share/kilo`); and `kilo console` is marked deprecated.
+
+# No `[[screens]]` table: left out on purpose. The capture (2026-12-17, Kilo Code
+# CLI 7.9.0) is a provider list ("Connect a provider", "Search", a list of
+# names) whose words are not specific to a first question: any command palette
+# or picker of the program, or of another one, would show the same words, and
+# nothing in the capture says what the screen looks like once a provider is
+# chosen. A false `blocked` costs more than a question that is not caught.

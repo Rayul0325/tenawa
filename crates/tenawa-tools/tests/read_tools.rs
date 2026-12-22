@@ -1334,6 +1334,7 @@ fn line(time: &str, caller: &str, tool: &str, session: Option<&str>) -> HistoryE
         ok: tool != "press",
         error: (tool == "press").then_some(ErrorCode::ScreenChanged),
         ms: 12,
+        kind: None,
     }
 }
 
@@ -1435,6 +1436,7 @@ fn line_by(second: u32, caller: &str, kind: CallerKind, tool: &str, ms: u64) -> 
         ok: true,
         error: None,
         ms,
+        kind: None,
     }
 }
 

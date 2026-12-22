@@ -269,12 +269,31 @@ fn xml(text: &str) -> String {
     text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
 }
 
+/// What [`xml`] made of a text, back again (one pass: `&amp;lt;` is `&lt;`). `None` for an `&` that
+/// no `xml` call could have written.
+fn unxml(text: &str) -> Option<String> {
+    let mut plain = String::new();
+    let mut rest = text;
+    while let Some(at) = rest.find('&') {
+        plain.push_str(&rest[..at]);
+        rest = &rest[at..];
+        let (said, was) = [("&amp;", '&'), ("&lt;", '<'), ("&gt;", '>')]
+            .into_iter()
+            .find(|(said, _)| rest.starts_with(said))?;
+        plain.push(was);
+        rest = &rest[said.len()..];
+    }
+    plain.push_str(rest);
+    Some(plain)
+}
+
+/// The start of a macOS entry file, up to the first key.
+const PLIST_HEAD: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+     <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
+     <plist version=\"1.0\">\n<dict>\n";
+
 fn plist_text(entry: &Entry) -> String {
-    let mut text = String::from(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
-         <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
-         <plist version=\"1.0\">\n<dict>\n",
-    );
+    let mut text = String::from(PLIST_HEAD);
     let string = |value: &str| format!("<string>{}</string>", xml(value));
     text.push_str(&format!("\t<key>Label</key>\n\t{}\n", string(&entry_name(Os::MacOs, entry.kind))));
     text.push_str("\t<key>ProgramArguments</key>\n\t<array>\n");
@@ -326,6 +345,78 @@ fn unit_text(entry: &Entry) -> String {
     }
     text.push_str("Restart=on-failure\nRestartSec=5\n\n[Install]\nWantedBy=default.target\n");
     text
+}
+
+/// The program a registration file of the service runs, read back out of its text with the same
+/// pieces that write it (`PLIST_HEAD`, `xml`, `unit_word`): only the file that has exactly the shape
+/// of [`entry_text`] for the service entry and whose command is two words, a full path and `serve`,
+/// gives one. Anything else (another shape, another kind of entry, a path that is not a full path,
+/// a quote that does not close) gives `None`: no guess.
+pub fn service_program_in(os: Os, text: &str) -> Option<PathBuf> {
+    let program = match os {
+        Os::MacOs => {
+            let after_head = text.strip_prefix(PLIST_HEAD)?;
+            let label = format!(
+                "\t<key>Label</key>\n\t<string>{}</string>\n",
+                entry_name(Os::MacOs, EntryKind::Service)
+            );
+            let after_label = after_head.strip_prefix(label.as_str())?;
+            let words = after_label.strip_prefix("\t<key>ProgramArguments</key>\n\t<array>\n")?;
+            let (command, _) = words.split_once("\t</array>\n")?;
+            let lines: Vec<&str> = command.lines().collect();
+            let [first, second] = lines.as_slice() else { return None };
+            let word = |line: &str| unxml(line.strip_prefix("\t\t<string>")?.strip_suffix("</string>")?);
+            (word(second)? == "serve").then(|| word(first))??
+        }
+        Os::Linux => {
+            let after_head = text.strip_prefix(format!("[Unit]\nDescription={PROGRAM} service").as_str())?;
+            let (_, rest) = after_head.split_once("\n\n[Service]\nType=simple\nExecStart=")?;
+            let command = rest.lines().next()?;
+            // `"<program>" "serve"`: two quoted words, written by `unit_word` (and `$` doubled).
+            let first = command.strip_suffix("\" \"serve\"")?.strip_prefix('"')?;
+            un_unit_word(first)?
+        }
+        Os::Windows => return None,
+    };
+    let path = PathBuf::from(program);
+    path.is_absolute().then_some(path)
+}
+
+/// What [`unit_word`] and the doubling of `$` made of a word, back again. `None` for a quote, a
+/// backslash or a `%` that the writer could not have left as it is.
+fn un_unit_word(inside: &str) -> Option<String> {
+    let mut plain = String::new();
+    let mut chars = inside.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => plain.push(match chars.next()? {
+                '\\' => '\\',
+                '"' => '"',
+                _ => return None,
+            }),
+            '%' => (chars.next()? == '%').then(|| plain.push('%'))?,
+            '$' => (chars.next()? == '$').then(|| plain.push('$'))?,
+            '"' => return None,
+            other => plain.push(other),
+        }
+    }
+    Some(plain)
+}
+
+/// The program that the registration file of the service names, when setup's record says that
+/// setup registered the service (`loaded`: loaded on macOS, enabled on Linux, and not taken away
+/// since), the file is there and can be read, and its program can be told with certainty (see
+/// [`service_program_in`]). `None` in every other case, whatever the reason: the record cannot be
+/// read, there is no record of it, the file is not there or cannot be read, the shape is not the
+/// one setup writes, Windows. It only reads: no file is written, nothing is asked of the service
+/// manager.
+pub fn registered_service_program(place: &Place<'_>) -> Option<PathBuf> {
+    let os = place.platform.os;
+    if !matches!(made::was_loaded(place, EntryKind::Service.word()), Ok(true)) {
+        return None;
+    }
+    let text = fs::read_to_string(entry_file(place, EntryKind::Service)).ok()?;
+    service_program_in(os, &text)
 }
 
 /// Write the entry's file and load it. Doing it twice changes nothing.

@@ -186,14 +186,24 @@ pub(crate) fn named(connection: &Value) -> String {
 
 fn level_sentence(connection: &Value, lang: Lang) -> String {
     let level = connection["level"].as_str().unwrap_or_default();
-    match lang {
+    let mut said = match lang {
         Lang::En => {
             format!("Connection {} is `{level}` now. It holds from its next request on.", named(connection))
         }
         Lang::Ko => {
             format!("연결 {} 의 단계를 `{level}` 로 바꿨습니다. 다음 요청부터 적용됩니다.", named(connection))
         }
+    };
+    // Raised to `full`: the app may still show the list of tools it took when it connected (tenawa
+    // answers the new list at once but sends no notice that it changed). Lowering says nothing more.
+    if level == tenawa_core::Level::Full.as_str() {
+        said.push('\n');
+        said.push_str(lang.pick(
+            "If the app still shows the old list of tools, refresh the list of tools in the app.",
+            "앱이 옛 도구 목록을 그대로 보여 주면 앱에서 도구 목록을 새로 고치세요.",
+        ));
     }
+    said
 }
 
 /// What is said of a connection that was revoked. A login or a key is an
@@ -467,6 +477,25 @@ mod tests {
         );
         assert!(level_sentence(connection, Lang::Ko).contains("바꿨습니다"));
         assert!(revoked_sentence(connection, Lang::Ko).contains("끊었습니다"));
+    }
+
+    #[test]
+    fn raising_a_level_to_full_adds_the_line_about_the_list_of_tools_and_lowering_it_does_not() {
+        let rows = rows();
+        let view = &rows[0];
+        let full = json!({"id": "c_1a2b3c4d", "name": "Chat App", "level": "full"});
+        assert_eq!(
+            level_sentence(&full, Lang::En),
+            "Connection c_1a2b3c4d \"Chat App\" is `full` now. It holds from its next request on.\nIf the app still shows the old list of tools, refresh the list of tools in the app."
+        );
+        assert_eq!(
+            level_sentence(&full, Lang::Ko),
+            "연결 c_1a2b3c4d \"Chat App\" 의 단계를 `full` 로 바꿨습니다. 다음 요청부터 적용됩니다.\n앱이 옛 도구 목록을 그대로 보여 주면 앱에서 도구 목록을 새로 고치세요."
+        );
+        for lang in [Lang::En, Lang::Ko] {
+            assert_eq!(view["level"], "view");
+            assert!(!level_sentence(view, lang).contains('\n'), "{lang:?}");
+        }
     }
 
     #[test]

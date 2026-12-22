@@ -28,3 +28,42 @@ limits = "codex"
 [history]
 path = "~/.codex/sessions"
 format = "codex"
+
+# What the first question looks like on the screen. The agent reports no
+# status while it asks (the row stays `unknown`), so tenawa reads the visible
+# screen of a session of this agent that reports nothing, and a screen that
+# matches a table below is a wait of its kind (`blocked`). Pieces are the
+# question's own words, copied from a captured screen (2026-11-26, Codex 0.171.0);
+# never a path, a folder name, a version or an account. A status the agent
+# reports always wins.
+#
+# Class: a full-screen program that redraws on the answer. The pieces name the line
+# that carries the selection (`› 1. Trust and continue`), not only the
+# question's words: the box is gone from the next screen, and a box that was
+# left on the screen with the selection moved would not match.
+# Evidence that the answered question leaves the screen: captured (2026-11-26,
+# 0.171.0): the screen after the answer and a first prompt shows no trust
+# question (`tests/screens/ordinary/codex-working.txt`); the screen right after
+# the answer on its own was not kept. So the trust table has no `tail_lines`.
+#
+# The sign-in screen (the second table) was seen on 2026-12-21 (0.174.0, signed
+# out, an isolated lab, one start, no login chosen, no model call): a new
+# folder showed "Welcome to Codex ... Choose how you want to use Codex." with
+# "> 1. Sign in with ChatGPT" selected and "Press enter to continue", and no
+# trust question before it; the row stayed `unknown`. The pieces are the
+# question's words and the selected line as drawn unanswered. The answered
+# form was NOT seen (a login cannot be made in the lab): whether the screen is
+# redrawn or drawn over is not known, so the table asks for the question at the
+# end of the screen: it was at 8 (the question) and 7 (the selected line) from
+# the last non-empty line, counting from 1, so `tail_lines = 11`. The order
+# is by the question that comes later: sign-in comes first on a signed-out
+# computer and the trust question after it, so the trust table is first.
+
+[[screens]]
+kind = "permission"
+all = ["Trust this folder?", "› 1. Trust and continue"]
+
+[[screens]]
+kind = "auth"
+all = ["Choose how you want to use Codex.", "> 1. Sign in with ChatGPT"]
+tail_lines = 11

@@ -80,3 +80,27 @@ status_args = []
 # sign-in or a config before there is a model (`--config`, `--org`, the hub
 # slugs); even `--version` writes `~/.continue/logs/cn.log`; and `--mcp`,
 # `--model` and `--rule` fetch things from the hub by slug.
+
+# What the first question looks like on the screen. The agent reports no
+# status while it asks (the row stays `unknown`), so tenawa reads the visible
+# screen of a session of this agent that reports nothing, and a screen that
+# matches a table below is a wait of its kind (`blocked`). Pieces are the
+# question's own words, copied from a captured screen (2026-12-17, Continue CLI 1.5.47);
+# never a path, a folder name, a version or an account. A status the agent
+# reports always wins.
+#
+# Class: a line prompt: it prints the question and reads one line. What the program
+# prints after the key stays below the prompt, so the prompt's own text is
+# in `last_line`.
+#
+# Evidence that the answered question leaves the tail of the screen: only an
+# assumption (no key was given, so the answered form was not captured). The
+# `last_line` piece is what tells it. `tail_lines` is added on top at no cost:
+# in the capture (2026-12-17) the sentence is at 2 and the prompt at 1 from the
+# end, so `tail_lines = 5` leaves room for wrapped lines.
+
+[[screens]]
+kind = "auth"
+all = ["To get started, enter your Anthropic API key."]
+last_line = ["Enter your Anthropic API key:"]
+tail_lines = 5

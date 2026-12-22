@@ -138,9 +138,14 @@ impl Bench {
     }
 
     fn tenawa_with(&self, words: &[&str], env: &[(&str, &str)]) -> (i32, String, String) {
+        self.program_with(Path::new(TENAWA), words, env)
+    }
+
+    /// The program `program` (a copy of tenawa that lies somewhere else) run like `tenawa_with`.
+    fn program_with(&self, program: &Path, words: &[&str], env: &[(&str, &str)]) -> (i32, String, String) {
         let output = self
             .space
-            .command(TENAWA)
+            .command(program)
             .args(words)
             // Only the stand-ins: nothing of this computer's own programs.
             .env("PATH", self.bin())
@@ -3039,5 +3044,156 @@ fn a_host_name_taken_from_a_tunnel_address_that_is_not_plain_is_not_named_in_a_r
         ]);
         assert_ne!(code, 0, "{out}{err}");
         names_no_secret(&format!("{out}{err}"));
+    }
+}
+
+/// A copy of the program in a folder named like the one a package manager makes
+/// (`<home>/lib/node_modules/tenawa-x/bin/tenawa`), and the same under a folder whose name only
+/// holds the word: a hard link where the file system lets one, else a copy.
+fn program_in(bench: &Bench, folder: &str) -> PathBuf {
+    let program = bench.home().join(folder).join("bin").join("tenawa");
+    fs::create_dir_all(program.parent().unwrap()).unwrap();
+    if fs::hard_link(TENAWA, &program).is_err() {
+        fs::copy(TENAWA, &program).unwrap();
+    }
+    program
+}
+
+#[test]
+fn the_order_to_take_tenawa_away_in_is_said_by_setup_and_uninstall_for_a_program_in_a_package_folder_only() {
+    let setup_en =
+        ["setup", "--role", "main", "--capture", "off", "--address", "none", "--engine-start", "external"];
+    let setup_ko = [
+        "setup",
+        "--role",
+        "main",
+        "--capture",
+        "off",
+        "--address",
+        "none",
+        "--engine-start",
+        "external",
+        "--language",
+        "ko",
+    ];
+    let setup_line = |ko: bool| {
+        if ko {
+            "나중에 tenawa 를 지울 때는 `tenawa uninstall` 을 먼저 실행하고, 그다음에 프로그램을 설치한 패키지 관리자로 프로그램을 지우세요 (npm 이면 `npm uninstall -g tenawa`). 프로그램이 `node_modules` 폴더 안에 있고, 패키지 관리자는 설치한 것을 그 폴더에 둡니다."
+        } else {
+            "To take tenawa away later, run `tenawa uninstall` first, and only then remove the program with the package manager that installed it (with npm: `npm uninstall -g tenawa`): the program is inside a `node_modules` folder, where a package manager puts what it installs."
+        }
+    };
+    let uninstall_line = |ko: bool| {
+        if ko {
+            " 프로그램이 `node_modules` 폴더 안에 있고, 패키지 관리자는 설치한 것을 그 폴더에 둡니다. 이제 프로그램을 설치한 패키지 관리자로 지우세요 (npm 이면 `npm uninstall -g tenawa`)."
+        } else {
+            " The program is inside a `node_modules` folder, where a package manager puts what it installs: now remove it with the package manager that installed it (with npm: `npm uninstall -g tenawa`)."
+        }
+    };
+    for ko in [false, true] {
+        let bench = Bench::new();
+        let words: &[&str] = if ko { &setup_ko } else { &setup_en };
+        // A program somewhere ordinary, and one whose folder only has the word in its name: no line.
+        for folder in ["lib/mynode_modules/tenawa-x", "bin-node_modules"] {
+            let program = program_in(&bench, folder);
+            let (code, out, err) = bench.program_with(&program, words, &[]);
+            assert_eq!(code, 0, "{out}{err}");
+            assert!(!out.contains(setup_line(ko)), "{out}");
+            let (_, out, err) = bench.program_with(&program, &["uninstall"], &[]);
+            assert!(out.contains(if ko { "남는 것:" } else { "What stays:" }), "{out}{err}");
+            assert!(!out.contains(uninstall_line(ko)), "{out}");
+        }
+        // A program inside a `node_modules` folder: setup says it as its closing line before `Next:`,
+        // and uninstall as the end of what stays.
+        let program = program_in(&bench, "lib/node_modules/tenawa-x");
+        let (code, out, err) = bench.program_with(&program, words, &[]);
+        assert_eq!(code, 0, "{out}{err}");
+        let line = setup_line(ko);
+        let at = out.find(line).unwrap_or_else(|| panic!("{out}"));
+        assert!(out[..at].ends_with('\n') && out[at + line.len()..].starts_with('\n'), "{out}");
+        assert!(out[at + line.len()..].contains(if ko { "다음:" } else { "Next:" }), "{out}");
+        let (code, out, err) = bench.program_with(&program, &["uninstall"], &[]);
+        assert_eq!(code, 0, "{out}{err}");
+        let stays =
+            out.lines().find(|line| line.starts_with(if ko { "남는 것:" } else { "What stays:" })).unwrap();
+        assert!(stays.ends_with(uninstall_line(ko)), "{stays}");
+    }
+}
+
+#[test]
+fn doctor_says_when_the_registration_setup_made_names_a_program_that_is_not_there_and_otherwise_nothing() {
+    for ko in [false, true] {
+        let bench = Bench::new();
+        let mut words = vec![
+            "setup",
+            "--role",
+            "main",
+            "--capture",
+            "off",
+            "--address",
+            "none",
+            "--engine-start",
+            "external",
+        ];
+        if ko {
+            words.extend(["--language", "ko"]);
+        }
+        assert_eq!(bench.tenawa(&words).0, 0);
+        let mark = if ko { "✘ 등록" } else { "✘ Registration" };
+        let registration = |out: &str| out.lines().filter(|line| line.trim_start().starts_with(mark)).count();
+        // The program the registration names is there: nothing is said.
+        let (_, out, _) = bench.tenawa(&["doctor"]);
+        assert_eq!(registration(&out), 0, "{out}");
+        let (_, json, _) = bench.tenawa(&["doctor", "--json"]);
+        assert!(!json.contains("\"registration\""), "{json}");
+
+        // The file names a program that is not there.
+        let original = fs::read_to_string(bench.entry()).unwrap();
+        assert!(original.contains(TENAWA), "{original}");
+        let gone = bench.home().join("gone").join("tenawa");
+        fs::write(bench.entry(), original.replace(TENAWA, &gone.display().to_string())).unwrap();
+        let (code, out, _) = bench.tenawa(&["doctor"]);
+        assert_eq!(code, 1, "{out}");
+        let shown = "~/gone/tenawa";
+        let (said, fix) = if ko {
+            (
+                format!("서비스 등록이 없는 프로그램을 가리킵니다 ({shown})"),
+                "고치는 법: `tenawa setup` 을 다시 실행하세요. 그 명령을 실행하는 프로그램으로 서비스 등록이 다시 만들어집니다.",
+            )
+        } else {
+            (
+                format!("the service's registration names a program that is not there ({shown})"),
+                "How to fix: Run `tenawa setup` again: it registers the service again with the program that runs it.",
+            )
+        };
+        assert_eq!(registration(&out), 1, "{out}");
+        assert!(out.contains(&said) && out.contains(fix), "{out}");
+        let (_, json, _) = bench.tenawa(&["doctor", "--json"]);
+        let json: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let check =
+            json["checks"].as_array().unwrap().iter().find(|check| check["check"] == "registration").unwrap();
+        assert_eq!((check["state"].as_str(), check["text"].as_str()), (Some("fix"), Some(said.as_str())));
+        assert!(check["fix"].as_str().is_some_and(|text| fix.ends_with(text)), "{check}");
+        // Asking wrote nothing.
+        assert_eq!(
+            fs::read_to_string(bench.entry()).unwrap(),
+            original.replace(TENAWA, &gone.display().to_string())
+        );
+
+        // Silent where the code cannot be sure, or where nothing says that setup registered it.
+        let changed = original.replace(TENAWA, &gone.display().to_string()).replace("serve", "run");
+        fs::write(bench.entry(), changed).unwrap();
+        let (_, out, _) = bench.tenawa(&["doctor"]);
+        assert_eq!(registration(&out), 0, "{out}");
+        fs::write(bench.entry(), original.replace(TENAWA, &gone.display().to_string())).unwrap();
+        let record = bench.space.data_dir().join("setup-made");
+        let kept = fs::read_to_string(&record).unwrap();
+        fs::write(&record, kept.replace("loaded\tservice\n", "")).unwrap();
+        let (_, out, _) = bench.tenawa(&["doctor"]);
+        assert_eq!(registration(&out), 0, "{out}");
+        fs::write(&record, &kept).unwrap();
+        fs::remove_file(bench.entry()).unwrap();
+        let (_, out, _) = bench.tenawa(&["doctor"]);
+        assert_eq!(registration(&out), 0, "{out}");
     }
 }

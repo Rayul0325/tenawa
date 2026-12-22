@@ -88,6 +88,7 @@ mod new_project;
 mod open_terminal;
 mod session;
 mod start_session;
+pub mod words;
 
 use crate::SharedTool;
 use folders::Home;

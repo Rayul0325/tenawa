@@ -44,3 +44,28 @@ bypass_args = []
 # No option that would make the program report its status was found in its
 # help, and the one run showed `unknown` (at the login question).
 status_args = []
+
+# What the first question looks like on the screen. The agent reports no
+# status while it asks (the row stays `unknown`), so tenawa reads the visible
+# screen of a session of this agent that reports nothing, and a screen that
+# matches a table below is a wait of its kind (`blocked`). Pieces are the
+# question's own words, copied from a captured screen (2026-12-17, Amp 0.0.1797408042);
+# never a path, a folder name, a version or an account. A status the agent
+# reports always wins.
+#
+# Class: a line prompt: it prints the question and reads one line. The prompt stays
+# above whatever the program prints next, so the prompt's own text is in
+# `last_line` and the question is the last line only while nothing was
+# printed below it.
+#
+# Evidence that the answered question leaves the tail of the screen: only an
+# assumption (the answered form was not captured: no login was made). The
+# `last_line` piece is what tells it. `tail_lines` is added on top at no cost:
+# in the capture (2026-12-17) the question is the last line of the screen
+# (1 from the end), so `tail_lines = 4` leaves room for a wrapped line.
+
+[[screens]]
+kind = "auth"
+all = ["Would you like to log in to Amp?"]
+last_line = ["[(y)es, (n)o]:"]
+tail_lines = 4

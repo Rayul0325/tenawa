@@ -169,6 +169,8 @@ struct Spec {
     language: Option<&'static str>,
     main_address: Option<&'static str>,
     lines: Vec<Line>,
+    /// The word the history keeps of why a failed line failed (none: no word).
+    failed_kind: Option<&'static str>,
     hidden: Vec<&'static str>,
     /// The hidden marks are a file that is no JSON.
     damaged_marks: bool,
@@ -216,6 +218,7 @@ impl Spec {
             language: None,
             main_address: None,
             lines: vec![NEW_OK],
+            failed_kind: None,
             hidden: Vec::new(),
             damaged_marks: false,
             lock_is_a_folder: false,
@@ -303,6 +306,7 @@ impl Computer {
                     ok: line.error.is_none(),
                     error: line.error,
                     ms: 12,
+                    kind: line.error.and(spec.failed_kind).map(str::to_string),
                 })
                 .unwrap();
         }
@@ -804,6 +808,75 @@ fn doctor_a_stale_failed_start_session_is_unknown_and_does_not_make_the_exit_cod
         said.contains("does not say which agent or why") && said.contains("Agent definition files"),
         "{said}"
     );
+}
+
+/// A failed start session line that holds a word, as the doctor shows it.
+fn failed_start_with(word: &'static str, language: Option<&'static str>) -> Spec {
+    let line = Line {
+        tool: "start_session",
+        at: "2026-03-01T10:00:00Z",
+        error: Some(ErrorCode::EngineError),
+        session: None,
+        host: None,
+    };
+    Spec { lines: vec![line], failed_kind: Some(word), language, ..Spec::healthy() }
+}
+
+/// The word `program_not_found` says what the launcher knows (code 127: the program, or an
+/// interpreter it needs, was not found) and the advice names both.
+#[test]
+fn doctor_a_failed_start_session_with_program_not_found_names_the_program_and_its_interpreter() {
+    let spec = failed_start_with("program_not_found", None);
+    let (_, json) = Computer::new(&spec).json();
+    let said = check(&json, "start_session")["text"].as_str().unwrap();
+    assert!(said.contains("failed: engine_error, program_not_found (2026-03-01T10:00:00Z)"), "{said}");
+    assert!(
+        said.contains("the program, or an interpreter it needs") && said.contains("engine's search path"),
+        "{said}"
+    );
+    assert!(
+        said.contains("names the full path of the program and of its interpreter")
+            && said.contains("Agent definition files"),
+        "{said}"
+    );
+    assert!(!said.contains("no program of that name"), "{said}");
+    let (_, text, _) = Computer::new(&failed_start_with("program_not_found", Some("ko"))).doctor(&[]);
+    assert!(text.contains("engine_error, program_not_found"), "{text}");
+    assert!(text.contains("프로그램이나 그것이 필요로 하는 인터프리터"), "{text}");
+    assert!(text.contains("프로그램과 그 인터프리터의 전체 경로를 적은 정의 파일"), "{text}");
+}
+
+/// A word other than `program_not_found` is the reason the history has: the sentence does not
+/// say that the history lacks the reason, only what it lacks (which agent, and any text).
+#[test]
+fn doctor_a_failed_start_session_with_another_word_does_not_say_the_history_has_no_why() {
+    let spec = failed_start_with("blocked", None);
+    let (_, json) = Computer::new(&spec).json();
+    let said = check(&json, "start_session")["text"].as_str().unwrap();
+    assert!(said.contains("failed: engine_error, blocked (2026-03-01T10:00:00Z)"), "{said}");
+    assert!(
+        said.contains(
+            "The word is the one reason the history keeps of this failure; the history does not say which agent, and holds no text."
+        ),
+        "{said}"
+    );
+    assert!(!said.contains("or why"), "{said}");
+    let (_, text, _) = Computer::new(&failed_start_with("blocked", Some("ko"))).doctor(&[]);
+    assert!(
+        text.contains("이 낱말이 기록에 남는 이 실패의 이유의 전부입니다. 기록에는 어느 에이전트인지가 없고 글도 없습니다."),
+        "{text}"
+    );
+    assert!(!text.contains("왜 실패했는지가 없습니다"), "{text}");
+}
+
+/// A word that is no word of the shape the history keeps is left out, and the older sentence stays.
+#[test]
+fn doctor_a_failed_start_session_with_a_word_of_no_shape_shows_no_word() {
+    let spec = failed_start_with("Not A Word", None);
+    let (_, json) = Computer::new(&spec).json();
+    let said = check(&json, "start_session")["text"].as_str().unwrap();
+    assert!(said.contains("failed: engine_error (2026") && !said.contains("Not A Word"), "{said}");
+    assert!(said.contains("does not say which agent or why"), "{said}");
 }
 
 #[test]
@@ -1445,6 +1518,7 @@ fn doctor_names_no_session_whether_it_is_hidden_or_not() {
                 ok: true,
                 error: None,
                 ms: 3,
+                kind: None,
             })
             .unwrap();
     }

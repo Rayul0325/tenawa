@@ -80,6 +80,14 @@ pub struct SessionRow {
     pub parent: Option<String>,
     /// When the service saw the session enter this state (RFC 3339).
     pub since: Option<String>,
+    /// An inside mark, never serialized: the `blocked` of this row was told
+    /// by the session's screen (an agent that reports no status asks its
+    /// first question), not reported by the agent. No caller sees it and a
+    /// row read back from JSON never has it. Only the screen reader of the
+    /// tools crate sets it, and only the alert rules read it: such a wait is
+    /// no proof that the session was busy.
+    #[serde(skip)]
+    pub told_by_screen: bool,
 }
 
 impl SessionRow {
@@ -211,6 +219,7 @@ pub fn session_entry(
         // its address as somebody's parent.
         parent: terminal.parent.clone().filter(|parent| !ctx.hidden_from(audience, parent)),
         since: ctx.since_for(&terminal.address).map(str::to_string),
+        told_by_screen: false,
     }))
 }
 

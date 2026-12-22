@@ -323,6 +323,7 @@ async fn an_address_is_another_sessions_from_the_moment_that_session_was_made() 
             ok: true,
             error: None,
             ms: 1,
+            kind: None,
         };
         store.append_history(&line).unwrap();
     }

@@ -46,6 +46,7 @@
 //! words in it are in the language of the settings, and a time in a
 //! sentence is in UTC (RFC 3339), as every time in JSON is.
 
+use super::here::Here;
 use super::local_time::local_time;
 use super::setup::how_to;
 use super::status::{self, EngineState, OutsideRequest, Status, collect, service_start_hint};
@@ -53,14 +54,16 @@ use super::{App, CommandSpec, EXIT_FAILED, EXIT_OK, Out};
 use crate::lang::{Lang, Words, display_width, padded};
 use crate::process::LocalZone;
 use crate::remote::address::outside_parts;
-use crate::upkeep::UPGRADE_HINT;
 use clap::{Arg, ArgAction, ArgMatches};
 use serde_json::{Value, json};
+use std::path::Path;
 use tenawa_core::ErrorCode;
 use tenawa_engine::EngineStart;
+use tenawa_setup::autostart::registered_service_program;
 use tenawa_store::chrono::{DateTime, SecondsFormat, Utc};
 use tenawa_store::{Connection, ConnectionKind, HistoryEntry, HistoryQuery, Settings, Store};
 use tenawa_tools::HiddenSessions;
+use tenawa_tools::create::words::PROGRAM_NOT_FOUND;
 
 pub fn command() -> CommandSpec {
     CommandSpec {
@@ -82,7 +85,7 @@ pub fn command() -> CommandSpec {
 }
 
 fn run(app: &App<'_>, matches: &ArgMatches, out: &mut Out<'_>) -> u8 {
-    let facts = Facts { status: collect(app), start: last_start(app) };
+    let facts = Facts { status: collect(app), start: last_start(app), registration: registration_of(app) };
     let port = app
         .settings
         .as_ref()
@@ -107,10 +110,24 @@ pub enum Start {
     /// in each and says nothing about what is hidden).
     Never,
     /// The most recent `start_session` call that may be counted: whether
-    /// it succeeded, its error code if it has one, and when.
-    Seen { ok: bool, error: Option<ErrorCode>, at: DateTime<Utc> },
+    /// it succeeded, its error code if it has one, the word the history
+    /// kept of why it failed if it has one (a fixed word of the engine or
+    /// of tenawa, see decision 0114), and when.
+    Seen { ok: bool, error: Option<ErrorCode>, kind: Option<String>, at: DateTime<Utc> },
     /// The history, or what hides lines of it, could not be read.
     Unreadable(String),
+}
+
+/// What the registration file of the service says about the program it runs. Only the one case
+/// that the code knows to be broken has a value of its own: everything else (no registration of
+/// setup's, no file, a file that cannot be read or whose program cannot be told with certainty,
+/// a program that is there, Windows, no home) is [`Registration::Silent`], and doctor says nothing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Registration {
+    Silent,
+    /// The registration setup made names a program (shown as a person is shown a path) that is
+    /// not a file that exists.
+    PointsNowhere(String),
 }
 
 /// What the checks are made from.
@@ -118,6 +135,26 @@ pub enum Start {
 pub struct Facts {
     pub status: Status,
     pub start: Start,
+    pub registration: Registration,
+}
+
+/// Read the registration of the service (never written): the program its file names, when the
+/// setup record says that setup registered the service and the program can be told with
+/// certainty (`tenawa_setup::autostart::registered_service_program`), and whether that program
+/// is gone. A program that cannot be looked at (a permission) is not called gone.
+fn registration_of(app: &App<'_>) -> Registration {
+    let Ok(here) = Here::of(app) else { return Registration::Silent };
+    here.with(app, |place| {
+        registered_service_program(place)
+            .filter(|program| is_gone(program))
+            .map_or(Registration::Silent, |program| Registration::PointsNowhere(place.shown(&program)))
+    })
+}
+
+/// Whether the path is a file that does not exist: the answer of the file system is "not found"
+/// (a link that leads nowhere counts), and nothing else, a refused look included, counts.
+fn is_gone(program: &Path) -> bool {
+    matches!(std::fs::metadata(program), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
 }
 
 /// The most recent `start_session` line of the call history that doctor
@@ -165,7 +202,10 @@ fn last_start(app: &App<'_>) -> Start {
     let here =
         |line: &HistoryEntry| line.host.as_deref().is_none_or(|aimed| aimed.eq_ignore_ascii_case(&host));
     match lines.into_iter().filter(here).find(|line| !sight.hides_line(line)) {
-        Some(HistoryEntry { at, error, ok, .. }) => Start::Seen { ok, error, at },
+        // The word is shown only when it has the shape the history keeps, whatever the file holds.
+        Some(HistoryEntry { at, error, ok, kind, .. }) => {
+            Start::Seen { ok, error, kind: kind.as_deref().and_then(tenawa_store::kind_word), at }
+        }
         None => Start::Never,
     }
 }
@@ -386,6 +426,9 @@ pub fn report(facts: &Facts, remote_port: u16, lang: Lang, zone: Option<LocalZon
     let status = &facts.status;
     let member = status.role.as_deref() == Some("member");
     let mut checks = vec![engine_check(status, lang), service_check(status, lang)];
+    if let Registration::PointsNowhere(program) = &facts.registration {
+        checks.push(registration_check(program, lang));
+    }
     if !member {
         checks.push(address_check(status, lang, zone));
     }
@@ -427,7 +470,7 @@ fn engine_check(status: &Status, lang: Lang) -> Check {
             "engine",
             label,
             format!("{} ({} {version})", lang.pick("too old", "버전이 낮음"), lang.pick("version", "버전")),
-            lang.pick(UPGRADE_HINT, "`hc update` 로 엔진을 올려 주세요."),
+            status.too_old_hint(lang),
         ),
         EngineState::Unknown(reason) => {
             Check::unknown("engine", label, format!("{} ({reason})", lang.pick("unknown", "알 수 없음")))
@@ -505,6 +548,23 @@ fn engine_down_fix(status: &Status, lang: Lang) -> &'static str {
             "여기서는 tenawa 가 엔진을 켜지 않습니다(`engine_start` 가 `external` 이거나 정하지 않음). 전에 켜던 방법으로 켜거나, `tenawa setup --engine-start self` 로 서비스가 켜게 하세요.",
         ),
     }
+}
+
+/// The service's registration (the file that starts it at login) names a program that is not
+/// there. Said only for what the code knows: the file names it, and no such file exists.
+fn registration_check(program: &str, lang: Lang) -> Check {
+    Check::fix(
+        "registration",
+        lang.pick("Registration", "등록"),
+        match lang {
+            Lang::En => format!("the service's registration names a program that is not there ({program})"),
+            Lang::Ko => format!("서비스 등록이 없는 프로그램을 가리킵니다 ({program})"),
+        },
+        lang.pick(
+            "Run `tenawa setup` again: it registers the service again with the program that runs it.",
+            "`tenawa setup` 을 다시 실행하세요. 그 명령을 실행하는 프로그램으로 서비스 등록이 다시 만들어집니다.",
+        ),
+    )
 }
 
 fn service_check(status: &Status, lang: Lang) -> Check {
@@ -642,7 +702,7 @@ fn start_session_check(start: &Start, lang: Lang, zone: Option<LocalZone>) -> Ch
                 when(at)
             ),
         ),
-        Start::Seen { ok: false, error, at } => Check::unknown(
+        Start::Seen { ok: false, error, kind, at } => Check::unknown(
             "start_session",
             label,
             format!(
@@ -651,14 +711,29 @@ fn start_session_check(start: &Start, lang: Lang, zone: Option<LocalZone>) -> Ch
                     "the last `start_session` call counted failed",
                     "센 `start_session` 호출 가운데 마지막 것이 실패했습니다"
                 ),
-                error.map_or_else(|| lang.pick("no error code", "오류 코드 없음").to_string(), |code| code.to_string()),
+                match (error, kind) {
+                    (Some(code), Some(word)) => format!("{code}, {word}"),
+                    (Some(code), None) => code.to_string(),
+                    (None, Some(word)) => word.clone(),
+                    (None, None) => lang.pick("no error code", "오류 코드 없음").to_string(),
+                },
                 when(at)
             ),
         )
-        .noted(lang.pick(
-            "The history does not say which agent or why. If the engine did not find the agent's program, a definition file that names its full path helps (guide/tools.md, \"Agent definition files\").",
-            "기록에는 어느 에이전트인지, 왜 실패했는지가 없습니다. 엔진이 에이전트 프로그램을 찾지 못한 것이면, 전체 경로를 적은 정의 파일을 더합니다 (guide/tools.md 의 \"Agent definition files\").",
-        )),
+        .noted(match kind.as_deref() {
+            Some(PROGRAM_NOT_FOUND) => lang.pick(
+                "The launcher ended with code 127: the program, or an interpreter it needs (the program named on its first line, such as `node`), was not found on the engine's search path; often it is on the search path of your own shell only. The history does not say which agent. A definition file that names the full path of the program and of its interpreter helps (guide/tools.md, \"Agent definition files\").",
+                "런처가 종료 코드 127 로 끝났습니다. 프로그램이나 그것이 필요로 하는 인터프리터(프로그램의 첫 줄이 가리키는 프로그램, 예: `node`)를 엔진의 검색 경로에서 찾지 못한 것으로, 사용자 셸의 검색 경로에만 있는 경우가 흔합니다. 기록에는 어느 에이전트인지가 없습니다. 프로그램과 그 인터프리터의 전체 경로를 적은 정의 파일을 더합니다 (guide/tools.md 의 \"Agent definition files\").",
+            ),
+            Some(_) => lang.pick(
+                "The word is the one reason the history keeps of this failure; the history does not say which agent, and holds no text.",
+                "이 낱말이 기록에 남는 이 실패의 이유의 전부입니다. 기록에는 어느 에이전트인지가 없고 글도 없습니다.",
+            ),
+            None => lang.pick(
+                "The history does not say which agent or why. If the engine did not find the agent's program, a definition file that names its full path helps (guide/tools.md, \"Agent definition files\").",
+                "기록에는 어느 에이전트인지, 왜 실패했는지가 없습니다. 엔진이 에이전트 프로그램을 찾지 못한 것이면, 전체 경로를 적은 정의 파일을 더합니다 (guide/tools.md 의 \"Agent definition files\").",
+            ),
+        }),
         Start::Never => Check::unknown(
             "start_session",
             label,
@@ -868,7 +943,7 @@ mod tests {
     /// The last line of a computer with nothing to fix, as `tenawa doctor`
     /// gives it (`to_fix` is a number the checks make; here it is 0).
     fn next(status: Status, lang: Lang) -> String {
-        next_step(&Facts { status, start: Start::Never }, 0, 8362, lang)
+        next_step(&Facts { status, start: Start::Never, registration: Registration::Silent }, 0, 8362, lang)
     }
 
     fn connection(kind: ConnectionKind) -> Connection {
@@ -989,8 +1064,13 @@ mod tests {
             (Lang::En, "set `engine_start` to `\"self\"` in the settings file"),
             (Lang::Ko, "`engine_start` 를 `\"self\"` 로 정하세요"),
         ] {
-            let text = report(&Facts { status: status.clone(), start: Start::Never }, 8362, lang, None)
-                .as_text(lang);
+            let text = report(
+                &Facts { status: status.clone(), start: Start::Never, registration: Registration::Silent },
+                8362,
+                lang,
+                None,
+            )
+            .as_text(lang);
             assert!(text.contains(said) && text.contains("a-folder/settings.toml"), "{text}");
         }
     }
@@ -999,7 +1079,13 @@ mod tests {
     fn an_engine_that_refuses_to_be_opened_names_the_likely_cause_only_at_the_medium_level() {
         let said = |at_medium: bool, lang: Lang| {
             let status = Status { engine: EngineState::Denied { at_medium }, ..Status::default() };
-            report(&Facts { status, start: Start::Never }, 8362, lang, None).as_text(lang)
+            report(
+                &Facts { status, start: Start::Never, registration: Registration::Silent },
+                8362,
+                lang,
+                None,
+            )
+            .as_text(lang)
         };
         let medium_en = "Windows refused to open the engine's pipe (access denied). This process runs at the ordinary integrity level, so the likely cause is an engine that was started in an administrator window (a process that is not elevated cannot open its pipe). Stop that engine and start it again from an ordinary window (not \"Run as administrator\").";
         let medium_ko = "Windows 가 엔진의 파이프를 열어 주지 않았습니다(접근 거부). 이 프로세스는 보통 권한으로 돌고 있으므로, 관리자 창에서 켠 엔진일 가능성이 큽니다(권한을 올리지 않은 프로세스는 그 파이프를 열 수 없습니다). 그 엔진을 끄고 보통 창(「관리자 권한으로 실행」이 아닌 창)에서 다시 켜 주세요.";
@@ -1029,8 +1115,13 @@ mod tests {
             assert!(at_medium.contains(DOCTOR_STATE) && at_medium.contains(DOCTOR_LIKELY), "{at_medium}");
             assert!(at_medium.contains(DOCTOR_WAY_OUT), "{at_medium}");
             let running = Status { engine: EngineState::Running("0.1.21".to_string()), ..Status::default() };
-            let at_high = report(&Facts { status: running, start: Start::Never }, 8362, Lang::En, None)
-                .as_text(Lang::En);
+            let at_high = report(
+                &Facts { status: running, start: Start::Never, registration: Registration::Silent },
+                8362,
+                Lang::En,
+                None,
+            )
+            .as_text(Lang::En);
             assert!(
                 judge_doctor_at_medium(Some(1), &at_medium, &at_high, &str::to_string).is_ok(),
                 "{at_medium}\n{at_high}"
@@ -1070,7 +1161,12 @@ mod tests {
             connection_list: vec![Connection { name: name.to_string(), ..connection(ConnectionKind::Key) }],
             ..main_with(Some("https://h.example"), Vec::new())
         };
-        let report = report(&Facts { status, start: Start::Never }, 8362, Lang::En, None);
+        let report = report(
+            &Facts { status, start: Start::Never, registration: Registration::Silent },
+            8362,
+            Lang::En,
+            None,
+        );
         let text = report.as_text(Lang::En);
         assert!(text.contains("    k?[2Jx?y?z (key, view, never used)\n"), "{text:?}");
         assert!(!text.chars().any(|c| c.is_control() && c != '\n') && !text.contains("\nz"), "{text:?}");
@@ -1107,6 +1203,80 @@ mod tests {
     /// What Windows looks like to the report: `choice_file` is `Some` only there.
     fn on_windows(status: Status) -> Status {
         Status { choice_file: Some("a-folder/settings.toml".to_string()), ..status }
+    }
+
+    #[test]
+    fn an_engine_that_is_too_old_is_fixed_with_hc_update_where_there_is_one_and_by_hand_on_windows() {
+        let fix_of = |status: Status, lang: Lang| {
+            let facts = Facts { status, start: Start::Never, registration: Registration::Silent };
+            let report = report(&facts, 8362, lang, None);
+            let engine = report.checks.iter().find(|check| check.id == "engine").unwrap().clone();
+            assert_eq!(engine.state, State::Fix);
+            engine.fix.unwrap()
+        };
+        let old = Status { engine: EngineState::TooOld("0.0.1".to_string()), ..Status::default() };
+        assert_eq!(fix_of(old.clone(), Lang::En), "Upgrade the engine with `hc update`.");
+        assert_eq!(fix_of(old.clone(), Lang::Ko), "`hc update` 로 엔진을 올려 주세요.");
+        assert_eq!(
+            fix_of(on_windows(old.clone()), Lang::En),
+            "A newer Windows build of the engine has to be put in place by hand."
+        );
+        assert_eq!(
+            fix_of(on_windows(old), Lang::Ko),
+            "엔진의 더 새로운 윈도우 빌드를 직접 받아 놓아야 합니다."
+        );
+    }
+
+    #[test]
+    fn a_registration_that_names_a_program_that_is_not_there_is_a_fix_in_both_languages_and_in_json() {
+        let said = |lang: Lang, registration: Registration| {
+            let facts = Facts { status: Status::default(), start: Start::Never, registration };
+            report(&facts, 8362, lang, None)
+        };
+        let silent = said(Lang::En, Registration::Silent);
+        assert!(silent.checks.iter().all(|check| check.id != "registration"));
+        let gone = Registration::PointsNowhere("~/gone/tenawa".to_string());
+        for (lang, text, fix) in [
+            (
+                Lang::En,
+                "the service's registration names a program that is not there (~/gone/tenawa)",
+                "Run `tenawa setup` again: it registers the service again with the program that runs it.",
+            ),
+            (
+                Lang::Ko,
+                "서비스 등록이 없는 프로그램을 가리킵니다 (~/gone/tenawa)",
+                "`tenawa setup` 을 다시 실행하세요. 그 명령을 실행하는 프로그램으로 서비스 등록이 다시 만들어집니다.",
+            ),
+        ] {
+            let report = said(lang, gone.clone());
+            let check = report.checks.iter().find(|check| check.id == "registration").unwrap();
+            assert_eq!(
+                (check.state, check.text.as_str(), check.fix.as_deref()),
+                (State::Fix, text, Some(fix))
+            );
+            assert_eq!(report.to_fix, silent.to_fix + 1);
+            let json = report.as_json();
+            let entry =
+                json["checks"].as_array().unwrap().iter().find(|c| c["check"] == "registration").unwrap();
+            assert_eq!(entry, &json!({"check": "registration", "state": "fix", "text": text, "fix": fix}));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_program_is_gone_only_when_the_file_system_says_it_is_not_found() {
+        let folder = std::env::temp_dir().join(format!("tnw-gone-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let there = folder.join("tenawa");
+        std::fs::write(&there, "x").unwrap();
+        assert!(!is_gone(&there));
+        assert!(!is_gone(&folder), "a folder is something that exists");
+        assert!(is_gone(&folder.join("missing")));
+        // A link that leads nowhere leads to no file.
+        let link = folder.join("link");
+        std::os::unix::fs::symlink(folder.join("missing"), &link).unwrap();
+        assert!(is_gone(&link));
+        let _ = std::fs::remove_dir_all(&folder);
     }
 
     #[test]
@@ -1156,7 +1326,12 @@ mod tests {
         assert_eq!(next(on_windows(member), Lang::En), "nothing is left to fix.");
         // The count of what is to fix is said as it always was.
         let windows = on_windows(Status::default());
-        let said = next_step(&Facts { status: windows, start: Start::Never }, 2, 8362, Lang::En);
+        let said = next_step(
+            &Facts { status: windows, start: Start::Never, registration: Registration::Silent },
+            2,
+            8362,
+            Lang::En,
+        );
         assert_eq!(said, "2 things to fix (the lines marked ✘).");
         // Every command the sentence names is one that Windows does not refuse, and exists.
         for name in ["ls", "look"] {
@@ -1260,7 +1435,8 @@ mod tests {
                                 connection_list,
                                 ..Status::default()
                             });
-                            let facts = Facts { status, start: Start::Never };
+                            let facts =
+                                Facts { status, start: Start::Never, registration: Registration::Silent };
                             for lang in [Lang::En, Lang::Ko] {
                                 let report = report(&facts, 8362, lang, None);
                                 let mut shown = vec![report.as_text(lang)];

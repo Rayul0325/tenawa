@@ -50,3 +50,11 @@ bypass_args = ["--trust-all-tools"]
 # help, and none of the three runs showed a state other than `unknown` (the
 # screen was the login question).
 status_args = []
+
+# No `[[screens]]` table: left out on purpose. The one capture (2026-12-17, Kiro
+# CLI 3.11.0) is a single frame of the unanswered question ("You are not
+# logged in. Login now?", an arrow on `Yes`, `No` below). Nothing shows what the
+# screen looks like after the answer (the login opens a browser, so the menu
+# may well stay as it is, arrow and all), so no piece can tell the answered
+# form from the unanswered one. A false `blocked` costs more than a question
+# that is not caught.

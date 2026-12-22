@@ -80,7 +80,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll};
 use tenawa_core::{ErrorCode, Level, ToolError, ToolResult};
-use tenawa_store::{HistoryEntry, StoreError};
+use tenawa_store::{HistoryEntry, StoreError, kind_word};
 
 /// What the history says for a call whose tool name is not in the tool
 /// table. The name itself is not kept: it is whatever the caller typed.
@@ -259,6 +259,9 @@ impl Dispatcher {
             ok: result.is_ok(),
             error: result.as_ref().err().map(|error| error.code),
             ms: u64::try_from(took).unwrap_or(0),
+            // The engine's own word for a refusal, when its shape is a word's;
+            // never the message, and never anything a caller is sent.
+            kind: result.as_ref().err().and_then(|error| error.engine_kind()).and_then(kind_word),
         };
         if context.store().append_history(&line).is_err() {
             self.inner.unrecorded.fetch_add(1, Ordering::Relaxed);

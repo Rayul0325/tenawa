@@ -11,7 +11,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use support::{Fake, Scratch, UID, failed, mode_of, said};
 use tenawa_setup::autostart::{
-    enable_commands, entry_file, entry_name, entry_text, register, service_entry, undo_commands, unregister,
+    enable_commands, entry_file, entry_name, entry_text, register, registered_service_program, service_entry,
+    service_program_in, undo_commands, unregister,
 };
 use tenawa_setup::{AutoStartError, Entry, EntryKind, Load, LoaderProblem, Os};
 
@@ -1033,4 +1034,99 @@ fn the_tunnel_has_an_entry_of_its_own_name_and_the_undo_is_spelled_out() {
         undo_commands(&linux, EntryKind::Service),
         ["systemctl --user disable --now tenawa.service", "rm ~/.config/systemd/user/tenawa.service"]
     );
+}
+
+#[test]
+fn the_program_of_a_service_file_is_read_back_out_of_what_the_writer_writes_and_only_out_of_that() {
+    // Every character the two writers treat specially, in a full path.
+    for program in [
+        "/opt/tenawa/bin/tenawa",
+        "/h/.npm-global/lib/node_modules/tenawa-linux-x64/bin/tenawa",
+        "/h/a b/c&d<e>\"f\\g%h$i'j/tenawa",
+        "/h/&amp;lt;/tenawa",
+        "/h/\" \"serve/tenawa",
+    ] {
+        for os in [Os::MacOs, Os::Linux] {
+            let text = entry_text(
+                os,
+                &entry(
+                    &[program, "serve"],
+                    &[("SHELL", "/bin/zsh")],
+                    Some("/h/.local/share/tenawa/service.log"),
+                ),
+            )
+            .unwrap();
+            assert_eq!(service_program_in(os, &text), Some(PathBuf::from(program)), "{os:?} {program}");
+        }
+    }
+    let text = |os, argv: &[&str], kind| {
+        let mut made = entry(argv, &[], None);
+        made.kind = kind;
+        entry_text(os, &made).unwrap()
+    };
+    for os in [Os::MacOs, Os::Linux] {
+        // Another kind of entry, another command, a path that is not a full path: no guess.
+        assert_eq!(
+            service_program_in(os, &text(os, &["/p/tenawa", "serve"], EntryKind::Tunnel)),
+            None,
+            "{os:?}"
+        );
+        assert_eq!(service_program_in(os, &text(os, &["/p/tenawa", "serve", "x"], EntryKind::Service)), None);
+        assert_eq!(service_program_in(os, &text(os, &["/p/tenawa", "setup"], EntryKind::Service)), None);
+        assert_eq!(service_program_in(os, &text(os, &["tenawa", "serve"], EntryKind::Service)), None);
+        assert_eq!(service_program_in(os, &text(os, &["/p/tenawa"], EntryKind::Service)), None);
+        assert_eq!(service_program_in(os, ""), None);
+        assert_eq!(service_program_in(os, "not an entry file\n"), None);
+    }
+    // A text that a person changed so that the writer could not have made it.
+    let plist = text(Os::MacOs, &["/p/tenawa", "serve"], EntryKind::Service);
+    assert_eq!(service_program_in(Os::MacOs, &plist.replace("/p/tenawa", "/p/&tenawa")), None);
+    let unit = text(Os::Linux, &["/p/tenawa", "serve"], EntryKind::Service);
+    assert_eq!(service_program_in(Os::Linux, &unit.replace("/p/tenawa", "/p/\\tenawa")), None);
+    assert_eq!(service_program_in(Os::Linux, &unit.replace("/p/tenawa", "/p/%tenawa")), None);
+    // Windows has no file of this kind.
+    assert_eq!(service_program_in(Os::Windows, &unit), None);
+}
+
+#[test]
+fn the_program_a_registered_service_runs_is_told_only_when_setup_recorded_the_registration() {
+    for os in [Os::MacOs, Os::Linux] {
+        // (Leaked, so that the two stand-ins have one lifetime: a test.)
+        let loaded: &'static Cell<bool> = Box::leak(Box::new(Cell::new(false)));
+        let scratch = Scratch::new();
+        scratch.stand_in(if os == Os::MacOs { "launchctl" } else { "systemctl" });
+        let mac = launchctl(loaded);
+        let linux = Fake::quiet();
+        let fake = if os == Os::MacOs { &mac } else { &linux };
+        let env = scratch.env(&[("SHELL", "/bin/zsh")]);
+        let lookup = |key: &str| env.get(key).cloned();
+        let place = scratch.place(&lookup, fake, os);
+        // Nothing registered yet: nothing is told.
+        assert_eq!(registered_service_program(&place), None, "{os:?}");
+        let registered = register(&place, &service_entry(&place)).unwrap();
+        assert_eq!(registered.load, Load::Loaded);
+        assert_eq!(registered_service_program(&place), Some(scratch.tenawa()), "{os:?}");
+        // The file is gone, or is not the one setup writes: nothing is told.
+        let text = fs::read_to_string(&registered.file).unwrap();
+        fs::write(&registered.file, text.replace("serve", "run")).unwrap();
+        assert_eq!(registered_service_program(&place), None, "{os:?}");
+        fs::remove_file(&registered.file).unwrap();
+        assert_eq!(registered_service_program(&place), None, "{os:?}");
+        // Nothing was written by the asking.
+        assert!(!registered.file.exists());
+    }
+}
+
+#[test]
+fn a_registration_setup_could_not_load_is_not_one_the_record_says_setup_made() {
+    // The file is there, but nothing says that setup registered the service: no `loaded` in the record.
+    let scratch = Scratch::new();
+    let fake = Fake::untouched();
+    let env = scratch.env(&[]);
+    let lookup = |key: &str| env.get(key).cloned();
+    let place = scratch.place(&lookup, &fake, Os::MacOs);
+    let registered = register(&place, &service_entry(&place)).unwrap();
+    assert!(matches!(registered.load, Load::NotLoaded(_)));
+    assert!(registered.file.is_file());
+    assert_eq!(registered_service_program(&place), None);
 }

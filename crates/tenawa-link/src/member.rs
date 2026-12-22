@@ -125,10 +125,16 @@ impl std::fmt::Debug for MemberLink {
     }
 }
 
-/// Whether the session was busy: working, or waiting for an answer.
+/// Whether the session was busy: working, or waiting for an answer that the
+/// agent itself reported. A wait that only the screen told is not busy: the
+/// agent reported nothing, so its going silent again is no exit.
 fn was_busy(facts: &SessionFacts) -> bool {
     facts.standing == Standing::Watched
-        && matches!(facts.state, SessionState::Working | SessionState::Blocked)
+        && match facts.state {
+            SessionState::Working => true,
+            SessionState::Blocked => !facts.told_by_screen,
+            _ => false,
+        }
 }
 
 impl MemberLink {

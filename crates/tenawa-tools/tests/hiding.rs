@@ -313,6 +313,7 @@ fn line(second: u32, tool: &str, host: Option<&str>, session: Option<&str>) -> H
         ok: true,
         error: None,
         ms: 1,
+        kind: None,
     }
 }
 
@@ -440,6 +441,7 @@ fn line_of(n: u32, caller: &str, kind: CallerKind, tool: &str) -> HistoryEntry {
         ok: true,
         error: None,
         ms: 5,
+        kind: None,
     }
 }
 

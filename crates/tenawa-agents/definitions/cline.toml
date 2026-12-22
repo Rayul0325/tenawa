@@ -128,3 +128,25 @@ status_args = []
 # `--update` exist), so the version may change between two starts; and the
 # `hub` (a background daemon, `cline hub`, `--zen`) is started by the program
 # itself, `cline doctor fix` "Kill[s] all running processes".
+
+# What the first question looks like on the screen. The agent reports no
+# status while it asks (the row stays `unknown`), so tenawa reads the visible
+# screen of a session of this agent that reports nothing, and a screen that
+# matches a table below is a wait of its kind (`blocked`). Pieces are the
+# question's own words, copied from a captured screen (2026-12-17, Cline CLI 3.0.77);
+# never a path, a folder name, a version or an account. A status the agent
+# reports always wins.
+#
+# Class: a step prompt that changes its marker when it is answered (a filled
+# diamond and a filled dot while it asks). The pieces carry the marker as
+# captured. The screen captured after the answer is the welcome screen, with
+# no question (the answered form of the step itself was not captured).
+# Evidence that the answered question leaves the screen: captured (2026-12-17,
+# 3.0.77): the screen after the answer (35 non-empty lines) holds no trust
+# question at all, only the welcome screen, so the table has no `tail_lines`
+# (in the unanswered capture the question is at 5 and the choice at 4 from the
+# end).
+
+[[screens]]
+kind = "permission"
+all = ["◆ Do you trust the files in this folder?", "● Yes, I trust this folder"]

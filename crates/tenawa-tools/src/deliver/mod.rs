@@ -56,6 +56,7 @@ mod press;
 mod say;
 mod stop_turn;
 
+use crate::first_question::apply;
 use crate::read::MAX_ID_CHARS;
 use crate::screen::{read_screen_for, visible_token};
 use crate::{Call, Finished, Input, InputSpec, Kind, SharedTool, terminal_input};
@@ -68,6 +69,7 @@ use tenawa_core::engine::LABEL_SEEN;
 use tenawa_core::{ErrorCode, ToolError, ToolResult};
 use tenawa_engine::{EngineError, EngineExt};
 use tenawa_session::{Audience, HostContext, SessionEntry, SessionState, session_entry};
+use tenawa_store::Mark;
 
 /// How long `say`, `press`, `stop_turn` and `end_session` may take, the
 /// wait in the session's line included.
@@ -129,12 +131,28 @@ struct Now {
 }
 
 /// Read the session's state and turn number from the engine.
+///
+/// A session whose agent reports no status may ask its first question
+/// before it does: then the state is what its screen tells
+/// ([`crate::first_question`]). Which sessions are hidden is read first,
+/// so that the screen of a hidden session is not read; when the marks cannot
+/// be read nothing is read from any screen.
 async fn read_now(call: &Call, id: &str) -> Result<Now, EngineError> {
     let terminal = call.engine().get(id).await?;
-    let marks = HostContext { host: call.host().to_string(), ..HostContext::default() };
+    let hidden = call.store().marked(Mark::Hidden).ok();
+    let known_hidden = hidden.clone().unwrap_or_default();
+    let marks = HostContext { host: call.host().to_string(), hidden: known_hidden, ..HostContext::default() };
     let agents = |program: &str, argv: &[String]| call.agents().agent_for(program, argv).map(str::to_string);
     Ok(match session_entry(&marks, &terminal_input(&terminal), &agents, Audience::Inside) {
-        SessionEntry::Running(row) => Now { state: row.state, turn: row.turn },
+        SessionEntry::Running(row) => {
+            let mut rows = [*row];
+            if hidden.is_some() {
+                let told = call.context().this_computer().questions_told(&rows, false).await;
+                apply(&mut rows, &told);
+            }
+            let [row] = rows;
+            Now { state: row.state, turn: row.turn }
+        }
         SessionEntry::Exited(_) | SessionEntry::Absent => {
             Now { state: SessionState::Exited, turn: terminal.turn }
         }

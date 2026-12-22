@@ -60,6 +60,7 @@
 //! | `limits` | How account limits are read: `claude` or `codex`. |
 //! | `history.path` | The folder of the conversation logs: absolute, or starting with `~` for the home folder. |
 //! | `history.format` | The log format: `claude` or `codex`. |
+//! | `[[screens]]` | Optional, up to 8 tables. A first question of the agent that it does not report (a folder to trust, a login, a consent), told by its words on the screen: `kind` is `permission`, `auth` or `question`; `all` is a list of up to 8 literal text pieces of 3 to 120 characters that must all occur in the visible screen text, and `last_line` is a list of the same kind that must all occur in the last non-empty line of it (what was typed after the prompt does not matter). At least one of the two lists is not empty. `tail_lines` (optional, a whole number from 1 to 60, only in a table with `all`): the pieces of `all` must then occur within the last that many non-empty lines of the screen, not anywhere on it; for a program that is answered by drawing its next screen below the old one. Runs of whitespace count as one space. No patterns of any other kind. The first matching table wins. A session of the agent that reports no status is read only for these. |
 //!
 //! A key that is not in this table makes the file invalid, so a typo is
 //! reported instead of ignored. An agent without `limits` or `[history]` can
@@ -80,8 +81,9 @@ pub use conversations::{
 };
 
 pub use definition::{
-    AgentDefinition, DefinitionError, History, HistoryFormat, LimitsMethod, MAX_NAME_LEN, PROMPT_PLACEHOLDER,
-    PromptAtStart,
+    AgentDefinition, DefinitionError, History, HistoryFormat, LimitsMethod, MAX_NAME_LEN, MAX_PIECE_CHARS,
+    MAX_SCREEN_PIECES, MAX_SCREENS, MAX_TAIL_LINES, MIN_PIECE_CHARS, PROMPT_PLACEHOLDER, PromptAtStart,
+    ScreenPattern, screen_question,
 };
 pub use launch::{Launch, LaunchRequest, MAX_EXTRA_ARGS, StartMode};
 pub use limits::{LimitsReading, read_limits};

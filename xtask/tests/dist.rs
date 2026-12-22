@@ -1011,7 +1011,8 @@ fn the_release_and_first_run_workflows_start_by_hand_and_publish_nothing() {
     assert!(release.contains("sh dist/pack.sh"), "packs through dist/pack.sh");
     assert!(release.contains("sh dist/checksums.sh"), "lists through dist/checksums.sh");
 
-    assert_a_button_that_reads_and_publishes_nothing(".github/workflows/first-run.yml");
+    // `first-run.yml` installs the package of the registry and two agents, so it may hold the word
+    // `npm `: it has its own test, which keeps every other word of the list out of it.
     assert_a_button_that_reads_and_publishes_nothing(".github/workflows/windows-probe.yml");
 }
 
@@ -2135,6 +2136,208 @@ fn the_windows_probe_shared_folder_is_written_only_by_administrators() {
             lower[at..].lines().next().unwrap_or("")
         );
     }
+}
+
+/// `first-run.yml` may install two kinds of package with the package manager of the runner, and
+/// nothing else (decision 0111): the published package of tenawa, and the official packages of
+/// Claude Code and of Codex, each into a scratch folder of the run. It is read as text, like the
+/// other buttons. It shares the checks of `assert_a_button_that_reads` with them (the button is the
+/// only trigger, the permission is `contents: read`, no word of publishing, of secrets or of a
+/// token) with the one word `npm ` taken off the list and the ways of running a fetched command
+/// added, and adds: the three new inputs are choices with exactly the listed options and the
+/// listed default; the inputs reach a script only as the three environment variables of the job;
+/// every word after `npm` is `install`, `uninstall` or `--version`, and nothing that could hide
+/// that word follows it; the installs are exactly three lines (tenawa, Claude Code, Codex) and the
+/// uninstall exactly one, each with the scratch folder of the run in `--prefix "$FR/`, from the
+/// registry, and each names a package of the pinned list; no address but the registry; the one
+/// step that may fail quietly is the step of the agents; the agents are only started, looked at
+/// and ended (no prompt, no text sent to them).
+#[test]
+fn the_first_run_workflow_installs_only_the_named_packages_into_scratch_folders_and_publishes_nothing() {
+    let file = ".github/workflows/first-run.yml";
+    let mut forbidden: Vec<&str> =
+        BUTTON_FORBIDDEN_WORDS.iter().copied().filter(|word| *word != "npm ").collect();
+    assert_eq!(forbidden.len(), BUTTON_FORBIDDEN_WORDS.len() - 1, "`npm ` is on the list once");
+    // Other ways to run a command that was fetched, or to hide the word after `npm`.
+    forbidden.extend([
+        "npx",
+        "bunx",
+        "bun x",
+        "node -e",
+        "node --eval",
+        "node -p",
+        "node --print",
+        "${ifs}",
+        "$ifs",
+        "upload-artifact",
+        "curl ",
+    ]);
+    let text = assert_a_button_that_reads(file, &forbidden);
+    let lines: Vec<&str> = text.lines().collect();
+    let indent = |line: &str| line.len() - line.trim_start().len();
+    // The lines under the line `at` (deeper than it), blank lines left out.
+    let under = |at: usize| -> Vec<&str> {
+        lines[at + 1..]
+            .iter()
+            .copied()
+            .take_while(|line| line.trim().is_empty() || indent(line) > indent(lines[at]))
+            .filter(|line| !line.trim().is_empty())
+            .collect()
+    };
+    let line_of = |wanted: &str| {
+        lines
+            .iter()
+            .position(|line| line.trim() == wanted)
+            .unwrap_or_else(|| panic!("{file}: a line `{wanted}`"))
+    };
+
+    // The three new inputs are choices from a fixed list, with a default that is the first option:
+    // free text would reach a script.
+    let inputs = under(line_of("inputs:"));
+    let key_indent = indent(inputs[0]);
+    for (name, options) in [
+        ("install", ["archive", "npm"]),
+        ("remove", ["tenawa-first", "npm-first"]),
+        ("agents", ["none", "two"]),
+    ] {
+        let at = inputs
+            .iter()
+            .position(|line| indent(line) == key_indent && line.trim() == format!("{name}:"))
+            .unwrap_or_else(|| panic!("{file}: an input `{name}`"));
+        let block: Vec<&str> =
+            inputs[at + 1..].iter().copied().take_while(|line| indent(line) > key_indent).collect();
+        assert!(block.iter().any(|line| line.trim() == "type: choice"), "{file}: `{name}` is a choice");
+        assert!(
+            !block.iter().any(|line| line.trim().starts_with("type: string")),
+            "{file}: `{name}` is not free text"
+        );
+        let options_at = block.iter().position(|line| line.trim() == "options:").expect("a list of options");
+        let listed: Vec<&str> =
+            block[options_at + 1..].iter().filter_map(|line| line.trim().strip_prefix("- ")).collect();
+        assert_eq!(listed, options, "{file}: the options of `{name}`");
+        let default = block.iter().find_map(|line| line.trim().strip_prefix("default: ")).expect("a default");
+        assert_eq!(default, options[0], "{file}: the default of `{name}`");
+    }
+
+    // The inputs reach a script only as environment variables of the job (one each); everywhere else
+    // an input is read by the workflow itself (an `if:`, the matrix), never put into a script.
+    for name in ["install", "remove", "agents"] {
+        let reads: Vec<&&str> =
+            lines.iter().filter(|line| line.trim() == format!("{name}: ${{{{ inputs.{name} }}}}")).collect();
+        assert_eq!(reads.len(), 1, "{file}: `inputs.{name}` is read into the environment once");
+    }
+    for line in lines.iter().filter(|line| line.contains("inputs.")) {
+        let line = line.trim();
+        assert!(
+            line.starts_with("if: ")
+                || line.contains("[inputs.targets]")
+                || ["install", "remove", "agents"]
+                    .iter()
+                    .any(|name| line == format!("{name}: ${{{{ inputs.{name} }}}}")),
+            "{file}: `{line}` reads an input where only the environment, an `if:` and the matrix may"
+        );
+    }
+
+    // Every word after `npm` (a space or a tab between) is `install`, `uninstall` or `--version`:
+    // no `publish`, `exec`, `login`, `pack`... After `npm` there is no backslash, `$`, quote or
+    // backtick that could hide the word that follows.
+    let (mut installs, mut uninstalls) = (0, 0);
+    for (at, _) in text.match_indices("npm") {
+        match text[at + 3..].chars().next() {
+            Some(' ' | '\t') => {
+                let word = text[at + 3..].split_whitespace().next().unwrap_or("");
+                assert!(
+                    ["install", "uninstall", "--version"].contains(&word),
+                    "{file}: `npm {word}` is not `npm install`, `npm uninstall` or `npm --version`"
+                );
+                installs += usize::from(word == "install");
+                uninstalls += usize::from(word == "uninstall");
+            }
+            Some(hiding @ ('\\' | '$' | '"' | '\'' | '`')) => {
+                panic!("{file}: `npm{hiding}` could hide the word after `npm`")
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(installs, 3, "{file}: three installs (tenawa, Claude Code, Codex)");
+    assert_eq!(uninstalls, 1, "{file}: one uninstall (tenawa)");
+    // Each install goes into a scratch folder of the run, from the registry, without the audit
+    // request, and the package is one of the three that are pinned by name, with its own folder.
+    let pinned = [
+        ("\"tenawa@$ws_version\"", "\"$fr/npm-global\""),
+        ("@anthropic-ai/claude-code@latest", "\"$fr/agents\""),
+        ("@openai/codex@latest", "\"$fr/agents\""),
+    ];
+    let mut seen = Vec::new();
+    for line in lines.iter().filter(|line| line.contains("npm install")) {
+        for needed in [" -g --prefix \"$fr/", "--registry https://registry.npmjs.org/ ", "--no-audit"] {
+            assert!(line.contains(needed), "{file}: `{}` lacks `{needed}`", line.trim());
+        }
+        let words: Vec<&str> = line.split_whitespace().collect();
+        let after = words.iter().position(|word| *word == "--no-fund").expect("`--no-fund`") + 1;
+        let package = words[after];
+        let (_, folder) = pinned
+            .iter()
+            .find(|(name, _)| *name == package)
+            .unwrap_or_else(|| panic!("{file}: `{}` installs `{package}`, which is not pinned", line.trim()));
+        assert!(
+            line.contains(&format!("--prefix {folder} ")),
+            "{file}: `{package}` goes into {folder}: `{}`",
+            line.trim()
+        );
+        assert_eq!(
+            words.len() - after - 1,
+            usize::from(package != pinned[0].0) * 2,
+            "{file}: the rest of the line"
+        );
+        seen.push(package);
+    }
+    seen.sort_unstable();
+    let mut expected: Vec<&str> = pinned.iter().map(|(name, _)| *name).collect();
+    expected.sort_unstable();
+    assert_eq!(seen, expected, "{file}: each pinned package is installed once");
+    for line in lines.iter().filter(|line| line.contains("npm uninstall")) {
+        assert_eq!(
+            line.trim(),
+            "npm uninstall -g --prefix \"$fr/npm-global\" tenawa",
+            "{file}: the one uninstall"
+        );
+    }
+    assert!(
+        text.matches("https://").count() == text.matches("https://registry.npmjs.org/").count(),
+        "{file}: an address other than the registry"
+    );
+
+    // The one place where a failure may be ignored is the step of the agents: `continue-on-error` is
+    // in the file once, as a key of that step, which runs only for `agents = two` with the program
+    // built here, has a time limit of its own, and sends nothing to the agents but the start.
+    assert_eq!(text.matches("continue-on-error").count(), 1, "{file}: `continue-on-error` once");
+    let at = lines.iter().position(|line| line.trim() == "continue-on-error: true").unwrap();
+    let step_at = (0..at).rev().find(|n| lines[*n].trim_start().starts_with("- name:")).unwrap();
+    let step_end =
+        (at..lines.len()).find(|n| lines[*n].trim_start().starts_with("- ")).unwrap_or(lines.len());
+    let step = lines[step_at..step_end].join("\n");
+    assert!(
+        step.contains("if: ${{ !cancelled() && inputs.agents == 'two' && inputs.install == 'archive' }}"),
+        "{file}: the step that may fail quietly is the step of the agents"
+    );
+    assert!(step.contains("timeout-minutes: 6"), "{file}: the step of the agents has a limit of its own");
+    for sent in ["--prompt", "--bypass", " say ", "press", "--text", "--keys"] {
+        assert!(!step.contains(sent), "{file}: the step of the agents sends `{sent}`");
+    }
+    // What is typed into a session anywhere else goes to the shell session of the first use only.
+    for line in lines.iter().filter(|line| line.contains("tw say")) {
+        assert!(line.contains("--id first-run "), "{file}: `{}` types into another session", line.trim());
+    }
+    // The definitions are named `fr-claude` and `fr-codex` and no other session is started.
+    for line in lines.iter().filter(|line| line.contains("tw start_session")) {
+        assert!(
+            line.contains("--agent \"$1\" --name \"$1\""),
+            "{file}: `{}` starts something other than the pair of the step",
+            line.trim()
+        );
+    }
+    assert!(step.contains("for pair in \"fr-claude $has_claude\" \"fr-codex $has_codex\"; do"));
 }
 
 /// Every 64-digit hexadecimal number in the workflows is the SHA-256 of the engine's Windows

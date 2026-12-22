@@ -64,3 +64,35 @@ bypass_args = ["--yes-always"]
 # No option that would make the program report its status was found in its
 # help; the one run showed `unknown` (at the git question).
 status_args = []
+
+# What the first question looks like on the screen. The agent reports no
+# status while it asks (the row stays `unknown`), so tenawa reads the visible
+# screen of a session of this agent that reports nothing, and a screen that
+# matches a table below is a wait of its kind (`blocked`). Pieces are the
+# question's own words, copied from a captured screen (2026-12-17, aider 0.86.2);
+# never a path, a folder name, a version or an account. A status the agent
+# reports always wins.
+#
+# Class: a line prompt: it prints the question and reads one line. The prompt stays
+# above whatever the program prints next (the git setup lines, the banner),
+# so the prompt's own text is in `last_line`. It is cut to the tail of the
+# prompt. Known limit: the piece sits at columns 70 to 87 of the captured
+# line, so in a terminal narrower than that the prompt wraps inside the piece
+# and is not recognised (a miss: the session stays `unknown`, the safe side).
+#
+# Evidence that the answered question leaves the tail of the screen: only an
+# assumption. No screen after the answer was captured (a login or a key was
+# not given, and the lab denied the browser): the prompt is believed to stay
+# above whatever is printed next, which is what a line prompt does, and the
+# `last_line` piece is what tells the answered form. `tail_lines` is added on
+# top of it at no cost: in the capture (2026-12-17, 0.86.2) the question is the last
+# line of the screen (1 from the end), so
+# `tail_lines = 4` leaves three lines for a wrapped prompt, and a git question
+# that is far up in the scrollback while a later prompt of the same shape
+# ("(Y)es/(N)o [Yes]:") is the last line is not read as this one.
+
+[[screens]]
+kind = "question"
+all = ["No git repo found, create one to track"]
+last_line = ["(Y)es/(N)o [Yes]:"]
+tail_lines = 4

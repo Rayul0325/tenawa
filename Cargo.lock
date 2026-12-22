@@ -1558,7 +1558,7 @@ dependencies = [
 
 [[package]]
 name = "tenawa"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64",
  "bytes",
@@ -1595,7 +1595,7 @@ dependencies = [
 
 [[package]]
 name = "tenawa-agents"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "chrono",
  "ruzstd",
@@ -1610,7 +1610,7 @@ dependencies = [
 
 [[package]]
 name = "tenawa-alerts"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "reqwest",
  "rustls",
@@ -1628,7 +1628,7 @@ dependencies = [
 
 [[package]]
 name = "tenawa-capture"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "filedescriptor",
  "portable-pty",
@@ -1645,7 +1645,7 @@ dependencies = [
 
 [[package]]
 name = "tenawa-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -1653,7 +1653,7 @@ dependencies = [
 
 [[package]]
 name = "tenawa-engine"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -1667,7 +1667,7 @@ dependencies = [
 
 [[package]]
 name = "tenawa-link"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bytes",
  "futures-util",
@@ -1693,7 +1693,7 @@ dependencies = [
 
 [[package]]
 name = "tenawa-session"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -1704,7 +1704,7 @@ dependencies = [
 
 [[package]]
 name = "tenawa-setup"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "portable-pty",
  "reqwest",
@@ -1724,7 +1724,7 @@ dependencies = [
 
 [[package]]
 name = "tenawa-store"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "chrono",
  "serde",
@@ -1740,7 +1740,7 @@ dependencies = [
 
 [[package]]
 name = "tenawa-testkit"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "portable-pty",
  "rustls",
@@ -1751,7 +1751,7 @@ dependencies = [
 
 [[package]]
 name = "tenawa-tools"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "regex",
  "reqwest",
@@ -1770,7 +1770,7 @@ dependencies = [
 
 [[package]]
 name = "tenawa-win"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "tenawa-core",
  "windows-sys 0.61.2",
@@ -2408,7 +2408,7 @@ checksum = "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc"
 
 [[package]]
 name = "xtask"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde_json",
  "tenawa-core",

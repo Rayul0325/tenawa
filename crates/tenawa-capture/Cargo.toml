@@ -16,9 +16,9 @@ exclude.workspace = true
 workspace = true
 
 [dependencies]
-tenawa-core = { version = "0.1.0", path = "../tenawa-core" }
-tenawa-engine = { version = "0.1.0", path = "../tenawa-engine" }
-tenawa-store = { version = "0.1.0", path = "../tenawa-store" }
+tenawa-core = { version = "0.2.0", path = "../tenawa-core" }
+tenawa-engine = { version = "0.2.0", path = "../tenawa-engine" }
+tenawa-store = { version = "0.2.0", path = "../tenawa-store" }
 thiserror = "2.0.21"
 tokio = { version = "1.54.1", features = ["rt", "sync", "time", "signal", "macros", "net"] }
 

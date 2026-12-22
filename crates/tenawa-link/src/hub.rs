@@ -1446,6 +1446,7 @@ mod tests {
             turn: 1,
             standing: Standing::Watched,
             muted: false,
+            told_by_screen: false,
         };
         let sessions = vec![Reported { id: "t1".to_string(), facts: waits, was: None }];
         let ended_shown = Vec::new();

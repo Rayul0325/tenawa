@@ -1,0 +1,10 @@
+Welcome to Cline
+Connect a model provider to get started.
+│ ☺ Sign in with Cline                                           → │
+│   Latest models with regular free promos                         │
+│ ✦ Sign in with ClinePass                                         │
+│   Low cost subscription for everyone                             │
+│ ✦ Sign in with ChatGPT                                           │
+│   Use your ChatGPT Plus subscription                             │
+│ ⌂ Run local model                                                │
+│   Free and private, with Ollama or LM Studio                     │

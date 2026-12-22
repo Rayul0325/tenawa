@@ -26,11 +26,11 @@ rustls-platform-verifier = "0.7.1"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 sha2 = "0.11.1"
-tenawa-alerts = { version = "0.1.0", path = "../tenawa-alerts" }
-tenawa-core = { version = "0.1.0", path = "../tenawa-core" }
-tenawa-session = { version = "0.1.0", path = "../tenawa-session" }
-tenawa-store = { version = "0.1.0", path = "../tenawa-store" }
-tenawa-tools = { version = "0.1.0", path = "../tenawa-tools" }
+tenawa-alerts = { version = "0.2.0", path = "../tenawa-alerts" }
+tenawa-core = { version = "0.2.0", path = "../tenawa-core" }
+tenawa-session = { version = "0.2.0", path = "../tenawa-session" }
+tenawa-store = { version = "0.2.0", path = "../tenawa-store" }
+tenawa-tools = { version = "0.2.0", path = "../tenawa-tools" }
 thiserror = "2.0.21"
 tokio = { version = "1.54.1", features = ["full"] }
 

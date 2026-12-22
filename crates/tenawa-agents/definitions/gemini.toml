@@ -67,3 +67,58 @@ bypass_args = ["--yolo"]
 # signed out the sign-in question follows it; both keep the row `unknown`
 # and a prompt handed over at the start does not appear while they are open.
 status_args = []
+
+# What the first question looks like on the screen. The agent reports no
+# status while it asks (the row stays `unknown`), so tenawa reads the visible
+# screen of a session of this agent that reports nothing, and a screen that
+# matches a table below is a wait of its kind (`blocked`). Pieces are the
+# question's own words, copied from captured screens (2026-12-16 and
+# 2026-12-21, Gemini CLI 0.56.0; the second table is the sign-in question that
+# follows the first); never a path, a folder name, a version or an account. A
+# status the agent reports always wins.
+#
+# What was really seen on 2026-12-21 (0.56.0, signed out, an isolated lab, one
+# start, no login chosen, no model call): the program does NOT clear the screen
+# when the trust question is answered. It printed "Gemini CLI is restarting to
+# apply the trust changes...", a new process drew its banner and the sign-in
+# question BELOW the old trust box, and the old box stayed on the visible
+# screen, unchanged (its `● 1. Trust folder` line included), for the 60
+# seconds it was watched. So "a full-screen program that redraws on the
+# answer" is not what this program is, and the earlier belief (the trust box is
+# gone from the next screen) was wrong: a table that read the whole screen kept
+# reporting the answered trust question, as `permission`, over the sign-in
+# question that was the real wait.
+#
+# Class: the answer is drawn below the old question, which stays. A question
+# is the end of the screen while it waits, so each table says `tail_lines`:
+# its pieces must occur in the last that many non-empty lines. Measured on the
+# captures (a terminal 200 columns wide, a wrapped line counts as the lines it
+# is drawn in), counted from the last line as 1:
+#   - the trust question: the question line at 11, the selected line at 5;
+#     `tail_lines = 14` (a margin of three lines for a narrower terminal);
+#   - the sign-in question: the question line at 15, the selected line at 13;
+#     `tail_lines = 18`.
+# In the real screen after the answer the old trust question is at 42 from the
+# end and the sign-in question at 15: the trust table no longer matches it.
+# A terminal narrow enough to push a question past its `tail_lines` makes the
+# table miss it (the session stays `unknown`, the safe side).
+#
+# Order: the table of the later question first (the sign-in follows the trust
+# question), so that an old box that is still within the tail can never win
+# over the box that is drawn below it. Each table alone is also tested on the
+# real screens (`tests/screens.rs`).
+#
+# NOT seen: the answered form of the sign-in question (a login was not made),
+# so how long the sign-in box stays within the tail of the screen once it is
+# answered, and what is printed below it, is not known: if the program prints
+# little below an answered box, it can stay in the tail for a while.
+
+[[screens]]
+kind = "auth"
+all = ["How would you like to authenticate for this project?", "● 1. Sign in with Google"]
+tail_lines = 18
+
+[[screens]]
+kind = "permission"
+all = ["Do you trust the files in this folder?", "● 1. Trust folder"]
+tail_lines = 14

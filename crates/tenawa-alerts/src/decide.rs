@@ -93,6 +93,12 @@ const BATCH_ATTEMPTS: u32 = 3;
 pub const MAX_ENDED: usize = 4096;
 /// The longest title or message an alert carries, in characters.
 const MAX_LINE_CHARS: usize = 300;
+/// How long a living session whose status vanished from `working` or
+/// `blocked` (reported by the agent) is given to report it again before its
+/// `exited` is born. An agent that cleans up its status between two turns
+/// (or while it starts the next step) is not gone; one that is still silent
+/// this long is. A session that really ends is alerted at once.
+pub const EXIT_GRACE_SECONDS: u64 = 20;
 
 /// Names an alert between its birth and its number from the ledger.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -127,6 +133,11 @@ pub struct SessionFacts {
     pub turn: u64,
     pub standing: Standing,
     pub muted: bool,
+    /// The `blocked` was told by the screen, not reported by the agent (the
+    /// row's inside mark, see `tenawa_session::SessionRow::told_by_screen`).
+    /// Such a wait is no proof that the session was busy: when it is
+    /// answered and the row goes back to `unknown`, nothing exited.
+    pub told_by_screen: bool,
 }
 
 impl SessionFacts {
@@ -152,6 +163,7 @@ impl SessionFacts {
             turn: row.turn,
             standing,
             muted: row.muted,
+            told_by_screen: row.told_by_screen,
         }
     }
 }
@@ -277,6 +289,19 @@ struct Tracked {
     done_turn: Option<u64>,
     /// The turn `exited` was last alerted for.
     exited_turn: Option<u64>,
+    /// The status of a living session vanished from `working` or `blocked`
+    /// and its `exited` waits for [`EXIT_GRACE_SECONDS`]. Kept only while
+    /// the session stays silent.
+    pending_exit: Option<PendingExit>,
+}
+
+/// An `exited` that waits to see whether the status comes back.
+#[derive(Debug, Clone, Copy)]
+struct PendingExit {
+    /// The turn the session was in when its status vanished.
+    turn: u64,
+    /// When the alert is born if the session is still silent.
+    due: DateTime<Utc>,
 }
 
 #[derive(Debug)]
@@ -421,10 +446,16 @@ fn new_alert(
     }
 }
 
-/// Whether the session was busy: working, or waiting for an answer.
+/// Whether the session was busy: working, or waiting for an answer that the
+/// agent itself reported. A wait that only the screen told is not busy: the
+/// agent never reported anything, so its going silent again is no exit.
 fn was_busy(facts: &SessionFacts) -> bool {
     facts.standing == Standing::Watched
-        && matches!(facts.state, SessionState::Working | SessionState::Blocked)
+        && match facts.state {
+            SessionState::Working => true,
+            SessionState::Blocked => !facts.told_by_screen,
+            _ => false,
+        }
 }
 
 impl Decider {
@@ -483,10 +514,16 @@ impl Decider {
     pub fn was(&mut self, host: &str, id: &str, facts: SessionFacts) {
         let key: Key = (host.to_string(), id.to_string());
         match self.sessions.get_mut(&key) {
-            Some(tracked) => tracked.facts = facts,
+            Some(tracked) => {
+                tracked.facts = facts;
+                // What was said about the session before this is replaced
+                // by what it was; the next change is judged anew.
+                tracked.pending_exit = None;
+            }
             None if self.ended.get(&key).is_some_and(|ended| ended.turn == facts.turn) => {}
             None => {
-                let tracked = Tracked { facts, wait: None, done_turn: None, exited_turn: None };
+                let tracked =
+                    Tracked { facts, wait: None, done_turn: None, exited_turn: None, pending_exit: None };
                 self.sessions.insert(key, tracked);
             }
         }
@@ -682,7 +719,10 @@ impl Decider {
             SessionNow::Ended => {
                 if let Some(before) = before {
                     let turn = before.facts.turn;
-                    if was_busy(&before.facts) && before.exited_turn != Some(turn) {
+                    // A pending exit is the exit of a session that was busy:
+                    // it ended before the grace was over, and says so once.
+                    let busy = was_busy(&before.facts) || before.pending_exit.is_some();
+                    if busy && before.exited_turn != Some(turn) {
                         self.born_batched(&key, &before.facts, AlertKind::Exited, turn, true, now);
                     }
                     // Remembered, so that the same end said again is nothing.
@@ -705,17 +745,24 @@ impl Decider {
             self.withdraw(|item| item.key == key);
             self.recall(|flown| *flown == key);
         }
-        let (mut wait, mut done_turn, mut exited_turn) = (None, None, None);
+        let (mut wait, mut done_turn, mut exited_turn, mut pending_exit) = (None, None, None, None);
         let mut busy_before = false;
         if let Some(before) = before {
             busy_before = was_busy(&before.facts);
             (wait, done_turn, exited_turn) = (before.wait, before.done_turn, before.exited_turn);
+            // An exit that waits goes on waiting while the session stays
+            // silent; it is dropped, with nothing said, as soon as it is
+            // anything else (the status came back, it was hidden).
+            if facts.standing == Standing::Quiet {
+                pending_exit = before.pending_exit;
+            }
         }
 
-        // Alive, but the status vanished straight from working or blocked.
+        // Alive, but the status vanished straight from working or blocked:
+        // its exit is born only if it is still gone after the grace.
         if busy_before && facts.standing == Standing::Quiet && exited_turn != Some(facts.turn) {
-            self.born_batched(&key, &facts, AlertKind::Exited, facts.turn, false, now);
-            exited_turn = Some(facts.turn);
+            let due = later(now, seconds(EXIT_GRACE_SECONDS));
+            pending_exit = Some(PendingExit { turn: facts.turn, due });
         }
 
         // The immediate class: one wait per stop.
@@ -740,7 +787,7 @@ impl Decider {
                 done_turn = Some(facts.turn);
             }
         }
-        self.sessions.insert(key, Tracked { facts, wait, done_turn, exited_turn });
+        self.sessions.insert(key, Tracked { facts, wait, done_turn, exited_turn, pending_exit });
     }
 
     fn next_number(&mut self) -> u64 {
@@ -874,6 +921,7 @@ impl Decider {
         // What is called back comes first: nothing of it is to be started
         // again, or written down, before the watcher has dropped it.
         let mut actions: Vec<Action> = self.recalled.drain(..).map(|send| Action::Recall { send }).collect();
+        self.mature_exits(now);
         self.start_reminders(now);
         self.close_batch(now);
         self.release_held(now);
@@ -887,6 +935,28 @@ impl Decider {
         actions.extend(self.notes.drain(..).map(Action::Note));
         self.forget_unused_slots();
         actions
+    }
+
+    /// The exits whose grace is over: a session that is still silent (it
+    /// would not be pending otherwise) has its `exited` born. Nobody can
+    /// tell about a computer that is out of reach: its exits wait.
+    fn mature_exits(&mut self, now: DateTime<Utc>) {
+        let due: Vec<Key> = self
+            .sessions
+            .iter()
+            .filter(|(key, session)| {
+                !self.unreachable.contains(&key.0)
+                    && session.pending_exit.is_some_and(|pending| pending.due <= now)
+            })
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in due {
+            let Some(session) = self.sessions.get_mut(&key) else { continue };
+            let Some(pending) = session.pending_exit.take() else { continue };
+            session.exited_turn = Some(pending.turn);
+            let facts = session.facts.clone();
+            self.born_batched(&key, &facts, AlertKind::Exited, pending.turn, false, now);
+        }
     }
 
     /// A wait that is still the same 15 minutes after its first delivery to
@@ -1221,6 +1291,13 @@ impl Decider {
         times.extend(waiting.map(|parcel| parcel.try_at));
         let after = seconds(self.settings.reminder_after_s);
         for (key, session) in &self.sessions {
+            // An exit that waits: when its grace is over (nothing can be
+            // done about a computer that is out of reach).
+            if let Some(pending) = session.pending_exit
+                && !self.unreachable.contains(&key.0)
+            {
+                times.push(pending.due);
+            }
             let Some(wait) = session.wait.as_ref() else { continue };
             for progress in wait.to.values() {
                 match (progress.first, progress.reminder) {
@@ -1329,6 +1406,7 @@ mod tests {
             turn,
             standing: Standing::Watched,
             muted: false,
+            told_by_screen: false,
         };
         let change = |id: &str| SessionChange {
             host: "studio".to_string(),

@@ -49,7 +49,7 @@ Replace them with placeholders (`<key>`, `<outside address>`). If the finding ne
 
 ## Which version is supported
 
-The latest release (the first one, 0.1.0, is on npm). Older releases are not patched.
+The latest release on npm (the first one was 0.1.0; the one after it is 0.2.0). Older releases are not patched.
 
 ## What to expect
 

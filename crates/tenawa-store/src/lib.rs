@@ -63,7 +63,7 @@ pub use clients::{LoginClient, NewLoginClient};
 pub use connections::{Connection, ConnectionKind, LoginTokens, NewConnection, Renewal, TokenLifetimes};
 pub use ended::{EndedHidden, HiddenNow};
 pub use error::{Result, StoreError};
-pub use history::{HistoryEntry, HistoryQuery};
+pub use history::{HistoryEntry, HistoryQuery, MAX_KIND_CHARS, kind_word};
 pub use marks::Mark;
 pub use removed::RemovedComputer;
 pub use secret::{KEY_PREFIX, SCREEN_KEY_FILE, Secret};
@@ -553,6 +553,7 @@ pub(crate) mod testutil {
             ok: true,
             error: None,
             ms: 3,
+            kind: None,
         }
     }
 }

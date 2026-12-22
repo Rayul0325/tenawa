@@ -345,6 +345,141 @@ async fn a_bare_program_the_launcher_cannot_start_is_not_left_as_a_session() {
     assert_eq!(bench.last_line().session.as_deref(), result["id"].as_str());
 }
 
+/// The call history keeps one fixed word of tenawa's own for a start that failed before the
+/// engine ran the program: which of the launcher's two reasons it was. The sentence is not kept,
+/// and the error object a caller gets has no such key.
+#[tokio::test]
+async fn a_start_the_launcher_refused_leaves_a_fixed_word_in_the_history_and_none_in_the_error() {
+    // No default agent: the way-out sentence of a default agent (below) is not in this message.
+    let bench = Bench::new();
+    bench.choose(Some(StartMode::Ask), None);
+    let input = json!({"folder": bench.here(), "agent": "bare"});
+    let ended = |code: i64| {
+        json!({"terminal": "t1", "ended": true, "reason": "exit", "exit_code": code,
+        "turn": 0, "children": []})
+    };
+    for (code, word) in [(127, "program_not_found"), (126, "program_not_runnable")] {
+        bench.fake.answer_next("terminal.wait", ended(code));
+        let error = refused(bench.cli("start_session", input.clone()).await, ErrorCode::EngineError);
+        let line = bench.last_line();
+        assert_eq!(line.error, Some(ErrorCode::EngineError));
+        assert_eq!(line.kind.as_deref(), Some(word));
+        if code == 127 {
+            // What the launcher's code proves: the program, or an interpreter it needs.
+            assert_eq!(
+                error.message,
+                "cannot start `cat`: the program, or an interpreter it needs, was not found on the engine's search path."
+            );
+        }
+        let json = error.to_json();
+        let mut keys: Vec<&str> = json.as_object().unwrap().keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(keys, ["error", "message"], "the word is in no error object a caller gets");
+        assert!(!json.to_string().contains(word), "{json}");
+        let history = serde_json::to_string(&line).unwrap();
+        assert!(!history.contains("search path") && !history.contains("`cat`"), "no sentence: {history}");
+    }
+    // A start that did not fail has no word.
+    bench.cli("start_session", input).await.unwrap();
+    assert_eq!(bench.last_line().kind, None);
+}
+
+/// The message of `start_session` when the launcher's terminal ended with 127.
+async fn start_not_found(bench: &Bench, input: Value) -> String {
+    bench.fake.answer_next(
+        "terminal.wait",
+        json!({"terminal": "t1", "ended": true, "reason": "exit", "exit_code": 127, "turn": 0, "children": []}),
+    );
+    refused(bench.cli("start_session", input).await, ErrorCode::EngineError).message
+}
+
+/// A start the launcher gave up on ("not found") tells a caller that named an agent how to get out
+/// when the computer has another one as its default: a call that leaves `agent` out asks for that
+/// one. The default is not named (which definition is the default is not told before a start) and
+/// nothing is promised (the default's own program may be missing too).
+#[tokio::test]
+async fn a_not_found_start_names_the_way_out_when_the_computer_has_another_default_agent() {
+    const WAY_OUT: &str =
+        "This computer has a default agent: a call that leaves `agent` out asks for that one.";
+    const FOUND: &str = "cannot start `cat`: the program, or an interpreter it needs, was not found on the engine's search path.";
+    let ended = |code: i64| {
+        json!({"terminal": "t1", "ended": true, "reason": "exit", "exit_code": code,
+        "turn": 0, "children": []})
+    };
+
+    // A default (`standin`) is set and the call asked for `bare`: the sentence is there, after the
+    // sentence of the launcher, and the default's name is not in it.
+    let bench = Bench::ready();
+    let asked = start_not_found(&bench, json!({"folder": bench.here(), "agent": "bare"})).await;
+    assert_eq!(asked, format!("{FOUND} {WAY_OUT}"));
+    assert!(!asked.contains("standin"), "{asked}");
+    assert_eq!(bench.last_line().kind.as_deref(), Some("program_not_found"), "the word is kept");
+
+    // The same through a tool that starts an agent in a folder of its own.
+    bench.fake.answer_next("terminal.wait", ended(127));
+    let root = bench.here();
+    let created = refused(
+        bench.cli("new_project", json!({"name": "hinted", "root": root, "agent": "bare"})).await,
+        ErrorCode::EngineError,
+    );
+    assert!(created.message.contains(WAY_OUT), "{}", created.message);
+
+    // No default agent: no sentence (a call that leaves `agent` out asks for nothing there).
+    let bench = Bench::new();
+    bench.choose(Some(StartMode::Ask), None);
+    let asked = start_not_found(&bench, json!({"folder": bench.here(), "agent": "bare"})).await;
+    assert_eq!(asked, FOUND);
+
+    // The default itself was asked for: leaving `agent` out would start the same agent.
+    let bench = Bench::new();
+    bench.choose(Some(StartMode::Ask), Some("bare"));
+    let asked = start_not_found(&bench, json!({"folder": bench.here(), "agent": "bare"})).await;
+    assert_eq!(asked, FOUND);
+    // ...and a call that named none got the default: no sentence either.
+    let asked = start_not_found(&bench, json!({"folder": bench.here()})).await;
+    assert_eq!(asked, FOUND);
+
+    // A launcher that gave up for the other reason (126) gets no such sentence: the way out is
+    // for a program that was not found.
+    let bench = Bench::ready();
+    bench.fake.answer_next("terminal.wait", ended(126));
+    let cannot_run = refused(
+        bench.cli("start_session", json!({"folder": bench.here(), "agent": "bare"})).await,
+        ErrorCode::EngineError,
+    );
+    assert!(!cannot_run.message.contains("default agent"), "{}", cannot_run.message);
+}
+
+/// The hint is no way past the level: an outside `view` connection is refused before any start,
+/// so the hint (and the launcher) are never reached for it.
+#[tokio::test]
+async fn an_outside_view_caller_never_reaches_the_start_that_has_the_hint() {
+    let bench = Bench::ready();
+    bench.fake.answer_next(
+        "terminal.wait",
+        json!({"terminal": "t1", "ended": true, "reason": "exit", "exit_code": 127, "turn": 0, "children": []}),
+    );
+    let input = json!({"folder": bench.here(), "agent": "bare"});
+    let error = refused(bench.call(&viewer(), "start_session", input).await, ErrorCode::ForbiddenLevel);
+    assert!(!error.message.contains("default agent"), "{}", error.message);
+    assert!(bench.runs().is_empty(), "nothing was started");
+    assert!(!bench.called().iter().any(|method| method == "terminal.wait"), "the launcher was not watched");
+}
+
+/// The words of tenawa's own are one closed list, and every one is a word the history keeps.
+#[test]
+fn the_words_of_tenawa_s_own_are_one_list_and_all_have_the_shape_of_a_kept_word() {
+    use tenawa_tools::create::words::OWN_WORDS;
+    assert_eq!(OWN_WORDS.len(), 3);
+    for word in OWN_WORDS {
+        assert_eq!(tenawa_store::kind_word(word).as_deref(), Some(word), "{word}");
+    }
+    let mut sorted = OWN_WORDS.to_vec();
+    sorted.sort_unstable();
+    sorted.dedup();
+    assert_eq!(sorted.len(), OWN_WORDS.len(), "no word twice");
+}
+
 #[tokio::test]
 async fn a_program_name_the_launcher_cannot_carry_is_refused_before_anything_is_started() {
     let bench = Bench::ready();

@@ -42,8 +42,8 @@ mod tool;
 mod watch;
 
 pub use decide::{
-    Action, Decider, MAX_ENDED, SendId, SessionChange, SessionFacts, SessionNow, Standing, Token,
-    terminal_session,
+    Action, Decider, EXIT_GRACE_SECONDS, MAX_ENDED, SendId, SessionChange, SessionFacts, SessionNow,
+    Standing, Token, terminal_session,
 };
 pub use send::{
     ChannelSender, EngineTerminalSender, HttpWebhookSender, NoBridge, SenderError, Senders,

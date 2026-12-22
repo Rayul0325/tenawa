@@ -1,0 +1,12 @@
+──────────────────────────────────────────────────────────────────────────
+ Do you trust this folder?
+ "/work/example"
+ MCP servers, extensions, and hooks can run code on your computer. Only continue if you trust the contents.
+   Cancel
+ → Trust and continue
+ ↑↓ navigate  enter select  1-2 select  escape/ctrl+c cancel
+──────────────────────────────────────────────────────────────────────────
+ v1.3.0
+ New to Augment? You can create an account from the login page.
+→ Login to continue
+ Enter to open your browser · Esc to exit

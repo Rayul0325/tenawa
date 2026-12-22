@@ -85,3 +85,38 @@ bypass_args = ["--permission-mode", "dangerous"]
 # The program updates itself: the lab copy went from 3000.16.16 to 3000.17.20
 # between two starts. What is written here holds for the versions named.
 status_args = []
+
+# What the first question looks like on the screen. The agent reports no
+# status while it asks (the row stays `unknown`), so tenawa reads the visible
+# screen of a session of this agent that reports nothing, and a screen that
+# matches a table below is a wait of its kind (`blocked`). Pieces are the
+# question's own words, copied from a captured screen (2026-12-16, Devin 3000.16.16);
+# never a path, a folder name, a version or an account. A status the agent
+# reports always wins.
+#
+# Class: a full-screen program that redraws on the answer. The pieces name the line
+# that carries the selection (`❭ 1 Yes, trust`). The screen captured right
+# after the answer shows no question, only `✓ Trust <folder>?`: evidence that
+# the answered question leaves the screen is a real capture right after the
+# answer (2026-12-17, 3000.16.16), so the trust table has no `tail_lines`.
+#
+# The login screen (the second table) was seen on 2026-12-21 (3000.17.27,
+# signed out, an isolated lab, one start, no login chosen, no model call): a
+# new folder showed "How would you like to log in?" with "❭ 1 Log in with
+# browser" selected, and no trust question before it; the row stayed `unknown`
+# and was in no `my_turn`. The answered form was NOT seen (a login cannot be
+# made in the lab), so whether the login screen leaves the screen when it is
+# answered is not known: the table asks for the question at the end of the
+# screen. It was at 8 (the question) and 7 (the selected line) from the last
+# non-empty line, counting from 1, so `tail_lines = 11`. The trust table is
+# first, as the trust question comes after the login on a signed-out computer
+# (the later question first).
+
+[[screens]]
+kind = "permission"
+all = ["Do you trust the authors of this directory?", "❭ 1 Yes, trust"]
+
+[[screens]]
+kind = "auth"
+all = ["How would you like to log in?", "❭ 1 Log in with browser"]
+tail_lines = 11

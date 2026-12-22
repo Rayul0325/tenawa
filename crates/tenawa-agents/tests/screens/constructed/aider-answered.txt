@@ -1,0 +1,6 @@
+──────────────────────────────────────────────────────────────────────────
+Error checking pypi for new version: HTTPSConnectionPool(host='pypi.org', port=443): Max retries exceeded with url: /pypi/aider-chat/json
+No git repo found, create one to track aider's changes (recommended)? (Y)es/(N)o [Yes]: y
+Added .aider* to .gitignore
+Git repository created in /work/example
+Aider v0.86.2

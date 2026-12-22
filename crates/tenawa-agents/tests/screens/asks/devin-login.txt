@@ -1,0 +1,16 @@
+
+[banner art line]
+[banner art line] Devin CLI
+[banner art line] v3000.17.27
+[banner art line]
+
+ How would you like to log in?
+
+ ❭ 1 Log in with browser
+     Recommended for most users
+   2 Paste a token manually
+     For SSH or remote sessions without browser access
+   3 Log in with Windsurf for Enterprise
+     For enterprise customers only
+
+ ↑↓ select · ↵ confirm · esc cancel

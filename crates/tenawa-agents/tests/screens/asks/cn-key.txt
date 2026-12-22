@@ -1,0 +1,2 @@
+To get started, enter your Anthropic API key.
+Enter your Anthropic API key:

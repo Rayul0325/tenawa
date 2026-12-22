@@ -373,6 +373,22 @@ impl Status {
         })
     }
 
+    /// What to do about an engine that is too old, where this runs: `hc update` where there is such a
+    /// command, and on Windows ([`Status::choice_file`] is `Some` only there) a newer Windows build to
+    /// put in place by hand, without a command to name. (The hint of the tool errors, the service's
+    /// last error and `UPGRADE_HINT` itself say `hc update` whatever computer the engine is on: it is
+    /// appended on the side of the caller, which does not know that; `docs/tracking/findings.md`.)
+    pub(super) fn too_old_hint(&self, lang: Lang) -> &'static str {
+        if self.choice_file.is_some() {
+            lang.pick(
+                "A newer Windows build of the engine has to be put in place by hand.",
+                "엔진의 더 새로운 윈도우 빌드를 직접 받아 놓아야 합니다.",
+            )
+        } else {
+            lang.pick(UPGRADE_HINT, "`hc update` 로 엔진을 올려 주세요.")
+        }
+    }
+
     /// The status for a person. A time is shown in the local time `zone`.
     pub fn as_text(&self, lang: Lang, zone: LocalZone) -> String {
         let none = || lang.none().to_string();
@@ -389,7 +405,7 @@ impl Status {
                 "{} ({} {version}). {}",
                 lang.pick("too old", "버전이 낮음"),
                 lang.pick("version", "버전"),
-                lang.pick(UPGRADE_HINT, "`hc update` 로 엔진을 올려 주세요.")
+                self.too_old_hint(lang)
             ),
             EngineState::Unknown(reason) => format!("{} ({reason})", lang.pick("unknown", "알 수 없음")),
         };
@@ -1055,6 +1071,27 @@ mod tests {
         let status = Status { engine: too_old, ..Status::default() };
         let text = status.as_text(Lang::En, UTC);
         assert!(text.contains("too old (version 0.1.2). Upgrade the engine with `hc update`."), "{text}");
+        let korean = status.as_text(Lang::Ko, UTC);
+        assert!(korean.contains("버전이 낮음 (버전 0.1.2). `hc update` 로 엔진을 올려 주세요."), "{korean}");
+        // On Windows (`choice_file` is `Some` only there) there is no `hc update` to name.
+        let windows = Status { choice_file: Some("a-folder/settings.toml".to_string()), ..status.clone() };
+        let said = windows.as_text(Lang::En, UTC);
+        assert!(
+            said.contains(
+                "too old (version 0.1.2). A newer Windows build of the engine has to be put in place by hand."
+            ),
+            "{said}"
+        );
+        let said = windows.as_text(Lang::Ko, UTC);
+        assert!(
+            said.contains(
+                "버전이 낮음 (버전 0.1.2). 엔진의 더 새로운 윈도우 빌드를 직접 받아 놓아야 합니다."
+            ),
+            "{said}"
+        );
+        for lang in [Lang::En, Lang::Ko] {
+            assert!(!windows.as_text(lang, UTC).contains("hc update"));
+        }
         assert_eq!(status.as_json()["engine"]["state"], "too_old");
         assert_eq!(engine_state(Ok("0.1.21".to_string())), EngineState::Running("0.1.21".to_string()));
         assert_eq!(engine_state(Err(EngineError::Down { reason: "x".to_string() })), EngineState::Down);

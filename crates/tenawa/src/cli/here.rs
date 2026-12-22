@@ -90,6 +90,15 @@ pub(crate) fn program_path(process: &Process) -> Option<PathBuf> {
     Some(on_path.filter(|found| same_file(found)).unwrap_or(running))
 }
 
+/// Whether a program file lies inside a `node_modules` folder: a path component that is exactly
+/// that name (not a name that merely contains it). It is where a package manager (npm, but also
+/// bun, pnpm and yarn) puts a package it installed globally, the launcher and the platform
+/// package alike, so the path shows that a package manager put the program there and not which
+/// one. The one place that decides this: `setup` and `uninstall` both ask it.
+pub(crate) fn in_a_package_folder(program: &Path) -> bool {
+    program.components().any(|part| part.as_os_str() == "node_modules")
+}
+
 /// Whether tenawa has kept anything on this computer yet: its data folder
 /// or its settings file is there. A command that only takes things away
 /// does not create them.
@@ -326,6 +335,29 @@ pub(crate) fn turned_off_sentence(lang: Lang, turned: &TurnedOff) -> Option<Stri
 #[cfg(unix)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_program_is_in_a_package_folder_when_a_path_component_is_node_modules_and_not_when_a_name_has_it_in_it()
+     {
+        for inside in [
+            "/home/u/.npm-global/lib/node_modules/tenawa-linux-x64/bin/tenawa",
+            "/home/u/.bun/install/global/node_modules/tenawa-darwin-arm64/bin/tenawa",
+            "/p/node_modules/tenawa",
+            "/p/lib/node_modules",
+        ] {
+            assert!(in_a_package_folder(Path::new(inside)), "{inside}");
+        }
+        for outside in [
+            "/home/u/.local/bin/tenawa",
+            "/home/u/my_node_modules/tenawa",
+            "/home/u/node_modules_old/bin/tenawa",
+            "/home/u/not-node_modules/tenawa",
+            "/home/u/.local/bin/node_modules.tenawa",
+            "tenawa",
+        ] {
+            assert!(!in_a_package_folder(Path::new(outside)), "{outside}");
+        }
+    }
 
     #[test]
     fn an_address_that_was_there_before_setup_names_one_command_or_all_three_of_a_set() {

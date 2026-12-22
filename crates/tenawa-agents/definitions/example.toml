@@ -77,3 +77,56 @@ status_args = []
 # [history]
 # path = "~/.claude/projects"
 # format = "claude"
+
+# Optional, up to 8 tables. A first question of the agent that the agent does
+# not report as a status (a folder to trust, a login, a consent): tenawa then
+# reads the visible screen of a session of this agent that reports nothing,
+# and a screen that matches a table is a wait (`blocked`) of this `kind`. A
+# status the agent reports always wins, and a hidden session's screen is
+# never read.
+#   kind      = "permission"   a folder to trust
+#               "auth"         a login or a key
+#               "question"     a consent, or any other question
+#   all       = up to 8 pieces of literal text, 3 to 120 characters each,
+#               that must all occur anywhere on the visible screen: the
+#               question's own words and the line that carries the active
+#               choice, never a path, a folder name, a version or an account.
+#   last_line = up to 8 pieces of the same kind that must all occur in the
+#               last non-empty line of the screen (what a person typed after
+#               the prompt does not matter).
+#   tail_lines = optional, a whole number from 1 to 60, and only in a table
+#               that has `all`: the pieces of `all` must then occur within the
+#               last that many non-empty lines of the screen and not further
+#               up (a line that a narrow terminal wraps counts as the lines it
+#               is drawn in). The question of a program waits at the end of the
+#               screen, so this is the number of lines from its last line to
+#               the question's first piece, counted on a capture, with a
+#               margin of a few lines.
+#   A table holds at least one piece in `all` or `last_line`. Runs of
+#   whitespace (a line break included) count as one space. There is no
+#   pattern language. The first table that matches wins.
+# Which list to use depends on what the program does when the question is
+# answered. A program that redraws its screen (a trust box, a menu): put the
+# question's words in `all`, and with them the line that shows the active
+# choice as the program draws it unanswered (an arrow, a filled dot), because
+# that line is what changes. A program that prints a prompt and reads one
+# line (`Continue? [y/n]:`): put the prompt's own text in `last_line`, since
+# once the program prints anything below it the prompt is not the last line.
+# A third class was seen with a real program (Gemini CLI, 2026-12-21): the
+# program is answered by restarting and draws its next screen BELOW the old
+# question, which stays on the screen unchanged. Neither list can tell that
+# the question was answered; `tail_lines` can (the old question is then
+# further from the end than the new one), so give it for a program that is not
+# known to clear the screen when answered, with the screen before and after
+# the answer captured.
+# A question you cannot tell the class of from a capture is better left out:
+# a table that stays true after the answer reads as a wait that is over.
+# [[screens]]
+# kind = "permission"
+# all = ["Trust this folder?", "> 1. Trust and continue"]
+# tail_lines = 12
+#
+# [[screens]]
+# kind = "auth"
+# all = ["No API key found."]
+# last_line = ["Enter your API key:"]

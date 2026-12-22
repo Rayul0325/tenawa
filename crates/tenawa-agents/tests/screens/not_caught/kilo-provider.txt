@@ -1,0 +1,8 @@
+                                                                          Connect a provider                               esc
+                                                                          Search
+                                                                          Echo
+                                                                          Eden AI
+                                                                          Groq
+                                                                          Helicone
+                                                                          Other Custom provider
+  /work/example                                                                                                                                                   7.9.0

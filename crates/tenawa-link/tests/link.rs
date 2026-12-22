@@ -547,6 +547,7 @@ async fn what_is_too_large_is_refused() {
         turn: 0,
         standing: WireStanding::Watched,
         muted: false,
+        told_by_screen: false,
     };
     let sessions: Vec<WireSession> = (0..=tenawa_link::wire::MAX_PICTURE_SESSIONS)
         .map(|index| WireSession { id: format!("t{index}"), facts: facts.clone(), was: None })
@@ -613,6 +614,7 @@ async fn what_a_joined_computer_remembers_while_the_line_is_down_is_bounded() {
         turn: 1,
         standing: Standing::Watched,
         muted: false,
+        told_by_screen: false,
     };
     // Far more sessions than are remembered work and end while nobody can be told.
     let many = tenawa_link::MAX_REMEMBERED + 300;
@@ -657,6 +659,7 @@ async fn a_joined_computer_vouches_only_for_ends_it_knows_to_be_unhidden() {
         turn: 1,
         standing,
         muted: false,
+        told_by_screen: false,
     };
     // Five sessions, one of them hidden; then only one is listed any more.
     // Of one the watcher says that it carried the hidden mark to its end.
@@ -700,6 +703,7 @@ async fn the_ends_a_joined_computer_vouches_for_while_the_line_is_down_are_bound
         turn: 1,
         standing: Standing::Watched,
         muted: false,
+        told_by_screen: false,
     };
     // Far more sessions than are remembered come and go while nobody can be told.
     let many = tenawa_link::MAX_REMEMBERED + 300;
@@ -731,6 +735,7 @@ async fn the_end_of_a_session_that_ended_hidden_is_never_said() {
         turn: 1,
         standing: Standing::Watched,
         muted: false,
+        told_by_screen: false,
     };
     // Two sessions work and are gone at the next look; one of them carried
     // the hidden mark to its end.

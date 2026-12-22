@@ -655,6 +655,23 @@ fn take_away(app: &App<'_>, place: &Place<'_>, purging: bool, out: &mut Out<'_>)
         .filter(|folder| std::fs::symlink_metadata(folder).is_ok())
         .map(|folder| place.shown(folder))
         .collect();
+    let mut stays =
+        stays_sentence(lang, &program, &folders, super::here::in_a_package_folder(&place.program));
+    if linger_note {
+        stays.push_str(lang.pick(
+            " Lingering for your account was turned on while tenawa setup ran (the engine's own guide says that it turns lingering on when it starts), and tenawa does not turn it off: if it is still on and you want it off, run `loginctl disable-linger`.",
+            " 계정의 lingering 은 tenawa 준비 명령이 도는 사이에 켜졌고 (엔진의 안내서에 엔진이 켜질 때 lingering 을 켠다고 적혀 있습니다), tenawa 는 그것을 끄지 않습니다. 아직 켜져 있는데 끄고 싶으면 `loginctl disable-linger` 를 실행하세요.",
+        ));
+    }
+    out.say(&stays);
+    if failed { EXIT_FAILED } else { EXIT_OK }
+}
+
+/// What stays after `uninstall`, from what is there now: the engine, tenawa's folders that are
+/// still there (`folders`), and the program itself. A program inside a `node_modules` folder gets
+/// one more sentence that names the package manager only as an example: the path shows that one
+/// put it there, not which one.
+fn stays_sentence(lang: Lang, program: &str, folders: &[String], in_a_package_folder: bool) -> String {
     let mut stays = match (folders.is_empty(), lang) {
         (false, Lang::En) => format!(
             "What stays: the engine (tenawa never removes it), tenawa's own files ({}; `tenawa uninstall --purge` deletes them), and the program itself ({program}; remove it the way it was installed).",
@@ -671,14 +688,56 @@ fn take_away(app: &App<'_>, place: &Place<'_>, purging: bool, out: &mut Out<'_>)
             "남는 것: 엔진 (tenawa 는 엔진을 지우지 않습니다) 과 프로그램 자체 ({program}; 설치한 방법대로 지우세요)."
         ),
     };
-    if linger_note {
+    if in_a_package_folder {
         stays.push_str(lang.pick(
-            " Lingering for your account was turned on while tenawa setup ran (the engine's own guide says that it turns lingering on when it starts), and tenawa does not turn it off: if it is still on and you want it off, run `loginctl disable-linger`.",
-            " 계정의 lingering 은 tenawa 준비 명령이 도는 사이에 켜졌고 (엔진의 안내서에 엔진이 켜질 때 lingering 을 켠다고 적혀 있습니다), tenawa 는 그것을 끄지 않습니다. 아직 켜져 있는데 끄고 싶으면 `loginctl disable-linger` 를 실행하세요.",
+            " The program is inside a `node_modules` folder, where a package manager puts what it installs: now remove it with the package manager that installed it (with npm: `npm uninstall -g tenawa`).",
+            " 프로그램이 `node_modules` 폴더 안에 있고, 패키지 관리자는 설치한 것을 그 폴더에 둡니다. 이제 프로그램을 설치한 패키지 관리자로 지우세요 (npm 이면 `npm uninstall -g tenawa`).",
         ));
     }
-    out.say(&stays);
-    if failed { EXIT_FAILED } else { EXIT_OK }
+    stays
+}
+
+#[cfg(test)]
+#[cfg(unix)]
+mod stays_tests {
+    use super::*;
+
+    #[test]
+    fn what_stays_is_said_in_both_languages_and_a_package_folder_adds_one_sentence_that_names_npm_only_as_an_example()
+     {
+        let folders = ["~/c".to_string(), "~/d".to_string()];
+        let program = "/h/node_modules/tenawa-x/bin/tenawa";
+        let said = |lang, folders: &[String], package| stays_sentence(lang, program, folders, package);
+        assert_eq!(
+            said(Lang::En, &folders, false),
+            "What stays: the engine (tenawa never removes it), tenawa's own files (~/c and ~/d; `tenawa uninstall --purge` deletes them), and the program itself (/h/node_modules/tenawa-x/bin/tenawa; remove it the way it was installed)."
+        );
+        assert_eq!(
+            said(Lang::Ko, &folders, false),
+            "남는 것: 엔진 (tenawa 는 엔진을 지우지 않습니다), tenawa 의 자료 (~/c, ~/d; `tenawa uninstall --purge` 로 지웁니다), 그리고 프로그램 자체 (/h/node_modules/tenawa-x/bin/tenawa; 설치한 방법대로 지우세요)."
+        );
+        assert_eq!(
+            said(Lang::En, &[], false),
+            "What stays: the engine (tenawa never removes it) and the program itself (/h/node_modules/tenawa-x/bin/tenawa; remove it the way it was installed)."
+        );
+        assert_eq!(
+            said(Lang::Ko, &[], false),
+            "남는 것: 엔진 (tenawa 는 엔진을 지우지 않습니다) 과 프로그램 자체 (/h/node_modules/tenawa-x/bin/tenawa; 설치한 방법대로 지우세요)."
+        );
+        for (lang, extra) in [
+            (
+                Lang::En,
+                " The program is inside a `node_modules` folder, where a package manager puts what it installs: now remove it with the package manager that installed it (with npm: `npm uninstall -g tenawa`).",
+            ),
+            (
+                Lang::Ko,
+                " 프로그램이 `node_modules` 폴더 안에 있고, 패키지 관리자는 설치한 것을 그 폴더에 둡니다. 이제 프로그램을 설치한 패키지 관리자로 지우세요 (npm 이면 `npm uninstall -g tenawa`).",
+            ),
+        ] {
+            assert_eq!(said(lang, &folders, true), format!("{}{extra}", said(lang, &folders, false)));
+            assert_eq!(said(lang, &[], true), format!("{}{extra}", said(lang, &[], false)));
+        }
+    }
 }
 
 #[cfg(test)]

@@ -1351,6 +1351,7 @@ mod tests {
             ok: true,
             error: None,
             ms: 1,
+            kind: None,
         };
         let alert = |time: &str| NewAlert {
             at: at(time),
@@ -1922,6 +1923,7 @@ mod tests {
             ok: false,
             error: Some(tenawa_core::ErrorCode::NotRunning),
             ms: 1,
+            kind: None,
         }
     }
 
@@ -2067,6 +2069,7 @@ mod tests {
             ok: false,
             error: Some(tenawa_core::ErrorCode::NotRunning),
             ms: 1,
+            kind: None,
         };
         store.append_history(&aimed).unwrap();
         service.engine.remove(&record).await.unwrap();

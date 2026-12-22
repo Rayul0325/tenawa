@@ -8,9 +8,13 @@ mod common;
 use common::{ADDRESS, MAIN, MEMBER, World, app, breathe, cli, viewer};
 use serde_json::json;
 use std::sync::atomic::Ordering;
+use tenawa_alerts::EXIT_GRACE_SECONDS;
 use tenawa_core::ErrorCode;
 use tenawa_engine::EngineExt;
 use tenawa_store::{AlertKind, Mark, TargetKind};
+
+/// How long a silent session is given before its exit is born.
+const GRACE: u64 = EXIT_GRACE_SECONDS;
 
 const ALL: [AlertKind; 4] = [AlertKind::NeedsYou, AlertKind::Error, AlertKind::Done, AlertKind::Exited];
 
@@ -64,6 +68,57 @@ async fn news(world: &World, caller: &tenawa_tools::Caller) -> Vec<(String, Stri
     let word = |alert: &serde_json::Value, key: &str| alert[key].as_str().unwrap().to_string();
     let alerts = news["alerts"].as_array().unwrap().iter();
     alerts.map(|alert| (word(alert, "host"), word(alert, "id"), word(alert, "kind"))).collect()
+}
+
+/// The first question of the built-in agent `codex`, and what follows it.
+const TRUST: &str = "Folder access\n/work/example\n\nTrust this folder? Codex can read, edit, and run files here.\n\n› 1. Trust and continue\n  2. Back to Agent Command Center\n";
+const PROMPT: &str = "OpenAI Codex\n/work/example\n\n› Ask Codex to do anything\n";
+
+fn silent_agent(computer: &common::Computer, name: &str, screen: &str) -> String {
+    let address = computer.engine.add_terminal(json!({
+        "name": name, "cwd": format!("/work/{name}"),
+        "foreground": {"name": "codex", "argv": ["codex"], "cwd": format!("/work/{name}"), "pid": 7}
+    }));
+    computer.engine.set_screen(&address, screen);
+    address
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_first_question_told_by_the_screen_of_a_joined_computer_is_a_wait_and_never_an_exit() {
+    let world = joined().await;
+    world.webhook(&ALL);
+    let member = world.member(MEMBER);
+    let session = silent_agent(&member.computer, "api", PROMPT);
+    world.pass(3).await;
+    assert!(told(&world).is_empty());
+
+    // A screen is no engine event: the question is found at the regular look
+    // (every 30 s), and the alert is that late.
+    member.engine.set_screen(&session, TRUST);
+    world.pass(40).await;
+    assert_eq!(told(&world), [(MEMBER.to_string(), session.clone(), AlertKind::NeedsYou)]);
+
+    // The question is answered while nobody can be told, and the line is back later.
+    member.line.cut(true);
+    world.pass(5).await;
+    member.engine.set_screen(&session, PROMPT);
+    world.pass(70).await;
+    member.line.cut(false);
+    world.pass(120).await;
+    assert!(world.hub.is_connected(MEMBER));
+    assert_eq!(told(&world).len(), 1, "no exit: {:?}", told(&world));
+    assert!(world.webhooks.seqs().iter().all(|sent| sent == &vec![1]));
+
+    // What the joined computer remembers to say later never holds a wait the screen told.
+    let carried = member.line.carried.lock().unwrap().clone();
+    let pictures: Vec<_> = carried.iter().filter(|body| body["kind"] == "picture").collect();
+    assert!(!pictures.is_empty());
+    for picture in pictures {
+        for entry in picture["sessions"].as_array().unwrap() {
+            assert!(entry.get("was").is_none(), "{entry}");
+        }
+        assert_eq!(picture["ended"], json!([]));
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -862,7 +917,7 @@ async fn an_exit_that_waits_in_the_batch_is_withdrawn_when_its_session_is_hidden
     assert!(world.main.ledger().is_empty());
     // It stops reporting while alive: an `exited` alert is born, to go out with the batch.
     world.main.engine.set_status(&secret, None);
-    world.pass(4).await;
+    world.pass(GRACE + 4).await;
     let born: Vec<AlertKind> = world.main.ledger().iter().map(|alert| alert.kind).collect();
     assert_eq!(born, [AlertKind::Exited], "born before it was hidden");
     assert!(world.webhooks.seqs().is_empty(), "the batch has not gone out yet");
@@ -905,7 +960,7 @@ async fn exit_waits_on_the_main_computer_then_hidden_and_ended(world: &World, se
     let secret = member.agent("secretproject", Some("working"));
     world.pass(2).await;
     member.engine.set_status(&secret, None);
-    world.pass(3).await;
+    world.pass(GRACE + 3).await;
     assert_eq!(said_of(world, MEMBER, &secret), [AlertKind::Exited], "born while it could be seen");
     assert!(world.webhooks.seqs().is_empty(), "the batch has not gone out yet");
     let hidden = tenawa_link::set_hidden(member.context.this_computer(), &secret, true).await;
@@ -949,7 +1004,7 @@ async fn an_exit_that_waits_on_the_main_computer_goes_out_when_its_session_then_
     let open = member.agent("open", Some("working"));
     world.pass(2).await;
     member.engine.set_status(&open, None);
-    world.pass(3).await;
+    world.pass(GRACE + 3).await;
     assert_eq!(said_of(&world, MEMBER, &open), [AlertKind::Exited]);
     assert!(world.webhooks.seqs().is_empty(), "the batch has not gone out yet");
     // It ends before the batch goes out, never hidden: its computer says
@@ -966,7 +1021,7 @@ async fn a_joined_computer_whose_service_started_anew_vouches_for_nothing_that_e
     let open = world.member(MEMBER).agent("open", Some("working"));
     world.pass(2).await;
     world.member(MEMBER).engine.set_status(&open, None);
-    world.pass(3).await;
+    world.pass(GRACE + 3).await;
     assert_eq!(said_of(&world, MEMBER, &open), [AlertKind::Exited]);
     // The line goes down before the batch goes out, the session ends, and
     // the joined computer's service is put together anew: its new link
@@ -993,7 +1048,7 @@ async fn an_exit_held_back_for_a_computer_out_of_reach_is_withdrawn_when_its_ses
     world.pass(2).await;
     member.engine.set_status(&secret, None);
     member.engine.set_status(&open, None);
-    world.pass(3).await;
+    world.pass(GRACE + 3).await;
     assert_eq!(told(&world).len(), 2, "two exits wait for their batch");
     // The line goes down before the batch goes out: nobody can tell whether
     // the two are still silent, so their alerts are held back.
@@ -1073,7 +1128,7 @@ async fn an_exit_that_waits_in_the_batch_is_withdrawn_the_moment_its_session_is_
     let secret = world.main.agent("secretproject", Some("working"));
     world.pass(3).await;
     world.main.engine.set_status(&secret, None);
-    world.pass(4).await;
+    world.pass(GRACE + 4).await;
     assert_eq!(said_of(&world, MAIN, &secret), [AlertKind::Exited], "born while it could be seen");
     // Hidden by the hide operation: looked at at once. Then it ends, and
     // another job of the service forgets its mark before the next look, so
@@ -1096,7 +1151,7 @@ async fn an_alert_born_before_its_session_was_hidden_is_shown_to_no_outside_call
     let secret = world.main.agent("secretproject", Some("working"));
     world.pass(3).await;
     world.main.engine.set_status(&secret, None);
-    world.pass(4).await;
+    world.pass(GRACE + 4).await;
     assert_eq!(said_of(&world, MAIN, &secret), [AlertKind::Exited], "born while it could be seen");
     let news = |caller: &tenawa_tools::Caller, cursor: Option<u64>| {
         let (main, caller) = (&world.main, caller.clone());

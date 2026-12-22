@@ -101,3 +101,27 @@ status_args = []
 # session to Augment's web UI, and `auggie upgrade`/`update` change what is
 # installed; even `--version` creates `~/.augment/auth.json` (an empty object in
 # a new home).
+
+# What the first question looks like on the screen. The agent reports no
+# status while it asks (the row stays `unknown`), so tenawa reads the visible
+# screen of a session of this agent that reports nothing, and a screen that
+# matches a table below is a wait of its kind (`blocked`). Pieces are the
+# question's own words, copied from a captured screen (2026-12-17, Augment CLI 1.3.0);
+# never a path, a folder name, a version or an account. A status the agent
+# reports always wins.
+#
+# Class: a menu that stays on the screen when it is answered, with the arrow moved.
+# Captured both ways: unanswered the arrow is on `Cancel`, answered it is on
+# `Trust and continue` and the box is still drawn above the banner. So the
+# piece is the unanswered arrow (`→ Cancel`), never the question's words
+# alone and never the line of the choice that confirms.
+# Evidence that the answered question leaves the screen: it does NOT. In the
+# captured screen after the answer (2026-12-17, 1.3.0) the old box is still
+# drawn, 18 non-empty lines from the end, above the banner and the login
+# screen, with the arrow moved. So the arrow piece is what tells it, as the
+# capture shows; `tail_lines` would be a second guard and none is added (in the
+# unanswered capture the question is at 7 from the end, the arrow at 4).
+
+[[screens]]
+kind = "permission"
+all = ["Do you trust this folder?", "→ Cancel", "Trust and continue"]

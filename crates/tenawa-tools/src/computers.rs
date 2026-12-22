@@ -12,6 +12,7 @@
 
 use crate::caller::Caller;
 use crate::clock::Clock;
+use crate::first_question::{ScreenMemory, apply, questions_on_screens};
 use crate::since::SinceTracker;
 use crate::tool::BoxFuture;
 use crate::withheld::Withheld;
@@ -22,8 +23,8 @@ use tenawa_agents::{AgentSet, LiveAgentSet};
 use tenawa_core::{ErrorCode, ToolError, ToolResult};
 use tenawa_engine::{Engine, EngineExt, ListQuery, Terminal, TerminalFacts};
 use tenawa_session::{
-    Audience, ForegroundInput, HostContext, HostSessions, Lifecycle, StatusInput, TerminalInput,
-    build_sessions,
+    Audience, ForegroundInput, HostContext, HostSessions, Lifecycle, SessionRow, StatusInput, TerminalInput,
+    WaitKind, build_sessions,
 };
 use tenawa_store::chrono::{DateTime, Utc};
 use tenawa_store::{
@@ -313,6 +314,10 @@ pub struct ThisComputer {
     /// The secret this computer's screen tokens are keyed with, once it
     /// was read from the store.
     screen_key: OnceLock<Secret>,
+    /// What was last found on the screens of the sessions whose first
+    /// question can only be told by their screen (see
+    /// [`crate::first_question`]). In memory only.
+    questions: ScreenMemory,
 }
 
 impl std::fmt::Debug for ThisComputer {
@@ -342,6 +347,7 @@ impl ThisComputer {
             hidden_since: Mutex::new(BTreeSet::new()),
             marks_changed: Notify::new(),
             screen_key: OnceLock::new(),
+            questions: ScreenMemory::default(),
         }
     }
 
@@ -461,7 +467,11 @@ impl ThisComputer {
         let mut marks = HostContext { host: self.host.clone(), hidden, muted, since: BTreeMap::new() };
 
         // The tracker sees every session, also the ones this audience may not.
-        let everything = build_sessions(&marks, &terminals, &agents, Audience::Inside);
+        let mut everything = build_sessions(&marks, &terminals, &agents, Audience::Inside);
+        // A first question that only the screen tells is a wait before the
+        // tracker sees the state, so that `since` is when the wait began.
+        let told = self.questions_told(&everything.rows, true).await;
+        apply(&mut everything.rows, &told);
         self.since.observe(
             everything.rows.iter().map(|row| (row.id.as_str(), row.state.as_str())),
             self.clock.now(),
@@ -482,7 +492,20 @@ impl ThisComputer {
         // all.)
         let theirs = ended.iter().filter(|ended| address_still_theirs(&self.host, ended, &listed));
         marks.hidden.extend(theirs.map(|ended| ended.session.clone()));
-        Ok(build_sessions(&marks, &terminals, &agents, audience))
+        let mut sessions = build_sessions(&marks, &terminals, &agents, audience);
+        apply(&mut sessions.rows, &told);
+        Ok(sessions)
+    }
+
+    /// The first questions that the screens of `rows` (rows built for an
+    /// inside caller) show, as [`crate::first_question`] says. `whole_list`:
+    /// `rows` are all this computer's sessions.
+    pub(crate) async fn questions_told(
+        &self,
+        rows: &[SessionRow],
+        whole_list: bool,
+    ) -> BTreeMap<String, WaitKind> {
+        questions_on_screens(self.engine.as_ref(), &self.agents(), &self.questions, rows, whole_list).await
     }
 
     /// What this computer's store says right now about which of its
@@ -751,6 +774,7 @@ mod tests {
             ok: true,
             error: None,
             ms: 1,
+            kind: None,
         }
     }
 

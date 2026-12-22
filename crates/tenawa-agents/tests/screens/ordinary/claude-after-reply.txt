@@ -1,0 +1,10 @@
+▝▜██████▀  Haiku 5.5 · Claude Ultra
+ ▝▝   ▝▝   /work/work/claude-proj
+▎ [✻] [✻] [✻] · Share Claude Code and earn $10 in usage credits · /passes
+❯ hello
+⏺ Hello! How can I help you today? I can work on code in /work/work/claude-proj, answer questions, or help with something else.
+✻ Churned for 1s · done 4:57 PM
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+❯
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  ⏵⏵ auto mode on (shift+tab to cycle)

@@ -343,7 +343,7 @@ jobs:
 
       - name: Build for this computer
         if: ${{ !cancelled() && inputs.install == 'archive' }}
-        timeout-minutes: 8
+        timeout-minutes: 12
         run: |
           . "$FR/lib.sh"
           if cargo build --release --locked --target "$TARGET" -p tenawa; then

@@ -62,7 +62,7 @@ Change one only when the owner asks. A settings file with a mistake, a key that 
 
 Without Node, or when the owner asks for it, build from source ([setup.md](setup.md#install)). The source is at `https://github.com/Rayul0325/tenawa`; when the owner gives you a folder that already holds the source, use that folder. You need the Rust toolchain (`rustup`, <https://www.rust-lang.org/tools/install>). Build with `cargo build --release --locked -p tenawa` in the source folder, and copy the one file `target/release/tenawa` into a folder on the owner's `PATH` (for example `~/.local/bin`). Put it in its final place first: the capture line and the auto-start entry name the program by its full path, so after a move you run setup again. Then `tenawa --version` has to print the version, for example `tenawa 0.2.0`.
 
-Three other ways are prepared and none of them is published: an install script, Homebrew and the Rust package registry. Do not look for them and do not invent their addresses. What was seen of installing it from the npm registry (2026-12-21) is in [tried.md](tried.md).
+Three other ways are prepared and none of them is published: an install script, Homebrew and the Rust package registry. Do not look for them and do not invent their addresses. What was seen of installing it from the npm registry (2026-12-21 and 2026-12-22) is in [tried.md](tried.md).
 
 ## What you may run without asking
 

@@ -41,7 +41,7 @@ To remove a tenawa that you built, delete that file. If you have run `tenawa set
 
 Nothing else installs tenawa yet. Three more ways are prepared, and all of them would put the same program on your computer: an install script, Homebrew and the Rust package registry. None of these three is published. Publishing them is a step for the project's owner.
 
-What was seen of installing it from the npm registry (2026-12-21) is in [guide/tried.md](tried.md); `tenawa setup` was run from a program that npm placed once on each of GitHub's four kinds of throwaway computer, unattended, and not yet by a person.
+What was seen of installing it from the npm registry (2026-12-21 and 2026-12-22) is in [guide/tried.md](tried.md); `tenawa setup` was run from a program that npm placed on each of GitHub's four kinds of throwaway computer, once with 0.1.0 and once with 0.2.0, unattended, and not yet by a person.
 
 **The engine.** tenawa needs the engine in version 0.1.21 or newer. You do not install it yourself, and you do not have to find out whether you have it. `tenawa setup` uses the engine that is on the computer and installs version 0.1.21 where it finds none. When it has finished, setup lists what it did, and the first line of that list says which of the two happened.
 

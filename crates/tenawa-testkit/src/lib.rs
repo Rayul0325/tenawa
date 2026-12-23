@@ -44,6 +44,7 @@
 //! The agent stand-in, the encrypted front and the window helper are Unix only.
 
 pub mod guard;
+pub mod refuse;
 pub mod rig;
 pub mod scrub;
 pub mod serve_judge;

@@ -50,14 +50,18 @@ impl Desk {
         let home = scratch.root.join("home");
         fs::create_dir_all(&home).unwrap();
         let dirs = scratch.dirs();
+        // The store makes its folders itself, before anything is written into them: on Windows a folder that an
+        // elevated process makes belongs to the Administrators group, and the store refuses it.
+        let store = Store::open(&dirs).unwrap();
         let user_dir = dirs.config.join(USER_DIR_NAME);
         fs::create_dir_all(&user_dir).unwrap();
+        // With forward slashes: a backslash begins an escape in a TOML string, and Windows takes both.
+        let in_definition = home.to_string_lossy().replace('\\', "/");
         for (name, text) in files {
-            fs::write(user_dir.join(name), text.replace("{home}", &home.to_string_lossy())).unwrap();
+            fs::write(user_dir.join(name), text.replace("{home}", &in_definition)).unwrap();
         }
         let agents = AgentSet::load(&user_dir);
         assert!(agents.rejected().is_empty(), "{:?}", agents.rejected());
-        let store = Store::open(&dirs).unwrap();
         let engine = FakeEngine::new();
         let clock = Arc::new(ManualClock::new(at(START)));
         let shared: Arc<dyn Engine> = Arc::new(engine.clone());
@@ -133,6 +137,13 @@ impl Desk {
     pub fn history_file(&self) -> String {
         fs::read_to_string(self.store.data_dir().join("history.jsonl")).unwrap_or_default()
     }
+}
+
+/// A path as it stands inside a JSON text. The backslashes of Windows are doubled there, so a look for the path as the
+/// system writes it would find nothing whatever the text holds. Where a path has none it is the path.
+pub fn in_json(path: &Path) -> String {
+    let quoted = Value::from(path.to_string_lossy().into_owned()).to_string();
+    quoted[1..quoted.len() - 1].to_string()
 }
 
 /// A Claude conversation in the log folder `dir`.

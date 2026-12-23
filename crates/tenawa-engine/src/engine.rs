@@ -13,6 +13,7 @@ use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::time::Duration;
+use tenawa_core::System;
 
 /// A boxed future, so that [`Engine`] can be used as `dyn Engine`.
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -66,9 +67,10 @@ pub trait Engine: Send + Sync {
     fn attach(&self, request: AttachRequest) -> BoxFuture<'_, Result<Attachment, EngineError>>;
 }
 
-/// The launcher a program named without a folder is started through: it
+/// The launcher a program named without a folder is started through on macOS and Linux: it
 /// does nothing but run the program it finds on the search path, with the
-/// arguments unchanged. No shell is involved. It is on macOS and on Linux.
+/// arguments unchanged. No shell is involved. It is on macOS and on Linux. Windows has none: there
+/// tenawa finds the file itself ([`crate::find_program`]).
 pub const LAUNCHER: &str = "/usr/bin/env";
 
 /// How a program's name is read by the engine and by [`LAUNCHER`]: the one
@@ -85,7 +87,8 @@ pub enum ProgramKind {
     Misread,
 }
 
-/// How the first element of an argument vector is read.
+/// How the first element of an argument vector is read on macOS and Linux ([`program_kind_by`] takes
+/// the system's rules as a value).
 ///
 /// The engine reads the first element as the name of one of its templates
 /// when it has a template of that name, and then runs the template's own
@@ -99,9 +102,23 @@ pub enum ProgramKind {
 /// launcher would read it as an option or a setting
 /// ([`ProgramKind::Misread`]).
 pub fn program_kind(program: &str) -> ProgramKind {
-    if program.contains('/') {
+    program_kind_by(System::Unix, program)
+}
+
+/// [`program_kind`] by the rules of `system`.
+///
+/// On Windows a name has a folder when it holds `/` or `\`, and nothing is [`ProgramKind::Misread`]:
+/// there is no launcher there that could read a name as an option. A bare name is looked for on the
+/// search path by tenawa itself ([`crate::find_program`]) and the engine is handed the full path,
+/// which no file of the engine's templates folder can be named by.
+pub fn program_kind_by(system: System, program: &str) -> ProgramKind {
+    let has_folder = match system {
+        System::Unix => program.contains('/'),
+        System::Windows => program.contains(['/', '\\']),
+    };
+    if has_folder {
         ProgramKind::WithFolder
-    } else if program.starts_with('-') || program.contains('=') {
+    } else if system == System::Unix && (program.starts_with('-') || program.contains('=')) {
         ProgramKind::Misread
     } else {
         ProgramKind::Bare
@@ -447,6 +464,19 @@ mod tests {
         {
             assert_eq!(program_kind(program), ProgramKind::WithFolder, "{program}");
         }
+    }
+
+    #[test]
+    fn by_the_rules_of_windows_a_program_with_a_folder_of_either_separator_is_started_as_it_is() {
+        for program in [r"C:\Tools\claude.exe", "C:/Tools/claude.exe", r"\\server\share\x.exe", r".\claude"] {
+            assert_eq!(program_kind_by(System::Windows, program), ProgramKind::WithFolder, "{program}");
+        }
+        // No launcher reads the name, so nothing is refused for what it holds.
+        for program in ["claude", "claude.cmd", "a=b", "-x", "C:claude"] {
+            assert_eq!(program_kind_by(System::Windows, program), ProgramKind::Bare, "{program}");
+        }
+        // The rule of the other systems does not know the separator of Windows.
+        assert_eq!(program_kind_by(System::Unix, r"C:\Tools\claude.exe"), ProgramKind::Bare);
     }
 
     #[test]

@@ -12,6 +12,7 @@
 
 use crate::lang::Words;
 use std::path::PathBuf;
+use tenawa_core::System;
 use tenawa_core::descriptor::Integrity;
 use tenawa_core::names::{Dirs, dirs_from};
 use tenawa_engine::with_runtime_dir;
@@ -234,9 +235,19 @@ impl Process {
         dirs_from(self.lookup())
     }
 
-    /// The owner's home folder (`HOME`), when the environment names one.
+    /// The owner's home folder, when the environment names one: `HOME`, on
+    /// Windows `USERPROFILE`.
     pub fn home(&self) -> Option<PathBuf> {
-        self.var("HOME").map(PathBuf::from)
+        self.home_on(System::THIS)
+    }
+
+    /// [`Process::home`] by the rules of `system`.
+    fn home_on(&self, system: System) -> Option<PathBuf> {
+        let variable = match system {
+            System::Unix => "HOME",
+            System::Windows => "USERPROFILE",
+        };
+        self.var(variable).map(PathBuf::from)
     }
 
     /// The engine session this process runs inside, if it does.
@@ -292,6 +303,18 @@ mod tests {
         assert_eq!(process.var("NOPE"), None);
     }
 
+    #[test]
+    fn the_home_folder_is_home_and_on_windows_the_profile_folder() {
+        let both = process(&[("HOME", "/h"), ("USERPROFILE", "/profile")]);
+        assert_eq!(both.home_on(System::Unix), Some(PathBuf::from("/h")));
+        assert_eq!(both.home_on(System::Windows), Some(PathBuf::from("/profile")));
+        // Neither stands in for the other.
+        assert_eq!(process(&[("HOME", "/h")]).home_on(System::Windows), None);
+        assert_eq!(process(&[("USERPROFILE", "/profile")]).home_on(System::Unix), None);
+    }
+
+    // Unix only: `home()` reads `HOME` there; the rule of each system is tested above.
+    #[cfg(unix)]
     #[test]
     fn folders_and_the_engine_session_come_from_the_environment() {
         let inside = process(&[("HOME", "/h"), ("TENAWA_DATA_DIR", "/d"), ("HC_TERMINAL_ID", "t7")]);

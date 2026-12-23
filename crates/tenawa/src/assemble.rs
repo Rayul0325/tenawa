@@ -32,12 +32,13 @@ use tenawa_agents::LiveAgentSet;
 use tenawa_alerts::{
     Journal, NoBridge, Senders, TerminalSender, Watcher, WatcherOptions, WebhookRequest, WebhookSender,
 };
-use tenawa_engine::{Engine, EngineConfig, ReadOnlyEngine};
+use tenawa_core::System;
+use tenawa_engine::{Engine, EngineConfig, LocalEngine};
 use tenawa_link::{Hub, LinkedTerminalSender, MainComputers, MemberComputers, MemberLink, Timing, Transport};
 use tenawa_store::{DeliveryError, Secret, Store};
+use tenawa_tools::create::Programs;
 use tenawa_tools::{
-    Clock, Dispatcher, SharedTool, ToolContext, ToolInfo, ToolSet, ToolSetError, builtin_tools,
-    builtin_tools_with_home,
+    Clock, Dispatcher, SharedTool, ToolContext, ToolInfo, ToolSet, ToolSetError, builtin_tools_for,
 };
 
 /// The tools other crates bring, beyond the built-in ones of `tenawa-tools`:
@@ -180,11 +181,11 @@ pub fn extra_ops(meeting: Option<Arc<Meeting>>) -> Vec<Op> {
 /// holding no file links (`file_link` then never has an entrance to give an
 /// address of).
 pub fn tool_set() -> Result<ToolSet, ToolSetError> {
-    tool_set_for(None, silent_senders(), FileLinks::new())
+    tool_set_for(&Programs::unix(), None, silent_senders(), FileLinks::new())
 }
 
-/// Senders that send nothing: for a tool set that is only read, and for the service that
-/// only reads ([`assemble_local`]).
+/// Senders that send nothing: for a tool set that is only read, and for the service of this
+/// computer only ([`assemble_local`]).
 pub fn silent_senders() -> Senders {
     Senders { webhook: Arc::new(NoSender), terminal: Arc::new(NoSender), channel: Arc::new(NoBridge) }
 }
@@ -207,14 +208,12 @@ pub fn longest_call() -> Duration {
 /// knowing the owner's home folder when there is one (`~/…` folders, the
 /// logs and limits of agents that keep them under `~`), and [`extra_tools`].
 pub fn tool_set_for(
+    programs: &Programs,
     home: Option<&Path>,
     senders: Senders,
     files: FileLinks,
 ) -> Result<ToolSet, ToolSetError> {
-    match home {
-        Some(home) => builtin_tools_with_home(home, extra_tools(senders, files)),
-        None => builtin_tools(extra_tools(senders, files)),
-    }
+    builtin_tools_for(programs, home, extra_tools(senders, files))
 }
 
 /// The declarations of the tools in `tools`, in the order of the tool table:
@@ -325,6 +324,7 @@ pub fn assemble(inputs: Inputs, shutdown: &Shutdown) -> Result<Assembly, ToolSet
         pid,
         log,
     } = inputs;
+    let programs = Programs::of(System::THIS, &engine_config.env);
     let health = Arc::new(Health::new(clock.clone()));
     let context = ToolContext::new(engine.clone(), store.clone(), agents, host.clone(), clock.clone());
     let this = context.this_computer().clone();
@@ -367,7 +367,8 @@ pub fn assemble(inputs: Inputs, shutdown: &Shutdown) -> Result<Assembly, ToolSet
         // The files of the sessions on joined computers go through the hub.
         files.set_hub(hub.clone());
     }
-    let dispatcher = Dispatcher::new(context, tool_set_for(home.as_deref(), senders.clone(), files.clone())?);
+    let dispatcher =
+        Dispatcher::new(context, tool_set_for(&programs, home.as_deref(), senders.clone(), files.clone())?);
     // Calls that arrive over the line run through this one dispatcher.
     match &link {
         Link::Main(hub) => hub.attach(dispatcher.clone()),
@@ -396,7 +397,7 @@ pub fn assemble(inputs: Inputs, shutdown: &Shutdown) -> Result<Assembly, ToolSet
     Ok(Assembly { dispatcher, ops, jobs, health, upkeep, link, files })
 }
 
-/// What the service that only reads ([`Profile::LocalReadOnly`]) is built from: [`Inputs`]
+/// What the service of this computer only ([`Profile::Local`]) is built from: [`Inputs`]
 /// without what it does not bring up (the senders, the meeting, the joined line, the hub).
 pub struct LocalInputs {
     /// This computer's engine: [`assemble_local`] puts the fence around it.
@@ -411,8 +412,8 @@ pub struct LocalInputs {
     pub log: Log,
 }
 
-/// Put together the service that serves only this computer and only reads (decision 0102):
-/// the dispatcher that lets only the reading tools through, the three jobs of the upkeep, the
+/// Put together the service that serves only this computer (decisions 0102 and 0116):
+/// the dispatcher of the Windows table, the three jobs of the upkeep, the
 /// four operations `call`, `hide`, `unhide` and `status`, and an empty main computer for the
 /// line (a hub knows no computer and opens, starts and writes nothing: it is memory only).
 /// No alerts are sent, no meeting is kept, no joined line is made, nothing is attached for
@@ -420,15 +421,18 @@ pub struct LocalInputs {
 pub fn assemble_local(inputs: LocalInputs, shutdown: &Shutdown) -> Result<Assembly, ToolSetError> {
     let LocalInputs { engine, engine_config, store, agents, host, home, clock, pid, log } = inputs;
     // The one engine handle of this service: the tools, the upkeep and everything else share this,
-    // so that nothing else than the six methods of a service that only reads can be sent.
-    let engine: Arc<dyn Engine> = Arc::new(ReadOnlyEngine::new(engine));
+    // so that nothing else than the methods of the fence can be sent.
+    let engine: Arc<dyn Engine> = Arc::new(LocalEngine::new(engine));
     let health = Arc::new(Health::new(clock.clone()));
     // The default of a tool context is "this computer only": any other host is `host_unknown`.
     let context = ToolContext::new(engine.clone(), store.clone(), agents, host.clone(), clock.clone());
     let link = Link::Main(Hub::new(context.this_computer().clone(), Timing::default()));
     let files = FileLinks::new();
-    let tools = tool_set_for(home.as_deref(), silent_senders(), files.clone())?;
-    let dispatcher = Dispatcher::new_local_read_only(context, tools);
+    // Programs are found by the rules of the system, in the search path the engine would be
+    // started with (which is the service's own).
+    let programs = Programs::of(System::THIS, &engine_config.env);
+    let tools = tool_set_for(&programs, home.as_deref(), silent_senders(), files.clone())?;
+    let dispatcher = Dispatcher::new_local(context, tools);
     let upkeep = Upkeep {
         engine,
         engine_config,
@@ -440,7 +444,7 @@ pub fn assemble_local(inputs: LocalInputs, shutdown: &Shutdown) -> Result<Assemb
         starts: StartPace::default(),
         entries_trouble: Lasting::default(),
         session_failures: FoundBefore::default(),
-        profile: Profile::LocalReadOnly,
+        profile: Profile::Local,
     };
     let jobs = upkeep.jobs(shutdown);
     let ops = local_ops(&dispatcher, &health, pid, &link, &upkeep.log);
@@ -483,7 +487,7 @@ mod tests {
     }
 
     #[test]
-    fn on_windows_the_stdio_list_is_the_reading_tools_of_the_table_that_the_gate_reads() {
+    fn on_windows_the_stdio_list_is_the_tools_of_the_table_that_the_gate_reads() {
         let tools = tool_set().unwrap();
         let listed = tool_infos_for(&tools, "windows");
         let names: Vec<&str> = listed.iter().map(|info| info.name).collect();
@@ -494,7 +498,7 @@ mod tests {
             .iter()
             .map(|spec| spec.name)
             .filter(|name| {
-                tenawa_core::tools::WINDOWS_READS
+                tenawa_core::tools::WINDOWS_TOOLS
                     .iter()
                     .any(|(read, action)| read == name && action.is_none())
             })
@@ -502,15 +506,31 @@ mod tests {
         assert_eq!(names, wanted);
         assert_eq!(
             names,
-            ["overview", "my_turn", "look", "whats_new", "history", "find_conversations", "engine_functions"]
+            [
+                "overview",
+                "my_turn",
+                "look",
+                "whats_new",
+                "history",
+                "find_conversations",
+                "engine_functions",
+                "say",
+                "press",
+                "stop_turn",
+                "keep_alive",
+                "start_session",
+                "open_terminal",
+                "new_project",
+                "new_branch",
+                "end_session"
+            ]
         );
         // Each line is the same line as in the whole list.
         let whole = tool_infos(&tools);
         for info in &listed {
             assert_eq!(whole.iter().find(|line| line.name == info.name), Some(info), "{}", info.name);
         }
-        // Not one changing tool without a reading action is listed, and the tools that are listed and have
-        // actions are the two whose reading action the gate lets through.
+        // Every listed tool is one the gate lets through, for one of its actions or as a whole.
         for info in &listed {
             let spec = tenawa_core::tools::tool(info.name).unwrap();
             assert!(

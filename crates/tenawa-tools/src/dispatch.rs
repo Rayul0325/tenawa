@@ -1,6 +1,6 @@
 //! The single path every tool call takes.
 //!
-//! find the tool → check the level → check the input → (only reading) →
+//! find the tool → check the level → check the input → (the Windows table) →
 //! runaway guard → run → write the call to the history.
 //!
 //! "Find the tool" is two steps around the level check: the name must be in
@@ -23,11 +23,11 @@
 //!   minute and the launches of the last hour (`slow_down` with
 //!   `retry_after_s`; a limit of 0 is off). A call that is refused or fails
 //!   is not counted; one that ends in `timeout` is, because it may have run.
-//! - **Only reading** ([`Dispatcher::local_read_only`], off unless the
-//!   dispatcher was assembled with it): a call that is not a read of the
-//!   Windows table of `tenawa_core::tools` is refused with `unsupported`
-//!   after the input was checked and before the runaway guard takes a
-//!   place, so it reaches neither the engine nor the guard. The refusal is
+//! - **The Windows table** ([`Dispatcher::local`], off unless the
+//!   dispatcher was assembled with it): a call that is not in the table of
+//!   `tenawa_core::tools` is refused with `unsupported` after the input was
+//!   checked and before the runaway guard takes a place, so it reaches
+//!   neither the engine nor the guard. The refusal is
 //!   written to the history like any other, with no session and no
 //!   computer: it was refused before anything was looked up.
 //! - **A time limit** per call ([`crate::Tool::time_limit`]): `timeout`. The
@@ -95,8 +95,8 @@ struct Inner {
     guard: RunawayGuard,
     redactor: Mutex<CachedRedactor>,
     unrecorded: AtomicU64,
-    /// Only the reading calls of the Windows table are let through.
-    local_read_only: bool,
+    /// Only the calls of the Windows table are let through, and only its tools are listed.
+    local: bool,
 }
 
 /// What a call left behind besides its result.
@@ -133,17 +133,18 @@ impl Dispatcher {
         Dispatcher::assembled(context, tools, false)
     }
 
-    /// A dispatcher that lets only reading calls through, those of the
-    /// Windows table (`tenawa_core::tools::WINDOWS_READS`); every other call
-    /// is refused with `unsupported`. The service of Windows (`tenawa serve`)
+    /// A dispatcher that lets only the calls of the Windows table through
+    /// (`tenawa_core::tools::WINDOWS_TOOLS`) and lists only its tools
+    /// ([`Dispatcher::tool_list`]); every other call is refused with
+    /// `unsupported`. The service of Windows (`tenawa serve`)
     /// assembles its dispatcher this way (`assemble_local` in
     /// `crates/tenawa/src/assemble.rs`); the service of the other systems
     /// and the tests of the hiding rules use [`Dispatcher::new`].
-    pub fn new_local_read_only(context: ToolContext, tools: ToolSet) -> Dispatcher {
+    pub fn new_local(context: ToolContext, tools: ToolSet) -> Dispatcher {
         Dispatcher::assembled(context, tools, true)
     }
 
-    fn assembled(context: ToolContext, tools: ToolSet, local_read_only: bool) -> Dispatcher {
+    fn assembled(context: ToolContext, tools: ToolSet, local: bool) -> Dispatcher {
         Dispatcher {
             inner: Arc::new(Inner {
                 context,
@@ -151,15 +152,15 @@ impl Dispatcher {
                 guard: RunawayGuard::new(),
                 redactor: Mutex::new(None),
                 unrecorded: AtomicU64::new(0),
-                local_read_only,
+                local,
             }),
         }
     }
 
-    /// Whether only reading calls are let through (see
-    /// [`Dispatcher::new_local_read_only`]).
-    pub fn local_read_only(&self) -> bool {
-        self.inner.local_read_only
+    /// Whether only the calls of the Windows table are let through (see
+    /// [`Dispatcher::new_local`]).
+    pub fn local(&self) -> bool {
+        self.inner.local
     }
 
     pub fn context(&self) -> &ToolContext {
@@ -212,11 +213,15 @@ impl Dispatcher {
 
     /// The tools `caller` may use, in the order of the tool table: for a
     /// connection the ones its level allows, for an inside caller all. Only
-    /// tools with an implementation are listed.
+    /// tools with an implementation are listed, and a dispatcher of the Windows
+    /// table lists only the tools that table holds whole
+    /// (`ToolSpec::listed_on_windows`), so that no list offers what the gate
+    /// would refuse.
     pub fn tool_list(&self, caller: &Caller) -> Vec<ToolInfo> {
         tenawa_core::TOOLS
             .iter()
             .filter(|spec| caller.may(spec.level))
+            .filter(|spec| !self.inner.local || spec.listed_on_windows())
             .filter_map(|spec| {
                 let tool = self.inner.tools.get(spec.name)?;
                 // The hints are for what this caller may do with the tool.
@@ -310,12 +315,11 @@ impl Dispatcher {
         let input = tool.input().check(input)?;
         let action = input.text("action");
 
-        // Only reading: a call that is no read of the Windows table stops
-        // here. After the input check (so `action` is known and a malformed
+        // A call that is not in the Windows table stops here. After the input check (so `action` is known and a malformed
         // call is told what is wrong with it), before the runaway guard (so
         // a refused call holds no place and counts for nothing) and before
         // anything is asked of the engine or looked up for the session.
-        if inner.local_read_only && !spec.allowed_on_windows(action) {
+        if inner.local && !spec.allowed_on_windows(action) {
             return Err(ToolError::unsupported_on_windows(&format!("`{}`", spec.name)));
         }
 

@@ -51,24 +51,35 @@ jobs:
   # owner and the access list of its folders and files), the tests of the table of tools that
   # Windows may use and of the gate that keeps to it, and the 34 tests that hide sessions
   # (`hiding` and `ended_hidden` of tenawa-tools), which need a store that opens. At the end the
-  # names of the tests that must have run are counted. Three of them run a child at the medium
+  # names of the tests that must have run are counted. One step runs the fact tests (decision 0115),
+  # once: each asks what the engine's Windows build does on its writing side and prints one line
+  # `WINFACT-<NAME>=<value>`; "it does not" is a value, not a failure, and the counting step demands
+  # that each name of the table in the test file was seen once. Another step runs every test of the
+  # six crates that do not depend on the operating system, each into a log of its own, and the
+  # counting step demands at least a number of passed tests of each. Those tests had never run on
+  # Windows and this log is public: what they print stays in the files on the runner (and is lost
+  # with it); the log gets the counts, the names of the failed tests and the text of the failures
+  # with the folders, the account and the computer replaced by fixed words. Three of them run a child at the medium
   # integrity level (the rig of tenawa-testkit: this job's account is always elevated); each says
   # `RIG=built` or `RIG=unknown <step>: <reason>`, and so does the test of the retry of a rename
   # (`RETRY=seen ...` or `RETRY=unknown ...`); the counting step copies those lines into the
   # summary of the job and fails when one of the four ran to `ok` and said nothing.
   windows:
     runs-on: windows-latest
-    # Twenty-two tests of the real service run one after the other, each
+    # Thirty-nine tests of the real service run one after the other, each
     # with an engine space of its own and limits of 90 s for the service to be ready and for each command
-    # (windows_serve.rs). A test that runs into two of the limits takes about 3.5 minutes: 22 x 3.5 = 77 minutes in the
+    # (windows_serve.rs). A test that runs into two of the limits takes about 3.5 minutes: 39 x 3.5 = 136.5 minutes in the
     # worst case. Eight tests of the start of the engine (windows_start.rs of tenawa-engine) run in the step before
     # them and are weighed the same, 3.5 minutes apiece (each starts an engine of its own through a child at the
     # ordinary level and stops it; the longest waits are 25 s for the start, 30 s for a break and 15 s for an answer, so
-    # this is generous; the eighth starts no engine at all): 30 x 3.5 = 105 minutes, plus up to 30 for a cold build and the steps before the tests: 135.
-    # The limit is 148 (the guard in xtask/tests/dist.rs demands at least 138), thirteen more than the sum, as the 134
-    # was thirteen more than the 121 before, so that a run that is red from end to end still ends with a summary
+    # this is generous; the eighth starts no engine at all). Seventeen fact tests (windows_facts.rs of tenawa-engine)
+    # also run one after the other, each with an engine of its own and 150 s for its facts, and are weighed the same:
+    # 64 x 3.5 = 224 minutes, plus up to 30 for a cold build and the steps before the tests, plus 20 budgeted for the step
+    # that runs the suites of the six crates (the whole job took 8 and 7 minutes in its two runs of 2026-12-22): 274.
+    # The limit is 287 (the guard in xtask/tests/dist.rs demands at least 277), thirteen more than the sum, as the 148
+    # was thirteen more than the 135 before, so that a run that is red from end to end still ends with a summary
     # instead of being cut off. A normal run is far shorter (the first phase's whole job took under 5 minutes).
-    timeout-minutes: 148
+    timeout-minutes: 287
     steps:
       - uses: actions/checkout@v4
       - name: Rust toolchain (pinned in rust-toolchain.toml)
@@ -128,6 +139,13 @@ jobs:
           $ErrorActionPreference = 'Continue'
           $log = Join-Path $env:RUNNER_TEMP 'windows-tests.log'
           cargo test --no-fail-fast -p tenawa-engine -p tenawa-testkit -- --show-output 2>&1 | Tee-Object -FilePath $log -Append
+          exit $LASTEXITCODE
+      - name: The facts about what the engine takes on its writing side (decision 0115; run once, one line each)
+        if: ${{ !cancelled() && steps.engine.outcome == 'success' && steps.guard.outcome == 'success' }}
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $facts = Join-Path $env:RUNNER_TEMP 'windows-facts.log'
+          cargo test --no-fail-fast -p tenawa-engine --test windows_facts -- --ignored --test-threads=1 --show-output 2>&1 | Tee-Object -FilePath $facts
           exit $LASTEXITCODE
       - name: Test of the status command (against the engine build)
         if: ${{ !cancelled() && steps.engine.outcome == 'success' && steps.guard.outcome == 'success' }}
@@ -207,6 +225,92 @@ jobs:
           if ($LASTEXITCODE -ne 0) { $code = $LASTEXITCODE }
           Get-Content -LiteralPath $hiding, $ended | Add-Content -LiteralPath $log
           exit $code
+      - name: Every test of the six crates that do not depend on the operating system, each into a file that is not printed
+        if: ${{ !cancelled() && steps.engine.outcome == 'success' && steps.guard.outcome == 'success' }}
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $code = 0
+          cargo test --no-fail-fast -p tenawa-core 2>&1 | Tee-Object -FilePath (Join-Path $env:RUNNER_TEMP 'windows-suite-tenawa-core.log') | Out-Null
+          if ($LASTEXITCODE -ne 0) { $code = $LASTEXITCODE }
+          cargo test --no-fail-fast -p tenawa-session 2>&1 | Tee-Object -FilePath (Join-Path $env:RUNNER_TEMP 'windows-suite-tenawa-session.log') | Out-Null
+          if ($LASTEXITCODE -ne 0) { $code = $LASTEXITCODE }
+          cargo test --no-fail-fast -p tenawa-agents 2>&1 | Tee-Object -FilePath (Join-Path $env:RUNNER_TEMP 'windows-suite-tenawa-agents.log') | Out-Null
+          if ($LASTEXITCODE -ne 0) { $code = $LASTEXITCODE }
+          cargo test --no-fail-fast -p tenawa-alerts 2>&1 | Tee-Object -FilePath (Join-Path $env:RUNNER_TEMP 'windows-suite-tenawa-alerts.log') | Out-Null
+          if ($LASTEXITCODE -ne 0) { $code = $LASTEXITCODE }
+          cargo test --no-fail-fast -p tenawa-link 2>&1 | Tee-Object -FilePath (Join-Path $env:RUNNER_TEMP 'windows-suite-tenawa-link.log') | Out-Null
+          if ($LASTEXITCODE -ne 0) { $code = $LASTEXITCODE }
+          cargo test --no-fail-fast -p tenawa-tools 2>&1 | Tee-Object -FilePath (Join-Path $env:RUNNER_TEMP 'windows-suite-tenawa-tools.log') | Out-Null
+          if ($LASTEXITCODE -ne 0) { $code = $LASTEXITCODE }
+          # Nothing of these runs has been printed. From here on an error stops: a text that could not be hidden is
+          # not printed, and what the error says (it may quote a pattern, which holds a folder) is not printed either.
+          $ErrorActionPreference = 'Stop'
+          try {
+              $folders = @()
+              foreach ($pair in @(@($env:GITHUB_WORKSPACE, '<workspace>'), @($env:RUNNER_TEMP, '<temp>'), @($env:TEMP, '<temp>'), @($env:TMP, '<temp>'), @($env:USERPROFILE, '<profile>'))) {
+                  if (-not $pair[0]) { continue }
+                  foreach ($folder in @($pair[0], (Get-Item -LiteralPath $pair[0] -Force).FullName)) {
+                      # Any run of either slash between the parts: single, doubled (JSON, a debug print) or forward.
+                      $parts = @($folder -split '[\\/]+' | Where-Object { $_ } | ForEach-Object { [regex]::Escape($_) })
+                      $folders += [pscustomobject]@{ Pattern = ($parts -join '[\\/]+'); Word = $pair[1] }
+                  }
+              }
+              $folders = @($folders | Sort-Object -Property @{ Expression = { $_.Pattern.Length } } -Descending)
+              $who = @(@($env:USERNAME, $env:COMPUTERNAME, $env:USERDOMAIN) | Where-Object { $_ -and $_.Length -ge 3 })
+              function Hide-Text([string]$text) {
+                  # -replace does not tell upper from lower case.
+                  foreach ($folder in $folders) { $text = $text -replace $folder.Pattern, $folder.Word }
+                  $text = $text -replace '[A-Za-z]:[\\/]+Users[\\/]+[^\\/"''\r\n]+', '<profile>'
+                  $text = $text -replace 'herdr-core-[^"\\/\r\n]*?\.sock', '<engine-pipe>'
+                  $text = $text -replace 'tnw_pipe_[0-9a-f]+', '<value>'
+                  # A short (8.3) name such as the runner's own: which long name it stands for is in no list.
+                  $text = $text -replace '[^\\/\s"''.,:;=()\[\]{}|<>~]{1,6}~[0-9]+', '<short>'
+                  foreach ($one in $who) { $text = $text -replace [regex]::Escape($one), '<name>' }
+                  return $text
+              }
+              # In this order: the counts of each crate, the names of all failed tests (never capped), then the text of
+              # each failed test (its `---- <name> stdout ----` block). No line of a passed test is printed.
+              $crates = @('tenawa-core', 'tenawa-session', 'tenawa-agents', 'tenawa-alerts', 'tenawa-link', 'tenawa-tools')
+              $broken = [System.Collections.Generic.List[string]]::new()
+              $texts = [ordered]@{}
+              foreach ($crate in $crates) {
+                  $lines = @(Get-Content -LiteralPath (Join-Path $env:RUNNER_TEMP "windows-suite-$crate.log"))
+                  $passed = @($lines | Where-Object { $_ -match '^test .+ \.\.\. ok$' }).Count
+                  $failed = @($lines | Where-Object { $_ -match '^test .+ \.\.\. FAILED$' })
+                  Write-Host ('{0}: {1} passed, {2} failed' -f $crate, $passed, $failed.Count)
+                  foreach ($line in $failed) { $broken.Add($line) }
+                  $blocks = [System.Collections.Generic.List[object]]::new()
+                  $block = $null
+                  foreach ($line in $lines) {
+                      if ($line -match '^---- .+ stdout ----$') {
+                          $block = [System.Collections.Generic.List[string]]::new()
+                          $blocks.Add($block)
+                      } elseif ($line -match '^(failures:$|test result: )') { $block = $null }
+                      if (($null -ne $block) -and ($line -notmatch '^test .+ \.\.\. ok$')) { $block.Add($line) }
+                  }
+                  $texts[$crate] = $blocks
+              }
+              foreach ($line in $broken) { Write-Host (Hide-Text $line) }
+              # At most 60 lines of one text and 200 of one crate, so that one long text does not push the others out.
+              $leftOut = 0
+              foreach ($crate in $crates) {
+                  $left = 200
+                  foreach ($block in $texts[$crate]) {
+                      if ($left -le 0) {
+                          $leftOut++
+                          continue
+                      }
+                      $shown = @($block | Select-Object -First ([Math]::Min(60, $left)))
+                      foreach ($line in $shown) { Write-Host (Hide-Text $line) }
+                      $left -= $shown.Count
+                  }
+              }
+              if ($leftOut -gt 0) { Write-Host ('{0} more failure texts are not shown' -f $leftOut) }
+          } catch {
+              Write-Host 'the output of the suites could not be hidden and is not shown'
+              $code = 1
+          }
+          exit $code
       - name: The tests that must have run, counted
         if: ${{ !cancelled() && steps.engine.outcome == 'success' && steps.guard.outcome == 'success' }}
         run: |
@@ -236,7 +340,7 @@ jobs:
               'an_engine_started_outside_the_job_answers_two_processes_inside_it',
               'a_stand_in_service_ends_on_ctrl_break'
           )
-          # The twenty-two tests of the real service through the rig (windows_serve: seventeen of the service, three building blocks and two of the command line at the medium level), each with one line of its own, and the
+          # The thirty-nine tests of the real service through the rig (windows_serve: twenty-four of the service, ten of starting sessions, three building blocks and two of the command line at the medium level), each with one line of its own, and the
           # tests of the client and of the pipe that say fixed lines too: the table `$demanded` says which lines of which
           # test the step demands (a test that ran to `ok` without one of them fails the step). Five tests, by name, may say
           # `unknown` instead of the good value, each for one reason that is not the service's doing: `REMOTE=` (no remote
@@ -247,7 +351,14 @@ jobs:
           $serveNames = @(
               'serve_at_medium_answers_status_over_its_pipe',
               'overview_and_look_answer_over_the_cli_at_medium',
-              'a_changing_tool_through_the_service_is_refused_with_unsupported_and_the_screen_does_not_change',
+              'a_tool_that_windows_does_not_offer_is_refused_and_the_screen_does_not_change',
+              'what_is_said_into_a_command_prompt_is_run_and_look_shows_it',
+              'what_is_said_into_powershell_is_run_and_the_history_file_is_asked_about',
+              'keys_that_are_pressed_type_a_line_that_the_session_runs',
+              'stop_turn_stops_a_running_program_of_a_session',
+              'end_session_leaves_no_process_of_the_session',
+              'keep_alive_answers_for_a_session_on_windows',
+              'say_to_a_hidden_session_answers_an_inside_caller_as_everywhere',
               'hide_marks_the_session_and_the_command_line_shows_it_as_hidden',
               'a_cli_at_high_talks_to_the_service_at_medium',
               'the_service_pipe_is_protected_to_system_and_the_account_on_every_instance',
@@ -262,11 +373,21 @@ jobs:
               'serve_says_once_that_the_engine_program_is_not_on_the_path',
               'nothing_listens_on_tcp_or_udp_while_serve_runs',
               'the_serve_command_refuses_in_an_elevated_window_and_makes_nothing',
-              'stdio_mcp_lists_only_the_reading_tools_and_look_answers',
+              'stdio_mcp_lists_only_the_tools_of_the_table_and_look_answers',
               'doctor_at_medium_names_an_engine_started_as_administrator',
               'the_store_that_the_elevated_test_made_opens_in_the_command_line_at_medium',
               'the_value_that_the_service_made_at_medium_is_read_by_the_elevated_test',
               'a_setting_that_the_elevated_test_wrote_is_read_by_the_command_line_at_medium',
+              'a_batch_file_agent_gets_no_prompt_at_its_start_and_a_prompt_said_later_is_no_command',
+              'a_batch_file_does_not_run_the_program_of_that_name_in_the_session_folder',
+              'a_batch_file_that_ends_at_once_is_a_failed_start_and_leaves_no_session',
+              'new_project_starts_an_agent_by_its_full_path_and_no_name_leaves_the_root',
+              'the_row_of_an_agent_that_a_batch_file_starts_with_a_script_names_the_agent',
+              'open_terminal_opens_the_shell_of_the_engine_and_types_the_command',
+              'the_home_folder_is_the_profile_folder_and_conversations_under_it_are_found',
+              'new_branch_makes_a_work_folder_with_git_and_starts_an_agent_in_it',
+              'a_program_gets_no_prompt_at_its_start_and_the_prompt_said_later_is_typed_text',
+              'args_with_a_character_of_the_command_prompt_are_refused_for_a_program_and_others_arrive_exact',
               'every_instance_of_the_service_pipe_is_the_accounts_alone_when_read_back',
               'a_client_that_connects_and_closes_before_the_service_waits_does_not_wedge_the_listener',
               'a_service_started_while_a_command_is_still_connected_to_the_one_that_stopped_is_refused_in_words_and_starts_when_it_ends',
@@ -285,7 +406,14 @@ jobs:
           $demanded = @{
               'serve_at_medium_answers_status_over_its_pipe' = @('SERVE-STATUS=')
               'overview_and_look_answer_over_the_cli_at_medium' = @('OVERVIEW-LOOK=')
-              'a_changing_tool_through_the_service_is_refused_with_unsupported_and_the_screen_does_not_change' = @('CHANGING-TOOLS=')
+              'a_tool_that_windows_does_not_offer_is_refused_and_the_screen_does_not_change' = @('CHANGING-TOOLS=')
+              'what_is_said_into_a_command_prompt_is_run_and_look_shows_it' = @('SAY-CMD=said look-shows-the-result')
+              'what_is_said_into_powershell_is_run_and_the_history_file_is_asked_about' = @('SAY-POWERSHELL=said look-shows-the-result WINFACT-PS-HISTORY=')
+              'keys_that_are_pressed_type_a_line_that_the_session_runs' = @('PRESS-KEYS=pressed line-typed-and-run')
+              'stop_turn_stops_a_running_program_of_a_session' = @('STOP-TURN=stopped the-program-ended')
+              'end_session_leaves_no_process_of_the_session' = @('END-SESSION=ended processes-left=0')
+              'keep_alive_answers_for_a_session_on_windows' = @('KEEP-ALIVE=kept-true then-false')
+              'say_to_a_hidden_session_answers_an_inside_caller_as_everywhere' = @('SAY-HIDDEN=said-as-inside-caller still-hidden')
               'hide_marks_the_session_and_the_command_line_shows_it_as_hidden' = @('HIDE=')
               'a_cli_at_high_talks_to_the_service_at_medium' = @('CLI-AT-HIGH=')
               'the_service_pipe_is_protected_to_system_and_the_account_on_every_instance' = @('SERVICE-PIPE=')
@@ -300,11 +428,21 @@ jobs:
               'serve_says_once_that_the_engine_program_is_not_on_the_path' = @('ENGINE-NO-PROGRAM=said-once started-nothing')
               'nothing_listens_on_tcp_or_udp_while_serve_runs' = @('NO-LISTENER=')
               'the_serve_command_refuses_in_an_elevated_window_and_makes_nothing' = @('SERVE-AT-HIGH=')
-              'stdio_mcp_lists_only_the_reading_tools_and_look_answers' = @('STDIO-MCP=')
+              'stdio_mcp_lists_only_the_tools_of_the_table_and_look_answers' = @('STDIO-MCP=')
               'doctor_at_medium_names_an_engine_started_as_administrator' = @('DOCTOR-AT-MEDIUM=')
               'the_store_that_the_elevated_test_made_opens_in_the_command_line_at_medium' = @('STORE-AT-MEDIUM=opened ')
               'the_value_that_the_service_made_at_medium_is_read_by_the_elevated_test' = @('VALUE-AT-HIGH=read ')
               'a_setting_that_the_elevated_test_wrote_is_read_by_the_command_line_at_medium' = @('SETTINGS-AT-MEDIUM=read ')
+              'a_batch_file_agent_gets_no_prompt_at_its_start_and_a_prompt_said_later_is_no_command' = @('BATCH-PROMPT=no-prompt-at-the-start said-later not-a-command')
+              'a_batch_file_does_not_run_the_program_of_that_name_in_the_session_folder' = @('BATCH-FOLDER=ran-from-the-search-path variable-set')
+              'a_batch_file_that_ends_at_once_is_a_failed_start_and_leaves_no_session' = @('BATCH-ENDED=failed-start no-session')
+              'new_project_starts_an_agent_by_its_full_path_and_no_name_leaves_the_root' = @('NEW-PROJECT=refused-outside-the-root made no-prompt-at-the-start')
+              'the_row_of_an_agent_that_a_batch_file_starts_with_a_script_names_the_agent' = @('SCRIPT-ROW=named-the-agent')
+              'open_terminal_opens_the_shell_of_the_engine_and_types_the_command' = @('OPEN-TERMINAL=opened command=typed-and-run')
+              'the_home_folder_is_the_profile_folder_and_conversations_under_it_are_found' = @('HOME-FOLDER=profile-folder conversation-found')
+              'new_branch_makes_a_work_folder_with_git_and_starts_an_agent_in_it' = @('NEW-BRANCH=work-folder-made agent-started')
+              'a_program_gets_no_prompt_at_its_start_and_the_prompt_said_later_is_typed_text' = @('EXE-PROMPT=no-prompt-at-the-start said-later typed')
+              'args_with_a_character_of_the_command_prompt_are_refused_for_a_program_and_others_arrive_exact' = @('EXE-ARGS=refused-special others-exact')
               'every_instance_of_the_service_pipe_is_the_accounts_alone_when_read_back' = @('MASKS=instance ')
               'a_client_that_connects_and_closes_before_the_service_waits_does_not_wedge_the_listener' = @('WEDGE=')
               'a_service_started_while_a_command_is_still_connected_to_the_one_that_stopped_is_refused_in_words_and_starts_when_it_ends' = @('RESTART-WITH-CLIENT=')
@@ -361,7 +499,7 @@ jobs:
           $section = ''
           foreach ($line in $log) {
               if ($line -match '^---- (\S+) stdout ----$') { $section = ($Matches[1] -split '::')[-1]; continue }
-              if (($line -match '^(RIG|RETRY|INHERITED|JOB|GRANDCHILD|PIPE-AT-MEDIUM|ENGINE-AT-MEDIUM|SHUTDOWN)=') -or ($line -match '^RIG-TOKENS ') -or ($line -match '^(SERVE-STATUS|OVERVIEW-LOOK|CHANGING-TOOLS|HIDE|CLI-AT-HIGH|SERVICE-PIPE|NAME-TAKEN|SECOND-SERVE|NO-SERVICE|REMOTE|SERVE-SHUTDOWN|ENGINE-START-SELF|ENGINE-AFTER-SERVE|ENGINE-START-NONE|ENGINE-NO-PROGRAM|NO-LISTENER|SERVE-AT-HIGH|STORE-AT-MEDIUM|VALUE-AT-HIGH|SETTINGS-AT-MEDIUM|STDIO-MCP|DOCTOR-AT-MEDIUM|SERVE-REFUSAL|MASKS|WEDGE|RESTART-WITH-CLIENT|LARGE-ANSWER|LARGE-ANSWER-WAITS|LARGE-ANSWER-UNREAD-AT-RETURN|SETTLE-SENDS-NOTHING|CARRIES|BUSY|PIPE-LOST|STOP-REQUEST)=') -or ($line -match 'failed: (SETTLE-SENDS-NOTHING|CARRIES|LARGE-ANSWER|LARGE-ANSWER-WAITS|BUSY|PIPE-LOST|STOP-REQUEST)=') -or ($line -match '^(CLIENT-TALKS|CLIENT-REFUSES|NO-VALUE|NO-PIPE|BUSY-FREED|BUSY-STAYS|CASE-NOT-BUILT) ') -or ($line -match '^(ENGINE-STARTED|ENGINE-OUTLIVES-STARTER|ENGINE-SURVIVES-CTRL-BREAK|ALREADY-RUNNING|SECOND-SERVER-START|NO-PROGRAM|START-NAME-TAKEN|ENGINE-ENVIRONMENT)=')) {
+              if (($line -match '^(RIG|RETRY|INHERITED|JOB|GRANDCHILD|PIPE-AT-MEDIUM|ENGINE-AT-MEDIUM|SHUTDOWN)=') -or ($line -match '^RIG-TOKENS ') -or ($line -match '^(SERVE-STATUS|OVERVIEW-LOOK|CHANGING-TOOLS|SAY-CMD|SAY-POWERSHELL|PRESS-KEYS|STOP-TURN|END-SESSION|KEEP-ALIVE|SAY-HIDDEN|HIDE|CLI-AT-HIGH|SERVICE-PIPE|NAME-TAKEN|SECOND-SERVE|NO-SERVICE|REMOTE|SERVE-SHUTDOWN|ENGINE-START-SELF|ENGINE-AFTER-SERVE|ENGINE-START-NONE|ENGINE-NO-PROGRAM|NO-LISTENER|SERVE-AT-HIGH|STORE-AT-MEDIUM|VALUE-AT-HIGH|SETTINGS-AT-MEDIUM|BATCH-PROMPT|BATCH-FOLDER|BATCH-ENDED|NEW-PROJECT|SCRIPT-ROW|OPEN-TERMINAL|HOME-FOLDER|NEW-BRANCH|EXE-PROMPT|EXE-ARGS|STDIO-MCP|DOCTOR-AT-MEDIUM|SERVE-REFUSAL|MASKS|WEDGE|RESTART-WITH-CLIENT|LARGE-ANSWER|LARGE-ANSWER-WAITS|LARGE-ANSWER-UNREAD-AT-RETURN|SETTLE-SENDS-NOTHING|CARRIES|BUSY|PIPE-LOST|STOP-REQUEST)=') -or ($line -match 'failed: (SETTLE-SENDS-NOTHING|CARRIES|LARGE-ANSWER|LARGE-ANSWER-WAITS|BUSY|PIPE-LOST|STOP-REQUEST)=') -or ($line -match '^(CLIENT-TALKS|CLIENT-REFUSES|NO-VALUE|NO-PIPE|BUSY-FREED|BUSY-STAYS|CASE-NOT-BUILT) ') -or ($line -match '^(ENGINE-STARTED|ENGINE-OUTLIVES-STARTER|ENGINE-SURVIVES-CTRL-BREAK|ALREADY-RUNNING|SECOND-SERVER-START|NO-PROGRAM|START-NAME-TAKEN|ENGINE-ENVIRONMENT)=')) {
                   if ($rigSaid.ContainsKey($section)) { $rigSaid[$section] += $line } else { $rigSaid[$section] = @($line) }
               }
           }
@@ -406,6 +544,9 @@ jobs:
               'a_changing_tool_is_refused_with_unsupported_and_reaches_nothing',
               'engine_call_and_accounts_are_refused_on_windows',
               'a_tool_is_listed_on_windows_exactly_when_the_whole_tool_is_allowed_there',
+              'the_changing_tools_of_the_table_reach_the_engine_and_a_hidden_session_answers_as_one_that_is_not_there',
+              'a_dispatcher_of_the_windows_table_lists_only_the_tools_of_that_table',
+              'nothing_can_be_made_in_the_folder_and_what_is_there_can_still_be_read',
               'an_upper_case_exe_name_is_recognized',
               'an_engine_started_at_medium_is_greeted_through_the_ordinary_branch',
               'a_medium_process_cannot_open_an_engine_started_elevated',
@@ -418,11 +559,11 @@ jobs:
               'the_rig_child_reads_medium_and_the_parent_high',
               'the_engine_the_space_ends_is_the_one_that_serves_its_pipe',
               'the_service_body_runs_over_a_listener_that_is_handed_in',
-              'the_local_read_only_profile_runs_three_jobs_and_four_ops',
-              'a_windows_service_sends_only_reading_methods_and_rm',
+              'the_local_profile_runs_three_jobs_and_four_ops',
+              'a_windows_service_sends_only_the_listed_methods',
               'every_rm_of_the_local_profile_names_a_record_that_ended_hidden',
               'under_the_local_profile_a_captured_session_with_a_dead_holder_is_never_ended',
-              'the_windows_service_dispatcher_is_read_only',
+              'the_windows_service_dispatcher_refuses_what_its_table_leaves_out',
               'a_tool_called_over_stdio_that_windows_does_not_list_is_refused_with_unsupported_and_reaches_nothing',
               'a_named_other_host_is_host_unknown_under_the_local_profile',
               'a_joined_place_does_not_serve_under_the_local_profile',
@@ -433,18 +574,25 @@ jobs:
               'the_sentences_of_the_engine_job_say_what_the_code_knows',
               'the_declarations_are_the_registered_tools_in_table_order',
               'on_every_system_but_windows_the_stdio_list_is_the_whole_list_unchanged',
-              'on_windows_the_stdio_list_is_the_reading_tools_of_the_table_that_the_gate_reads',
+              'on_windows_the_stdio_list_is_the_tools_of_the_table_that_the_gate_reads',
               'the_server_lists_what_the_operating_system_it_runs_on_allows',
               'the_declarations_carry_the_hints_of_a_caller_who_may_do_everything',
               'a_call_on_another_computer_is_given_longer_than_any_tool_may_take',
               'what_troubles_the_alerts_is_the_last_error_until_it_is_over',
               'the_assembly_holds_the_dispatcher_the_operations_and_the_named_jobs',
-              'the_six_methods_go_through_to_the_engine',
+              'the_listed_methods_go_through_to_the_engine',
               'every_other_method_is_refused_in_words_and_nothing_is_sent',
               'a_subscription_is_over_at_once_and_an_attach_is_refused',
               'serve_at_medium_answers_status_over_its_pipe',
               'overview_and_look_answer_over_the_cli_at_medium',
-              'a_changing_tool_through_the_service_is_refused_with_unsupported_and_the_screen_does_not_change',
+              'a_tool_that_windows_does_not_offer_is_refused_and_the_screen_does_not_change',
+              'what_is_said_into_a_command_prompt_is_run_and_look_shows_it',
+              'what_is_said_into_powershell_is_run_and_the_history_file_is_asked_about',
+              'keys_that_are_pressed_type_a_line_that_the_session_runs',
+              'stop_turn_stops_a_running_program_of_a_session',
+              'end_session_leaves_no_process_of_the_session',
+              'keep_alive_answers_for_a_session_on_windows',
+              'say_to_a_hidden_session_answers_an_inside_caller_as_everywhere',
               'hide_marks_the_session_and_the_command_line_shows_it_as_hidden',
               'a_cli_at_high_talks_to_the_service_at_medium',
               'the_service_pipe_is_protected_to_system_and_the_account_on_every_instance',
@@ -459,11 +607,21 @@ jobs:
               'serve_says_once_that_the_engine_program_is_not_on_the_path',
               'nothing_listens_on_tcp_or_udp_while_serve_runs',
               'the_serve_command_refuses_in_an_elevated_window_and_makes_nothing',
-              'stdio_mcp_lists_only_the_reading_tools_and_look_answers',
+              'stdio_mcp_lists_only_the_tools_of_the_table_and_look_answers',
               'doctor_at_medium_names_an_engine_started_as_administrator',
               'the_store_that_the_elevated_test_made_opens_in_the_command_line_at_medium',
               'the_value_that_the_service_made_at_medium_is_read_by_the_elevated_test',
               'a_setting_that_the_elevated_test_wrote_is_read_by_the_command_line_at_medium',
+              'a_batch_file_agent_gets_no_prompt_at_its_start_and_a_prompt_said_later_is_no_command',
+              'a_batch_file_does_not_run_the_program_of_that_name_in_the_session_folder',
+              'a_batch_file_that_ends_at_once_is_a_failed_start_and_leaves_no_session',
+              'new_project_starts_an_agent_by_its_full_path_and_no_name_leaves_the_root',
+              'the_row_of_an_agent_that_a_batch_file_starts_with_a_script_names_the_agent',
+              'open_terminal_opens_the_shell_of_the_engine_and_types_the_command',
+              'the_home_folder_is_the_profile_folder_and_conversations_under_it_are_found',
+              'new_branch_makes_a_work_folder_with_git_and_starts_an_agent_in_it',
+              'a_program_gets_no_prompt_at_its_start_and_the_prompt_said_later_is_typed_text',
+              'args_with_a_character_of_the_command_prompt_are_refused_for_a_program_and_others_arrive_exact',
               'every_instance_of_the_service_pipe_is_the_accounts_alone_when_read_back',
               'a_name_that_is_taken_stops_the_listener_and_the_message_holds_no_name',
               'the_listener_rejects_a_second_first_instance',
@@ -497,9 +655,46 @@ jobs:
               'a_name_taken_by_another_pipe_is_a_failed_start_and_gets_no_byte',
               'what_tenawa_keeps_for_itself_does_not_reach_the_engine'
           )
+          # The facts about the engine's writing side (decision 0115). Their names are the table FACTS of the test file
+          # itself, so that there is one list: each name must be in the log of the fact step exactly once, and there must
+          # be no line of a name that is not in the table. The value of a line is not read.
+          $factSource = Get-Content -LiteralPath 'crates/tenawa-engine/tests/windows_facts.rs' -Raw
+          $factTable = [regex]::Match($factSource, '(?s)const FACTS: \[&str; (\d+)\] = \[(.*?)\];')
+          if (-not $factTable.Success) { throw 'the table of fact names was not found in windows_facts.rs' }
+          $factExpected = [int]$factTable.Groups[1].Value
+          $factNames = @([regex]::Matches($factTable.Groups[2].Value, '"([A-Z0-9-]+)"') | ForEach-Object { $_.Groups[1].Value })
+          $factFile = Join-Path $env:RUNNER_TEMP 'windows-facts.log'
+          $factLines = @()
+          if (Test-Path -LiteralPath $factFile) { $factLines = @(Get-Content -LiteralPath $factFile | Where-Object { $_ -cmatch '^WINFACT-[A-Z0-9-]+=' }) }
+          $factOnce = @($factNames | Where-Object { $name = $_; @($factLines | Where-Object { $_ -cmatch ('^WINFACT-' + [regex]::Escape($name) + '=') }).Count -eq 1 })
+          $factSummary = @('### What the Windows build of the engine did on its writing side', '') + @($factLines | ForEach-Object { '- `{0}`' -f $_ })
+          $factSummary += ('{0} of {1} fact names seen once' -f $factOnce.Count, $factExpected)
+          $factSummary | ForEach-Object { Write-Host $_ }
+          if ($env:GITHUB_STEP_SUMMARY) { Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value $factSummary }
+          # The crates that do not depend on the operating system: at least this many tests of each passed, none failed.
+          # (What ran to ok on the runner, in the green run 51205016144 of 2026-12-23; run 51194727458 counted the same. tenawa-core is one less
+          # than before decision 0116: the test of the rule it removed went with the rule.)
+          $suiteFloors = [ordered]@{
+              'tenawa-core' = 51
+              'tenawa-session' = 122
+              'tenawa-agents' = 100
+              'tenawa-alerts' = 218
+              'tenawa-link' = 158
+              'tenawa-tools' = 448
+          }
+          $suiteShort = @()
+          foreach ($crate in $suiteFloors.Keys) {
+              $path = Join-Path $env:RUNNER_TEMP "windows-suite-$crate.log"
+              $suiteLog = @()
+              if (Test-Path -LiteralPath $path) { $suiteLog = @(Get-Content -LiteralPath $path) }
+              $passed = @($suiteLog | Where-Object { $_ -match '^test .+ \.\.\. ok$' }).Count
+              $broke = @($suiteLog | Where-Object { $_ -match '^test .+ \.\.\. FAILED$' }).Count
+              Write-Host ('{0}: {1} tests ran to ok (at least {2}), {3} failed' -f $crate, $passed, $suiteFloors[$crate], $broke)
+              if (($passed -lt $suiteFloors[$crate]) -or ($broke -gt 0)) { $suiteShort += $crate }
+          }
           # The tests of the module upkeep::tests that are not Unix-only are counted as a module, by the lines of the log
           # (their number is pinned in the guard of xtask, which reads it from the source), not named one by one.
-          $upkeepExpected = 27
+          $upkeepExpected = 31
           $upkeepRan = @($log | Where-Object { $_ -match '^test (\S+::)?upkeep::tests::\S+ \.\.\. ok$' }).Count
           Write-Host ('{0} of {1} tests of upkeep::tests ran to ok' -f $upkeepRan, $upkeepExpected)
           # The same for the listener of the service (`pipe_listener::tests`, which does not depend on the operating
@@ -533,3 +728,5 @@ jobs:
               Write-Host ("{0} of {1} tests of {2} ran to ok" -f $ok, $file[1], $file[2])
               if ($ok -ne $file[1]) { throw "$($file[1]) tests of $($file[2]) must run to ok; $ok did" }
           }
+          if (($factNames.Count -ne $factExpected) -or ($factOnce.Count -ne $factExpected) -or ($factLines.Count -ne $factExpected)) { throw "the fact lines are not one for each of the $factExpected names: $($factOnce.Count) names seen once, $($factLines.Count) lines" }
+          if ($suiteShort.Count -gt 0) { throw "too few tests of these crates ran to ok, or some failed: $($suiteShort -join ', ')" }

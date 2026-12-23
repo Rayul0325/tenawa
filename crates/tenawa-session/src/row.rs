@@ -6,6 +6,7 @@ use crate::input::{Audience, HostContext, TerminalInput};
 use crate::state::{SessionState, WaitKind, derive_state};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use tenawa_core::System;
 use tenawa_core::engine::{
     ATTACH_COMMAND, LABEL_KEPT, LABEL_ORIGIN, LABEL_SEEN, ORIGIN_CAPTURED, ORIGIN_OPENED, PROGRAM,
     PROGRAM_BINARY,
@@ -154,10 +155,21 @@ impl HostSessions {
 /// (`/bin/zsh -lic '"$@"; exec "$0" -li' /bin/zsh hc attach t5`) is found
 /// wherever the pair stands. Words inside one element (`"run hc attach t5"`)
 /// are not looked at.
-fn started_as_viewer(argv: &[String]) -> bool {
+fn started_as_viewer(system: System, argv: &[String]) -> bool {
     argv.windows(2).any(|pair| {
-        let name = pair[0].rsplit('/').next().unwrap_or(&pair[0]);
-        (name == PROGRAM || name == PROGRAM_BINARY) && pair[1] == ATTACH_COMMAND
+        let engine = match system {
+            System::Unix => {
+                let name = pair[0].rsplit('/').next().unwrap_or(&pair[0]);
+                name == PROGRAM || name == PROGRAM_BINARY
+            }
+            // Either separator, any case, with or without `.exe`.
+            System::Windows => {
+                let name = pair[0].rsplit(['/', '\\']).next().unwrap_or(&pair[0]).to_ascii_lowercase();
+                let name = name.strip_suffix(".exe").unwrap_or(&name);
+                name == PROGRAM || name == PROGRAM_BINARY
+            }
+        };
+        engine && pair[1] == ATTACH_COMMAND
     })
 }
 
@@ -172,7 +184,9 @@ pub fn session_entry(
     // First of all, before the hidden check and before the finished branch: a
     // terminal the engine's `attach` was started in is no session at any
     // time, for anybody, and no record of it stays when it ends.
-    if Origin::from_labels(&terminal.labels) == Origin::Engine && started_as_viewer(&terminal.argv) {
+    if Origin::from_labels(&terminal.labels) == Origin::Engine
+        && started_as_viewer(System::THIS, &terminal.argv)
+    {
         return SessionEntry::Absent;
     }
     if ctx.hidden_from(audience, &terminal.address) {
@@ -239,4 +253,32 @@ pub fn build_sessions(
         }
     }
     sessions
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn argv(words: &[&str]) -> Vec<String> {
+        words.iter().map(|word| (*word).to_string()).collect()
+    }
+
+    #[test]
+    fn by_the_rules_of_windows_the_viewer_is_known_under_a_full_path_and_with_exe() {
+        for program in [r"C:\Tools\herdr-core.exe", r"C:\Tools\HC.EXE", "C:/Tools/herdr-core", "hc"] {
+            let started = argv(&[program, "attach", "t5"]);
+            assert!(started_as_viewer(System::Windows, &started), "{program}");
+        }
+        assert!(!started_as_viewer(System::Windows, &argv(&[r"C:\Tools\other.exe", "attach", "t5"])));
+        assert!(!started_as_viewer(System::Windows, &argv(&[r"C:\Tools\hc.exe", "list"])));
+    }
+
+    #[test]
+    fn by_the_rules_of_the_other_systems_the_viewer_is_known_as_it_was() {
+        assert!(started_as_viewer(System::Unix, &argv(&["/usr/local/bin/hc", "attach", "t5"])));
+        // A backslash is no separator there, and `.exe` and capitals are other names.
+        for program in [r"C:\Tools\hc", "hc.exe", "HC"] {
+            assert!(!started_as_viewer(System::Unix, &argv(&[program, "attach", "t5"])), "{program}");
+        }
+    }
 }

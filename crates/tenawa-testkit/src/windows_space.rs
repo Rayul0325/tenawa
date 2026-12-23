@@ -18,6 +18,7 @@ use crate::guard::{
     ENV_ENGINE, ENV_ROOT, ENV_SESSION, bounded, find_guard_above, is_engine_pipe_of, passed_through,
 };
 use crate::rig::{self, RigError, TokenKind, lowered, number_after, spawn_lock, step};
+use crate::scrub::Hide;
 use std::collections::BTreeMap;
 use std::fs;
 use std::io;
@@ -39,6 +40,8 @@ pub const ENGINE_PROGRAM_NAME: &str = "herdr-core.exe";
 const PROGRAM_FOLDER: &str = "engine-by-name";
 /// The folder of the space that holds a stand-in under the same name ([`EngineSpace::stand_in_program_folder`]).
 const STAND_IN_FOLDER: &str = "engine-stand-in";
+/// The folder of the space that [`EngineSpace::folder_first_on_path`] puts first on `PATH`.
+const PATH_FIRST_FOLDER: &str = "path-first";
 
 const ROOT_PREFIX: &str = "tnw-";
 const SESSION_PREFIX: &str = "tw";
@@ -64,6 +67,8 @@ pub struct EngineSpace {
     engine_token: Option<TokenKind>,
     guard: PathBuf,
     engine: PathBuf,
+    /// The folder of the space that stands first on `PATH`, when a test asked for one.
+    path_first: Option<PathBuf>,
 }
 
 impl EngineSpace {
@@ -106,7 +111,37 @@ impl EngineSpace {
             engine_token: None,
             guard,
             engine,
+            path_first: None,
         })
+    }
+
+    /// Make a folder of this space and put it FIRST on the `PATH` of the engine that this space then starts and of
+    /// what runs in its terminals ([`EngineSpace::env`], [`EngineSpace::terminal_env`]), for a test that puts stand-ins
+    /// there and asks the engine to start them by name. Nothing outside the space is on that `PATH` because of this: it
+    /// only adds one folder of the space in front.
+    ///
+    /// # Errors
+    ///
+    /// When the engine already runs (its `PATH` was fixed at its start, so the folder would not be on it) or the folder
+    /// cannot be made.
+    pub fn folder_first_on_path(&mut self) -> io::Result<PathBuf> {
+        if self.engine_running() {
+            return Err(io::Error::other(
+                "the engine of the space already runs: its PATH cannot be changed any more",
+            ));
+        }
+        let folder = self.root.join(PATH_FIRST_FOLDER);
+        fs::create_dir_all(&folder)?;
+        self.path_first = Some(folder.clone());
+        Ok(folder)
+    }
+
+    /// `path` with the folder of [`EngineSpace::folder_first_on_path`] in front, when there is one.
+    fn with_the_first_folder(&self, path: String) -> String {
+        match &self.path_first {
+            Some(folder) => format!("{};{path}", folder.display()),
+            None => path,
+        }
     }
 
     /// [`EngineSpace::new`] plus a running engine.
@@ -399,19 +434,21 @@ impl EngineSpace {
 
     /// What there is to say about this space's engine: its pipes now, and the end of its log.
     pub fn diagnosis(&self) -> String {
-        let pipes: Vec<String> =
-            pipe_names().into_iter().filter(|name| name.starts_with("herdr-core-")).collect();
+        // Hidden before it is cut: a cut through a path would leave a part of a name that nothing matches any more.
+        let hide = Hide::for_a_public_log_of_this_process();
+        let pipes = pipe_names().into_iter().filter(|name| name.starts_with("herdr-core-")).count();
         let log = self.root.join("state").join("herdr-core").join(&self.session).join("core.log");
         let tail = fs::read_to_string(&log)
-            .map_or_else(|error| format!("(no core.log: {error})"), |text| bounded(&text, 2000));
-        format!("session {}; engine pipes now: {pipes:?}; end of core.log:\n{tail}", self.session)
+            .map_or_else(|error| format!("(no core.log: {error})"), |text| bounded(&hide.text(&text), 2000));
+        format!("session {}; engine pipes now: {pipes}; end of core.log:\n{tail}", self.session)
     }
 
     fn diagnosis_with(&self, output: &Output) -> String {
+        let hide = Hide::for_a_public_log_of_this_process();
         format!(
             "stdout: {}\nstderr: {}\n{}",
-            bounded(&String::from_utf8_lossy(&output.stdout), 2000),
-            bounded(&String::from_utf8_lossy(&output.stderr), 2000),
+            bounded(&hide.text(&String::from_utf8_lossy(&output.stdout)), 2000),
+            bounded(&hide.text(&String::from_utf8_lossy(&output.stderr)), 2000),
             self.diagnosis()
         )
     }
@@ -490,9 +527,10 @@ impl EngineSpace {
         self.guard.clone()
     }
 
-    /// `PATH` for test processes: the one of this process, as it is.
+    /// `PATH` for test processes: the one of this process, with the folder of [`EngineSpace::folder_first_on_path`]
+    /// in front when a test asked for one.
     pub fn path_var(&self) -> String {
-        std::env::var("PATH").unwrap_or_default()
+        self.with_the_first_folder(std::env::var("PATH").unwrap_or_default())
     }
 
     /// The complete environment for a process under test (a tenawa program, a
@@ -520,6 +558,10 @@ impl EngineSpace {
             ("TENAWA_CONFIG_DIR".to_string(), text(self.config_dir())),
             ("TENAWA_DATA_DIR".to_string(), text(self.data_dir())),
         ]);
+        if self.path_first.is_some() {
+            let before = env.get("PATH").cloned().unwrap_or_default();
+            env.insert("PATH".to_string(), self.with_the_first_folder(before));
+        }
         env
     }
 

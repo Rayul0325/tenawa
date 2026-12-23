@@ -2,6 +2,7 @@
 //! value; [`EngineConfig::from_env`] derives the defaults from an environment
 //! lookup the entry point passes in.
 
+use crate::engine::{ProgramKind, program_kind_by};
 use std::collections::BTreeMap;
 #[cfg(unix)]
 use std::fs;
@@ -9,6 +10,7 @@ use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 pub use tenawa_core::EngineStart;
+use tenawa_core::System;
 
 /// The engine's directory name under the runtime and state folders.
 const ENGINE_DIR: &str = "herdr-core";
@@ -200,15 +202,83 @@ pub fn find_on_path(
     program: &str,
     is_file: impl Fn(&Path) -> bool,
 ) -> Option<PathBuf> {
+    first_on_path(env, &[program.to_string()], is_file)
+}
+
+/// The first of `names` that is a file, folder of the `PATH` by folder: every name is asked for in
+/// one folder before the next folder is looked at, as Windows itself does.
+fn first_on_path(
+    env: &BTreeMap<String, String>,
+    names: &[String],
+    is_file: impl Fn(&Path) -> bool,
+) -> Option<PathBuf> {
     let folders = env.get(path_name(env)?)?;
     path_entries(folders)
         .into_iter()
         .filter(|entry| is_windows_absolute(entry))
-        .map(|entry| {
+        .flat_map(|entry| {
             let divider = if entry.ends_with(['\\', '/']) { "" } else { "\\" };
-            PathBuf::from(format!("{entry}{divider}{program}"))
+            names.iter().map(move |name| PathBuf::from(format!("{entry}{divider}{name}")))
         })
         .find(|candidate| is_file(candidate))
+}
+
+/// A file of a program on Windows, by what runs it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProgramFile {
+    /// `.exe` or `.com`: Windows runs the file itself.
+    Native(PathBuf),
+    /// `.cmd` or `.bat`: the command prompt reads the file and, with it, the arguments.
+    Batch(PathBuf),
+}
+
+/// Why no file of a program was found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoProgram {
+    /// No such file: not in any folder of the `PATH`, or not at the full path named.
+    NotFound,
+    /// Named with a folder, but not by a full path: which folder it is relative to is not decided.
+    NotFullPath,
+}
+
+/// The endings tried for a name that has none of them, in Windows' own order.
+const TRIED_ENDINGS: [&str; 3] = [".exe", ".cmd", ".bat"];
+
+/// Whether `name` ends with `ending`, whatever the case of its letters.
+fn ends_in(name: &str, ending: &str) -> bool {
+    name.len() > ending.len()
+        && name.as_bytes()[name.len() - ending.len()..].eq_ignore_ascii_case(ending.as_bytes())
+}
+
+/// Which file `program` is by the rules of Windows: the file the engine is handed by its full path.
+///
+/// A bare name is looked for in the folders of the `PATH` of `env` ([`find_on_path`]'s rules: the
+/// current folder is never looked at), in each folder as `.exe`, then `.cmd`, then `.bat`. A name
+/// with a folder must be a full path. A name that ends in `.exe`, `.com`, `.cmd` or `.bat` is asked
+/// for as it is; any other gets the three endings, and the file without one of them is never taken
+/// (a package manager puts a shell script of that bare name next to the `.cmd`).
+///
+/// A pure function: whether a file is there is the question `is_file` answers.
+pub fn find_program(
+    env: &BTreeMap<String, String>,
+    program: &str,
+    is_file: impl Fn(&Path) -> bool,
+) -> Result<ProgramFile, NoProgram> {
+    let ready = [".exe", ".com", ".cmd", ".bat"].iter().any(|ending| ends_in(program, ending));
+    let names: Vec<String> = if ready {
+        vec![program.to_string()]
+    } else {
+        TRIED_ENDINGS.iter().map(|ending| format!("{program}{ending}")).collect()
+    };
+    let found = match program_kind_by(System::Windows, program) {
+        ProgramKind::WithFolder if !is_windows_absolute(program) => return Err(NoProgram::NotFullPath),
+        ProgramKind::WithFolder => names.iter().map(PathBuf::from).find(|path| is_file(path)),
+        _ => first_on_path(env, &names, is_file),
+    };
+    let path = found.ok_or(NoProgram::NotFound)?;
+    let name = path.to_string_lossy();
+    let batch = ends_in(&name, ".cmd") || ends_in(&name, ".bat");
+    Ok(if batch { ProgramFile::Batch(path) } else { ProgramFile::Native(path) })
 }
 
 /// The entries of a `PATH` value, split as Windows does: at each `;` outside a quoted stretch. The quotes
@@ -353,6 +423,31 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The file of `program` on a computer whose search path is `search` and whose files are `files`.
+    fn found(search: &str, files: &[&str], program: &str) -> Result<ProgramFile, NoProgram> {
+        let env = BTreeMap::from([("Path".to_string(), search.to_string())]);
+        find_program(&env, program, |path| files.iter().any(|file| path.to_str() == Some(file)))
+    }
+
+    #[test]
+    fn an_earlier_folder_of_the_path_wins_over_a_later_one_whatever_the_ending() {
+        let files = [r"C:\a\x.bat", r"C:\b\x.exe", r"C:\b\x.cmd"];
+        let first = ProgramFile::Batch(PathBuf::from(r"C:\a\x.bat"));
+        assert_eq!(found(r"C:\a;C:\b", &files, "x"), Ok(first));
+    }
+
+    #[test]
+    fn in_one_folder_an_exe_is_taken_before_a_cmd_and_a_cmd_before_a_bat() {
+        let files = [r"C:\a\x.bat", r"C:\a\x.cmd", r"C:\a\x.exe"];
+        let native = ProgramFile::Native(PathBuf::from(r"C:\a\x.exe"));
+        assert_eq!(found(r"C:\a", &files, "x"), Ok(native));
+        let command = ProgramFile::Batch(PathBuf::from(r"C:\a\x.cmd"));
+        assert_eq!(found(r"C:\a", &files[..2], "x"), Ok(command));
+        let batch = ProgramFile::Batch(PathBuf::from(r"C:\a\x.bat"));
+        assert_eq!(found(r"C:\a", &files[..1], "x"), Ok(batch));
+        assert_eq!(found(r"C:\a", &[], "x"), Err(NoProgram::NotFound));
+    }
     use std::collections::HashMap;
 
     fn lookup(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {

@@ -23,11 +23,14 @@
 //!   element of an argument vector as a template name when it has a template
 //!   of that name, and would then run the template's command and type the
 //!   prompt in as a message. A template cannot be named with a `/`, so a
-//!   program named without a folder (`claude`, `codex`) is started as
-//!   `/usr/bin/env <program> <arguments>`: the launcher runs the program it
+//!   program named without a folder (`claude`, `codex`) is started on macOS
+//!   and Linux as `/usr/bin/env <program> <arguments>`: the launcher runs the program it
 //!   finds on the search path with the arguments unchanged, no shell is
 //!   involved, and once it runs the program itself is what the engine sees
 //!   in the foreground. A program named with a folder is started as it is.
+//!   On Windows there is no launcher: tenawa finds the file in the service's
+//!   search path and hands the engine its full path, and a `.cmd` or `.bat`
+//!   file is never given the caller's words ([`Programs`], decision 0117).
 //!   (`open_terminal` starts no program by name: it opens the engine's own
 //!   shell and types the command into it.)
 //! - **Nothing is guessed.** Without a `bypass` in the call the start mode
@@ -86,33 +89,47 @@ mod folders;
 mod new_branch;
 mod new_project;
 mod open_terminal;
+mod programs;
 mod session;
 mod start_session;
 pub mod words;
 
 use crate::SharedTool;
 use folders::Home;
+pub use programs::Programs;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 /// The tools of this module, not knowing the home folder of this computer
 /// (see the module documentation).
 pub fn tools() -> Vec<SharedTool> {
-    built(&Home::unknown())
+    built(&Home::unknown(), &Programs::unix())
 }
 
 /// The tools of this module for a computer whose home folder is `home`
 /// (what `~/…` in a folder input stands for).
 pub fn tools_with_home(home: impl Into<PathBuf>) -> Vec<SharedTool> {
-    built(&Home::known(home.into()))
+    built(&Home::known(home.into()), &Programs::unix())
 }
 
-fn built(home: &Home) -> Vec<SharedTool> {
+/// The tools of this module for a computer that starts programs as `programs`
+/// says, with its home folder when it is known.
+pub fn tools_for(programs: &Programs, home: Option<PathBuf>) -> Vec<SharedTool> {
+    let home = home.map_or_else(Home::unknown, Home::known);
+    built(&home, programs)
+}
+
+fn built(home: &Home, programs: &Programs) -> Vec<SharedTool> {
+    let home = home.clone().by(programs.system());
     vec![
-        Arc::new(start_session::StartSession { home: home.clone() }),
+        Arc::new(start_session::StartSession { home: home.clone(), programs: programs.clone() }),
         Arc::new(open_terminal::OpenTerminal { home: home.clone() }),
-        Arc::new(new_project::NewProject { home: home.clone() }),
-        Arc::new(new_branch::NewBranch { home: home.clone(), one_at_a_time: tokio::sync::Mutex::new(()) }),
+        Arc::new(new_project::NewProject { home: home.clone(), programs: programs.clone() }),
+        Arc::new(new_branch::NewBranch {
+            home,
+            programs: programs.clone(),
+            one_at_a_time: tokio::sync::Mutex::new(()),
+        }),
         Arc::new(engine_call::EngineCall),
     ]
 }

@@ -6,7 +6,9 @@ mod common;
 mod search_support;
 
 use common::{HOST, START, cli, viewer};
-use search_support::{Answer, Desk, Server, closed_port, codex_limits, codex_meta, unavailable, write_log};
+use search_support::{
+    Answer, Desk, Server, closed_port, codex_limits, codex_meta, in_json, unavailable, write_log,
+};
 use serde_json::{Value, json};
 use std::sync::Arc;
 use std::time::Duration;
@@ -176,7 +178,7 @@ async fn without_an_address_each_agent_with_a_method_is_read_directly_or_is_unkn
     // No address is contacted for a direct reading, and no path is in the answer.
     assert!(desk.fetch.asked().is_empty());
     let shown = result.to_string();
-    for part in [desk.home.to_string_lossy().as_ref(), ".codex", "sessions", "mini-logs", "rollout"] {
+    for part in [in_json(&desk.home).as_str(), ".codex", "sessions", "mini-logs", "rollout"] {
         assert!(!shown.contains(part), "{part} in {shown}");
     }
 

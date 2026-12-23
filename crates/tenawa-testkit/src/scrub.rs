@@ -14,9 +14,16 @@
 //! - the longest text is looked for first, in one pass over the text: a folder is hidden as the folder it is, not as
 //!   the folder it is in, and the word that stands in the place of a hidden text is never looked into again.
 //!
-//! Pure text: tested on every system (the Windows tests that use it run on the GitHub runner only).
+//! For a test whose failure may say anything (a diagnosis, the text of an `unwrap`, the two values of an `assert_eq!`)
+//! there is [`Hide::for_a_public_log`], which also hides two shapes that no list of values holds (a short name such as
+//! `RUNNER~1`, and the engine's pipe name, whose user part is the account's name with letters left out), and
+//! [`hide_panics_from_the_public_log`], which puts every panic text of the test program through it.
+//!
+//! Pure text but for that last one: tested on every system (the Windows tests that use it run on the GitHub runner
+//! only).
 
 use std::path::Path;
+use std::sync::Once;
 
 /// What stands in the place of the value that names a pipe.
 const VALUE_WORD: &str = "<value>";
@@ -29,6 +36,8 @@ const SHORTEST_NAME: usize = 3;
 #[derive(Debug, Clone, Default)]
 pub struct Hide {
     items: Vec<(String, &'static str)>,
+    /// Whether short names and the engine's pipe names are hidden too ([`Hide::for_a_public_log`]).
+    shapes: bool,
 }
 
 impl Hide {
@@ -36,6 +45,46 @@ impl Hide {
     #[must_use]
     pub fn new() -> Hide {
         Hide::default()
+    }
+
+    /// What a public log must not hold, from values that are handed in: every folder in every way it is written
+    /// ([`Hide::path`], and with its backslashes doubled twice), every name, and the two shapes of the module.
+    #[must_use]
+    pub fn for_a_public_log(folders: &[(&Path, &'static str)], names: &[&str]) -> Hide {
+        let mut hide = Hide::new();
+        for (folder, word) in folders {
+            hide = hide.path(folder, word);
+            hide.push(folder.display().to_string().replace('\\', r"\\\\"), word);
+        }
+        for name in names {
+            hide = hide.name(name, "<name>");
+        }
+        hide.shapes = true;
+        hide
+    }
+
+    /// [`Hide::for_a_public_log`] of this process's own environment: the temporary folders, the profile, the checkout
+    /// of the job, the computer and the account.
+    #[must_use]
+    pub fn for_a_public_log_of_this_process() -> Hide {
+        let value = |name: &str| std::env::var(name).ok().filter(|value| !value.is_empty());
+        let folders: Vec<(std::path::PathBuf, &'static str)> = [
+            ("TENAWA_TEST_TMP", "<temp>"),
+            ("RUNNER_TEMP", "<temp>"),
+            ("TEMP", "<temp>"),
+            ("TMP", "<temp>"),
+            ("USERPROFILE", "<profile>"),
+            ("GITHUB_WORKSPACE", "<workspace>"),
+        ]
+        .into_iter()
+        .filter_map(|(name, word)| Some((value(name)?.into(), word)))
+        .collect();
+        let folders: Vec<(&Path, &'static str)> =
+            folders.iter().map(|(folder, word)| (folder.as_path(), *word)).collect();
+        let names: Vec<String> =
+            ["COMPUTERNAME", "USERNAME", "USERDOMAIN"].into_iter().filter_map(value).collect();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        Hide::for_a_public_log(&folders, &names)
     }
 
     /// A folder or file, in every way it is written (see the module).
@@ -108,8 +157,82 @@ impl Hide {
                 at += next;
             }
         }
-        out
+        if self.shapes { hide_short_names(&hide_engine_pipes(&out)) } else { out }
     }
+}
+
+/// `text` with every engine pipe name (`herdr-core-<user>-<session>.sock`, a holder's too) replaced by one word.
+fn hide_engine_pipes(text: &str) -> String {
+    const START: &str = "herdr-core-";
+    const END: &str = ".sock";
+    let lower = text.to_ascii_lowercase();
+    let mut out = String::with_capacity(text.len());
+    let mut at = 0;
+    while let Some(found) = lower[at..].find(START) {
+        let start = at + found;
+        let name = lower[start..]
+            .find(END)
+            .map(|end| start + end + END.len())
+            .filter(|end| !lower[start..*end].contains(['"', '\n', '\\', '/']));
+        out.push_str(&text[at..start]);
+        if let Some(end) = name {
+            out.push_str("<engine-pipe>");
+            at = end;
+        } else {
+            out.push_str(&text[start..start + START.len()]);
+            at = start + START.len();
+        }
+    }
+    out.push_str(&text[at..]);
+    out
+}
+
+/// `text` with every short (8.3) name (at most six characters, `~` and a number) replaced by one word: which long
+/// name it stands for, the account's for one, cannot be known from a list of values.
+fn hide_short_names(text: &str) -> String {
+    let short = |word: &str| {
+        word.split_once('~').is_some_and(|(stem, number)| {
+            (1..=6).contains(&stem.chars().count())
+                && !number.is_empty()
+                && number.bytes().all(|byte| byte.is_ascii_digit())
+        })
+    };
+    let ends = |c: char| c.is_whitespace() || "\\/\"'.,:;=()[]{}|<>".contains(c);
+    text.split_inclusive(ends)
+        .map(|piece| {
+            let word = piece.trim_end_matches(ends);
+            if short(word) { format!("<short>{}", &piece[word.len()..]) } else { piece.to_string() }
+        })
+        .collect()
+}
+
+/// What a panic says in the public log: where and what, hidden first and cut (from its start) after.
+#[must_use]
+pub fn panic_text(hide: &Hide, location: &str, message: &str) -> String {
+    format!("panicked at {}: {}", hide.text(location), tail(&hide.text(message), 6000))
+}
+
+/// From here on, every panic of this program is said through [`Hide::for_a_public_log_of_this_process`]: the text of
+/// an `assert!`, an `unwrap` or a `panic!` as much as one that a test wrote itself. A test whose failure may reach a
+/// public log calls this before anything else.
+pub fn hide_panics_from_the_public_log() {
+    static PUT: Once = Once::new();
+    PUT.call_once(|| {
+        std::panic::set_hook(Box::new(|panic| {
+            let message = panic
+                .payload()
+                .downcast_ref::<&str>()
+                .copied()
+                .or_else(|| panic.payload().downcast_ref::<String>().map(String::as_str))
+                .unwrap_or("(a panic without a text)");
+            let location = panic.location().map(ToString::to_string).unwrap_or_default();
+            // (`eprintln!`, so that the test harness keeps it with the output of the test that panicked.)
+            #[allow(clippy::print_stderr)]
+            {
+                eprintln!("{}", panic_text(&Hide::for_a_public_log_of_this_process(), &location, message));
+            }
+        }));
+    });
 }
 
 /// `text` with every value that names a pipe (`tnw_pipe_` and its digits) replaced by one word.

@@ -1,6 +1,6 @@
 #![cfg(windows)]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::print_stderr, clippy::print_stdout)]
-//! `tenawa serve` and the reading tools on Windows (decisions 0102 and 0103), through the real programs: the built
+//! `tenawa serve` and the tools of the Windows table (decisions 0102, 0103, 0116 and 0117), through the real programs: the built
 //! `tenawa.exe` is started by the rig of the test kit at the ORDINARY (medium) integrity level, as a long-lived child
 //! held in a job (a test that dies leaves nothing), and the command line talks to it with the same program, also at
 //! the ordinary level. The test process itself is elevated on the GitHub runner (a high integrity level); the engine
@@ -47,7 +47,14 @@
 //! |---|---|
 //! | `serve_at_medium_answers_status_over_its_pipe` | `SERVE-STATUS=` |
 //! | `overview_and_look_answer_over_the_cli_at_medium` | `OVERVIEW-LOOK=` |
-//! | `a_changing_tool_through_the_service_is_refused_with_unsupported_and_the_screen_does_not_change` | `CHANGING-TOOLS=` |
+//! | `a_tool_that_windows_does_not_offer_is_refused_and_the_screen_does_not_change` | `CHANGING-TOOLS=` |
+//! | `what_is_said_into_a_command_prompt_is_run_and_look_shows_it` | `SAY-CMD=` |
+//! | `what_is_said_into_powershell_is_run_and_the_history_file_is_asked_about` | `SAY-POWERSHELL=` (with `WINFACT-PS-HISTORY=`: `written`, `not-written`, or `not-asked` outside a runner of GitHub) |
+//! | `keys_that_are_pressed_type_a_line_that_the_session_runs` | `PRESS-KEYS=` |
+//! | `stop_turn_stops_a_running_program_of_a_session` | `STOP-TURN=` |
+//! | `end_session_leaves_no_process_of_the_session` | `END-SESSION=` |
+//! | `keep_alive_answers_for_a_session_on_windows` | `KEEP-ALIVE=` |
+//! | `say_to_a_hidden_session_answers_an_inside_caller_as_everywhere` | `SAY-HIDDEN=` |
 //! | `hide_marks_the_session_and_the_command_line_shows_it_as_hidden` | `HIDE=` |
 //! | `a_cli_at_high_talks_to_the_service_at_medium` | `CLI-AT-HIGH=` (`talks`, or `unknown` when this process is not at the high level) |
 //! | `the_service_pipe_is_protected_to_system_and_the_account_on_every_instance` | `SERVICE-PIPE=` |
@@ -62,9 +69,19 @@
 //! | `serve_says_once_that_the_engine_program_is_not_on_the_path` | `ENGINE-NO-PROGRAM=` (the job holds the service and console hosts only) |
 //! | `nothing_listens_on_tcp_or_udp_while_serve_runs` | `NO-LISTENER=` |
 //! | `the_serve_command_refuses_in_an_elevated_window_and_makes_nothing` | `SERVE-AT-HIGH=` (`refused` or `unknown <reason>`) |
-//! | `stdio_mcp_lists_only_the_reading_tools_and_look_answers` | `STDIO-MCP=` |
+//! | `stdio_mcp_lists_only_the_tools_of_the_table_and_look_answers` | `STDIO-MCP=` |
 //! | `doctor_at_medium_names_an_engine_started_as_administrator` | `DOCTOR-AT-MEDIUM=` (`named`, or `unknown <reason>` when this process is not at the high level) |
 //! | `the_store_that_the_elevated_test_made_opens_in_the_command_line_at_medium` | `STORE-AT-MEDIUM=` |
+//! | `a_batch_file_agent_gets_no_prompt_at_its_start_and_a_prompt_said_later_is_no_command` | `BATCH-PROMPT=` |
+//! | `a_batch_file_does_not_run_the_program_of_that_name_in_the_session_folder` | `BATCH-FOLDER=` |
+//! | `a_batch_file_that_ends_at_once_is_a_failed_start_and_leaves_no_session` | `BATCH-ENDED=` |
+//! | `new_project_starts_an_agent_by_its_full_path_and_no_name_leaves_the_root` | `NEW-PROJECT=` |
+//! | `the_row_of_an_agent_that_a_batch_file_starts_with_a_script_names_the_agent` | `SCRIPT-ROW=` |
+//! | `open_terminal_opens_the_shell_of_the_engine_and_types_the_command` | `OPEN-TERMINAL=` (the command is typed only on a runner of GitHub: a shell keeps the lines that are typed) |
+//! | `the_home_folder_is_the_profile_folder_and_conversations_under_it_are_found` | `HOME-FOLDER=` |
+//! | `new_branch_makes_a_work_folder_with_git_and_starts_an_agent_in_it` | `NEW-BRANCH=` |
+//! | `a_program_gets_no_prompt_at_its_start_and_the_prompt_said_later_is_typed_text` | `EXE-PROMPT=` |
+//! | `args_with_a_character_of_the_command_prompt_are_refused_for_a_program_and_others_arrive_exact` | `EXE-ARGS=` |
 //! | `the_value_that_the_service_made_at_medium_is_read_by_the_elevated_test` | `VALUE-AT-HIGH=` |
 //! | `a_setting_that_the_elevated_test_wrote_is_read_by_the_command_line_at_medium` | `SETTINGS-AT-MEDIUM=` |
 //!
@@ -101,11 +118,11 @@ use std::time::{Duration, Instant, SystemTime};
 use tenawa_core::descriptor::{Descriptor, Who, read_descriptor, sid_to_string};
 use tenawa_core::names::Dirs;
 use tenawa_core::service_pipe::{Verdict, judge_service_pipe, service_pipe_name};
-use tenawa_engine::{EngineExt, EngineStart, RunRequest, SocketEngine};
+use tenawa_engine::{Engine, EngineExt, EngineStart, RunRequest, SocketEngine};
 use tenawa_store::{Language, Mark, SETTINGS_FILE, ServicePipeError, Store, read_service_pipe};
 use tenawa_testkit::EngineSpace;
 use tenawa_testkit::guard::{find_helper_above, is_engine_pipe_of};
-use tenawa_testkit::rig::lowered::{self, HeldChild, Spec};
+use tenawa_testkit::rig::lowered::{self, HeldChild, Spec, Watched};
 use tenawa_testkit::rig::{self, Report};
 use tenawa_testkit::scrub::{Hide, one_line, tail};
 use tenawa_testkit::serve_judge::{
@@ -311,6 +328,9 @@ enum EngineAt {
     Ordinary,
     /// The level of this test process (the high level on the runner).
     ThisProcess,
+    /// The ordinary level, with a folder of the space first on the `PATH` of the engine and of the service, for
+    /// the stand-ins of the tests that start sessions.
+    OrdinaryWithStandIns,
 }
 
 /// One test: the space (and its engine, when the test needs one), the folders of tenawa inside it, and the service
@@ -324,6 +344,8 @@ struct Scene {
     line: &'static str,
     /// Whether the test has an engine in its space (the diagnosis of the space is said only then).
     engine: bool,
+    /// The folder of the space that is first on the `PATH`, for a scene that was made with it.
+    stand_ins: Option<PathBuf>,
 }
 
 impl Scene {
@@ -340,16 +362,23 @@ impl Scene {
     }
 
     fn start(word: &'static str, engine_at: Option<EngineAt>) -> Scene {
-        let space = match EngineSpace::new() {
+        let mut space = match EngineSpace::new() {
             Ok(space) => space,
             Err(error) => {
                 panic!("{word}=the-space-cannot-be-made {}", one_line(&scrub_blind(&error.to_string()), 400))
             }
         };
         let dirs = Dirs { config: space.config_dir(), data: space.data_dir() };
-        let mut scene = Scene { served: None, space, dirs, line: word, engine: engine_at.is_some() };
+        // Before the engine starts: its `PATH` is fixed then.
+        let stand_ins = matches!(engine_at, Some(EngineAt::OrdinaryWithStandIns)).then(|| {
+            space.folder_first_on_path().unwrap_or_else(|error| {
+                panic!("{word}=no-folder-on-the-path {}", one_line(&scrub_blind(&error.to_string()), 400))
+            })
+        });
+        let mut scene =
+            Scene { served: None, space, dirs, line: word, engine: engine_at.is_some(), stand_ins };
         match engine_at {
-            Some(EngineAt::Ordinary) => {
+            Some(EngineAt::Ordinary | EngineAt::OrdinaryWithStandIns) => {
                 if let Err(error) = scene.space.start_engine_lowered() {
                     let said = format!("{error}\n{}", scene.space.diagnosis());
                     scene.stop("the-engine-did-not-come-up-at-the-ordinary-level", &said);
@@ -570,11 +599,22 @@ impl Scene {
 
     /// A session that prints `42` and stays, made in the engine of the space by this (elevated) process.
     fn open_session(&self) -> String {
+        self.open_session_of(&SESSION)
+    }
+
+    /// The engine of the space, as this (elevated) process asks it.
+    fn engine_of_the_space(&self) -> (tokio::runtime::Runtime, SocketEngine) {
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let engine = SocketEngine::new(self.space.socket_path())
             .with_connect_timeout(Duration::from_secs(10))
             .with_call_timeout(Duration::from_secs(10));
-        let mut request = RunRequest::new(SESSION);
+        (runtime, engine)
+    }
+
+    /// A session that runs `argv`, made in the engine of the space by this (elevated) process.
+    fn open_session_of(&self, argv: &[&str]) -> String {
+        let (runtime, engine) = self.engine_of_the_space();
+        let mut request = RunRequest::new(argv.iter().copied());
         request.no_parent = true;
         request.name = Some("calc".to_string());
         let started = runtime.block_on(engine.run(&request)).unwrap_or_else(|error| {
@@ -596,6 +636,48 @@ impl Scene {
         });
         found.unwrap_or_else(|| {
             panic!("{}", self.gave_up_line("the-screen-never-showed-42", SCREEN_LIMIT, tries, &last))
+        })
+    }
+
+    /// `tenawa look` of a session until its screen holds `mark` at least `times` times: that screen.
+    fn screen_with(&self, id: &str, mark: &str, times: usize) -> String {
+        let mut tries = 0;
+        let mut last = "no try was made".to_string();
+        let found = wait_until(SCREEN_LIMIT, || {
+            tries += 1;
+            let (code, answer) = self.tool(&["look", "--id", id]);
+            last = describe(code, &answer);
+            answer["screen"]
+                .as_str()
+                .filter(|screen| code == 0 && screen.matches(mark).count() >= times)
+                .map(str::to_string)
+        });
+        found.unwrap_or_else(|| {
+            panic!(
+                "{}",
+                self.gave_up_line("the-screen-never-showed-what-was-waited-for", SCREEN_LIMIT, tries, &last)
+            )
+        })
+    }
+
+    /// The process that the engine names as the program in front of a session, once it is `program` (a file of the
+    /// system folder), held open: its image and the moment it was made are checked, so that no other process is
+    /// watched under its number.
+    fn program_in_front(&self, id: &str, program: &str, begun: SystemTime) -> Watched {
+        let (runtime, engine) = self.engine_of_the_space();
+        let mut tries = 0;
+        let mut last = "no try was made".to_string();
+        let found = wait_until(SCREEN_LIMIT, || {
+            tries += 1;
+            let asked = runtime.block_on(engine.get(id));
+            let front = asked.as_ref().ok().and_then(|terminal| terminal.foreground.clone());
+            let name = front.as_ref().map(|front| front.name.clone());
+            last = name.unwrap_or_default();
+            let front = front.filter(|front| front.name.eq_ignore_ascii_case(program))?;
+            watch(u32::try_from(front.pid?).ok()?, program, begun)
+        });
+        found.unwrap_or_else(|| {
+            panic!("{}", self.gave_up_line("the-program-never-came-to-the-front", SCREEN_LIMIT, tries, &last))
         })
     }
 
@@ -681,6 +763,37 @@ impl Scene {
         files.sort();
         files
     }
+}
+
+/// A program of the system folder, by its file name.
+fn system_program(name: &str) -> PathBuf {
+    let root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
+    Path::new(&root).join("System32").join(name)
+}
+
+/// A process held open by its number, when its image is the program `name` of the system folder and it was made no
+/// earlier than `begun`. (The image is named the long way on some systems: both ways are tried.)
+fn watch(pid: u32, name: &str, begun: SystemTime) -> Option<Watched> {
+    let program = system_program(name);
+    let floor = rig::creation_floor(begun);
+    Watched::open(pid, &program, floor).ok().or_else(|| {
+        let long = std::fs::canonicalize(&program).ok()?.display().to_string();
+        let long = long.strip_prefix(r"\\?\").unwrap_or(&long);
+        Watched::open(pid, Path::new(long), floor).ok()
+    })
+}
+
+/// Where PSReadLine keeps the lines a person typed, under an `APPDATA` folder.
+const PS_HISTORY: [&str; 4] = ["Microsoft", "Windows", "PowerShell", "PSReadLine"];
+
+/// Whether a history file of PowerShell under `app_data` holds `line` as one of its lines. Nothing of the file goes
+/// anywhere: the answer is yes or no.
+fn history_holds(app_data: &str, line: &str) -> bool {
+    let mut path = PathBuf::from(app_data);
+    path.extend(PS_HISTORY);
+    path.push("ConsoleHost_history.txt");
+    std::fs::read(path)
+        .is_ok_and(|bytes| String::from_utf8_lossy(&bytes).lines().any(|held| held.trim() == line))
 }
 
 // ---- a process at the high level: this test process is the elevated one on the runner
@@ -895,47 +1008,185 @@ fn overview_and_look_answer_over_the_cli_at_medium() {
 }
 
 #[test]
-fn a_changing_tool_through_the_service_is_refused_with_unsupported_and_the_screen_does_not_change() {
+fn a_tool_that_windows_does_not_offer_is_refused_and_the_screen_does_not_change() {
     let mut scene = Scene::new("CHANGING-TOOLS", true);
     let id = scene.open_session();
     scene.serve(false);
     let before = scene.settled_screen(&id);
-    // An interactive shell is in the session: text that reached it would be echoed on its screen.
-    let (say_code, said) = scene.tool(&["say", "--id", &id, "--text", "echo TNW-WAS-SENT"]);
-    // `press` needs the token of the screen that was seen, and the input is checked before the gate of Windows
-    // answers: the token comes from a `look`, as a person would take it, so that the answer is the gate's.
-    let (look_code, looked) = scene.tool(&["look", "--id", &id]);
-    let token = match looked["screen_token"].as_str() {
-        Some(token) if look_code == 0 => token.to_string(),
-        _ => scene.stop("the-look-gave-no-screen-token", &scene.show(&looked)),
-    };
-    let (press_code, pressed) =
-        scene.tool(&["press", "--id", &id, "--keys", "enter", "--screen_token", &token]);
+    // Two tools that are not in the table: one would change a mark of alerts, one would call a function of the engine.
+    let (mute_code, muted) = scene.tool(&["mute", "--id", &id, "--on=true"]);
+    let (call_code, called) = scene.tool(&["engine_call", "--function", "terminal.send"]);
     assert!(
-        (say_code, said["error"].as_str()) == (1, Some("unsupported")),
+        (mute_code, muted["error"].as_str()) == (1, Some("unsupported")),
         "CHANGING-TOOLS={}",
-        scene.show(&said)
+        scene.show(&muted)
     );
     assert!(
-        (press_code, pressed["error"].as_str()) == (1, Some("unsupported")),
+        (call_code, called["error"].as_str()) == (1, Some("unsupported")),
         "CHANGING-TOOLS={}",
-        scene.show(&pressed)
+        scene.show(&called)
     );
-    // Time for anything that was sent to show.
+    // Time for anything that was done to show.
     std::thread::sleep(Duration::from_secs(2));
     let after = scene.settled_screen(&id);
-    assert!(
-        !after.contains("TNW-WAS-SENT"),
-        "CHANGING-TOOLS=the text reached the session: [{}]",
-        scene.cut(&after, 500)
-    );
     assert!(
         before == after,
         "CHANGING-TOOLS=the screen changed: before=[{}] after=[{}]",
         scene.cut(&before, 400),
         scene.cut(&after, 400)
     );
-    println!("CHANGING-TOOLS=unsupported say press screen-unchanged");
+    let (code, overview) = scene.tool(&["overview", "--scope", "all"]);
+    assert!(
+        code == 0 && overview["sessions"].as_array().is_some_and(|rows| rows.len() == 1),
+        "CHANGING-TOOLS=there is not exactly one session: {}",
+        scene.show(&overview)
+    );
+    println!("CHANGING-TOOLS=unsupported mute engine_call screen-unchanged");
+}
+
+#[test]
+fn what_is_said_into_a_command_prompt_is_run_and_look_shows_it() {
+    let mut scene = Scene::new("SAY-CMD", true);
+    let id = scene.open_session();
+    scene.serve(false);
+    scene.look_at_42(&id);
+    // The number is what the command prompt computes: the text that is typed does not hold it.
+    let (code, said) = scene.tool(&["say", "--id", &id, "--text", "set /a 1234*5678"]);
+    assert!(code == 0 && said["ok"] == json!(true), "SAY-CMD={}", scene.show(&said));
+    scene.screen_with(&id, "7006652", 1);
+    println!("SAY-CMD=said look-shows-the-result");
+}
+
+#[test]
+fn what_is_said_into_powershell_is_run_and_the_history_file_is_asked_about() {
+    let mut scene = Scene::new("SAY-POWERSHELL", true);
+    // The history of the lines that are typed is a file of the account. On a runner of GitHub, which is thrown away,
+    // it is asked whether the line got there; anywhere else PowerShell is told to save nothing, and nothing is read.
+    let runner = std::env::var("GITHUB_ACTIONS").is_ok_and(|value| value == "true");
+    let mut argv = vec!["powershell.exe", "-NoLogo", "-NoProfile"];
+    if !runner {
+        argv.extend(["-NoExit", "-Command", "Set-PSReadLineOption -HistorySaveStyle SaveNothing"]);
+    }
+    let id = scene.open_session_of(&argv);
+    scene.serve(false);
+    scene.screen_with(&id, "PS ", 1);
+    let line = "1234*5678";
+    let (code, said) = scene.tool(&["say", "--id", &id, "--text", line]);
+    assert!(code == 0 && said["ok"] == json!(true), "SAY-POWERSHELL={}", scene.show(&said));
+    scene.screen_with(&id, "7006652", 1);
+    let history = if runner {
+        // Written after the line was taken: give it a moment. The environment of the space gives the engine an
+        // `APPDATA` of its own; PowerShell may go by the account's all the same.
+        std::thread::sleep(Duration::from_secs(3));
+        let account = std::env::var("APPDATA").unwrap_or_default();
+        let space = scene.space.env().get("APPDATA").cloned().unwrap_or_default();
+        if history_holds(&account, line) || history_holds(&space, line) { "written" } else { "not-written" }
+    } else {
+        "not-asked"
+    };
+    scene.say(&format!("SAY-POWERSHELL=said look-shows-the-result WINFACT-PS-HISTORY={history}"));
+}
+
+#[test]
+fn keys_that_are_pressed_type_a_line_that_the_session_runs() {
+    let mut scene = Scene::new("PRESS-KEYS", true);
+    let id = scene.open_session();
+    scene.serve(false);
+    scene.settled_screen(&id);
+    let (look_code, looked) = scene.tool(&["look", "--id", &id]);
+    let token = match looked["screen_token"].as_str() {
+        Some(token) if look_code == 0 => token.to_string(),
+        _ => scene.stop("the-look-gave-no-screen-token", &scene.show(&looked)),
+    };
+    let mut words = vec!["press", "--id", &id, "--screen_token", &token];
+    for key in ["e", "c", "h", "o", "space", "7", "7", "7", "enter"] {
+        words.extend(["--keys", key]);
+    }
+    let (code, pressed) = scene.tool(&words);
+    assert!(code == 0 && pressed["ok"] == json!(true), "PRESS-KEYS={}", scene.show(&pressed));
+    // Once in the line that was typed and once in what the command printed.
+    scene.screen_with(&id, "777", 2);
+    println!("PRESS-KEYS=pressed line-typed-and-run");
+}
+
+#[test]
+fn stop_turn_stops_a_running_program_of_a_session() {
+    let mut scene = Scene::new("STOP-TURN", true);
+    let begun = SystemTime::now();
+    let id = scene.open_session_of(&["cmd.exe", "/d", "/k", "ping -n 60 127.0.0.1"]);
+    scene.serve(false);
+    let ping = scene.program_in_front(&id, "PING.EXE", begun);
+    assert!(!ping.has_ended(Duration::ZERO), "STOP-TURN=the program ended before it was stopped");
+    let (code, stopped) = scene.tool(&["stop_turn", "--id", &id]);
+    assert!(code == 0 && stopped["ok"] == json!(true), "STOP-TURN={}", scene.show(&stopped));
+    // Well before the sixty echoes are through.
+    assert!(
+        ping.has_ended(Duration::from_secs(10)),
+        "STOP-TURN=the program still runs: {}",
+        scene.show(&stopped)
+    );
+    println!("STOP-TURN=stopped the-program-ended");
+}
+
+#[test]
+fn end_session_leaves_no_process_of_the_session() {
+    let mut scene = Scene::new("END-SESSION", true);
+    let begun = SystemTime::now();
+    let id = scene.open_session_of(&["cmd.exe", "/d", "/k", "ping -n 60 127.0.0.1"]);
+    scene.serve(false);
+    let ping = scene.program_in_front(&id, "PING.EXE", begun);
+    let (runtime, engine) = scene.engine_of_the_space();
+    let terminal = scene.must("the-session-cannot-be-asked-for", runtime.block_on(engine.get(&id)));
+    let prompt = match terminal.pid.and_then(|pid| u32::try_from(pid).ok()) {
+        Some(pid) => watch(pid, "cmd.exe", begun),
+        None => None,
+    };
+    let Some(prompt) = prompt else {
+        scene.stop("the-command-prompt-of-the-session-cannot-be-watched", "");
+    };
+    assert!(
+        !ping.has_ended(Duration::ZERO) && !prompt.has_ended(Duration::ZERO),
+        "END-SESSION=a process ended before the session was"
+    );
+    let (code, ended) = scene.tool(&["end_session", "--id", &id]);
+    assert!(code == 0 && ended["ok"] == json!(true), "END-SESSION={}", scene.show(&ended));
+    let left = [&ping, &prompt].iter().filter(|held| !held.has_ended(Duration::from_secs(10))).count();
+    assert!(left == 0, "END-SESSION=a process of the session is left");
+    let row = scene.row_of(&id);
+    assert!(row.is_none(), "END-SESSION=the session is still in the overview");
+    println!("END-SESSION=ended processes-left=0 gone-from-the-overview");
+}
+
+#[test]
+fn keep_alive_answers_for_a_session_on_windows() {
+    let mut scene = Scene::new("KEEP-ALIVE", true);
+    let id = scene.open_session();
+    scene.serve(false);
+    scene.look_at_42(&id);
+    let (on_code, on) = scene.tool(&["keep_alive", "--id", &id, "--on=true"]);
+    assert!(on_code == 0 && on["kept"] == json!(true), "KEEP-ALIVE={}", scene.show(&on));
+    let (off_code, off) = scene.tool(&["keep_alive", "--id", &id, "--on=false"]);
+    assert!(off_code == 0 && off["kept"] == json!(false), "KEEP-ALIVE={}", scene.show(&off));
+    println!("KEEP-ALIVE=kept-true then-false");
+}
+
+#[test]
+fn say_to_a_hidden_session_answers_an_inside_caller_as_everywhere() {
+    // The command line asks as an inside caller, which may type into a hidden session; the outside callers, for whom
+    // it is not there, have no way in on Windows (and the rule for them is tested with the tools, on Windows too).
+    let mut scene = Scene::new("SAY-HIDDEN", true);
+    speak_english(&scene);
+    let id = scene.open_session();
+    scene.serve(false);
+    scene.look_at_42(&id);
+    let hidden = scene.cli(&["hide", &id]);
+    assert!(hidden.exit_code == 0, "SAY-HIDDEN={}", scene.said(&hidden));
+    let (code, said) = scene.tool(&["say", "--id", &id, "--text", "set /a 1234*5678"]);
+    assert!(code == 0 && said["ok"] == json!(true), "SAY-HIDDEN={}", scene.show(&said));
+    scene.screen_with(&id, "7006652", 1);
+    let row = scene.row_of(&id).expect("SAY-HIDDEN=an inside caller still sees the hidden session");
+    assert!(row["hidden"] == json!(true), "SAY-HIDDEN={}", scene.show(&row));
+    println!("SAY-HIDDEN=said-as-inside-caller still-hidden");
 }
 
 #[test]
@@ -1871,7 +2122,7 @@ impl McpAtMedium {
 }
 
 #[test]
-fn stdio_mcp_lists_only_the_reading_tools_and_look_answers() {
+fn stdio_mcp_lists_only_the_tools_of_the_table_and_look_answers() {
     let mut scene = Scene::new("STDIO-MCP", true);
     scene.serve(false);
     let id = scene.open_session();
@@ -1895,11 +2146,7 @@ fn stdio_mcp_lists_only_the_reading_tools_and_look_answers() {
         None => scene.stop("tools-list-gave-no-list", &scene.show(&listed)),
     };
     let looked = mcp.ask(&scene, "tools/call", json!({"name": "look", "arguments": {"id": id}}));
-    let changed = mcp.ask(
-        &scene,
-        "tools/call",
-        json!({"name": "say", "arguments": {"id": id, "text": "echo changed"}}),
-    );
+    let changed = mcp.ask(&scene, "tools/call", json!({"name": "mute", "arguments": {"id": id, "on": true}}));
     let after = scene.settled_screen(&id);
     let (ended, disconnect) = mcp.finish();
     let said = StdioSaid {
@@ -2033,4 +2280,521 @@ fn a_setting_that_the_elevated_test_wrote_is_read_by_the_command_line_at_medium(
         "SETTINGS-AT-MEDIUM=read engine_start=self last-error=none file={}",
         looks_like(&scene.dirs.config.join(SETTINGS_FILE))
     );
+}
+
+// ---- starting sessions (decision 0117): stand-ins only, in the folder of the space that is first on the `PATH`
+
+/// A prompt that would make the command prompt run a command, were it ever an argument of a batch file or a line of
+/// a command prompt: what the command would print (`TNWINJECTED`) is not the text of the prompt.
+const INJECTING: &str = "& echo TNW^INJECTED";
+
+/// What a copy of the rig helper wrote when it was run with its `args` word.
+struct Told {
+    /// The program's own path.
+    exe: PathBuf,
+    /// Whether `NoDefaultCurrentDirectoryInExePath` was set for it.
+    guarded: bool,
+    /// The words it was given.
+    words: Vec<String>,
+}
+
+fn unhex(text: &str) -> String {
+    let bytes: Vec<u8> = (0..text.len() / 2)
+        .filter_map(|at| u8::from_str_radix(text.get(at * 2..at * 2 + 2)?, 16).ok())
+        .collect();
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+fn path_text(path: &Path) -> String {
+    path.display().to_string()
+}
+
+impl Scene {
+    fn with_stand_ins(word: &'static str) -> Scene {
+        Scene::start(word, Some(EngineAt::OrdinaryWithStandIns))
+    }
+
+    fn stand_ins(&self) -> PathBuf {
+        self.stand_ins.clone().unwrap_or_else(|| self.stop("this-scene-has-no-folder-for-stand-ins", ""))
+    }
+
+    /// A copy of the rig helper under `name` in `folder`.
+    fn stand_in(&self, folder: &Path, name: &str) -> PathBuf {
+        let program = std::env::current_exe().ok();
+        let Some(helper) = program.and_then(|program| find_helper_above(&program).ok()) else {
+            self.stop("the-rig-helper-was-not-built", "");
+        };
+        let copy = folder.join(name);
+        self.must("a-stand-in-cannot-be-copied", std::fs::copy(helper, &copy));
+        copy
+    }
+
+    /// A batch file of these lines in the folder of the stand-ins.
+    fn batch(&self, name: &str, lines: &[&str]) {
+        let mut text = String::from("@echo off\r\n");
+        for line in lines {
+            text.push_str(line);
+            text.push_str("\r\n");
+        }
+        self.must("a-batch-file-cannot-be-written", std::fs::write(self.stand_ins().join(name), text));
+    }
+
+    /// A definition of a person for a stand-in; a prompt is one argument of it.
+    fn define(&self, name: &str, programs: &str, interpreters: &[&str], command: &[&str]) {
+        let folder = self.dirs.config.join("agents");
+        self.must("the-folder-of-the-definitions-cannot-be-made", std::fs::create_dir_all(&folder));
+        let text = format!(
+            "name = \"{name}\"\nprograms = [\"{programs}\"]\ninterpreters = {}\ncommand = {}\nprompt_args = [\"{{prompt}}\"]\n",
+            json!(interpreters),
+            json!(command)
+        );
+        self.must(
+            "a-definition-cannot-be-written",
+            std::fs::write(folder.join(format!("{name}.toml")), text),
+        );
+        // What this elevated process made is given to the account by opening the store again.
+        let _ = self.store();
+    }
+
+    /// The start mode is `ask`: without a choice no agent is started.
+    fn choose_to_ask(&self) {
+        self.must(
+            "the-settings-cannot-be-written",
+            self.store().update_settings(|settings| settings.start_mode = Some(tenawa_core::StartMode::Ask)),
+        );
+    }
+
+    /// A folder of the space to work in.
+    fn work(&self, name: &str) -> PathBuf {
+        let folder = self.space.root().join("work").join(name);
+        self.must("a-folder-to-work-in-cannot-be-made", std::fs::create_dir_all(&folder));
+        folder
+    }
+
+    /// Run a command that must succeed and answers with one object.
+    fn done(&self, words: &[&str]) -> Value {
+        let (code, answer) = self.tool(words);
+        if code != 0 {
+            self.stop("the-command-was-refused", &describe(code, &answer));
+        }
+        answer
+    }
+
+    /// What a stand-in wrote into `file`, waited for. `session` is the session it runs in: when nothing is written,
+    /// its screen says why (a command prompt names what it did not find).
+    fn told(&self, file: &Path, session: &str) -> Told {
+        let mut tries = 0;
+        let mut last = "no try was made".to_string();
+        let mut screen = "no look was answered".to_string();
+        let public = Hide::for_a_public_log_of_this_process();
+        let found = wait_until(SCREEN_LIMIT, || {
+            tries += 1;
+            let read = std::fs::read_to_string(file);
+            // Looked at while it waits (about every two seconds): the session may end before the wait does.
+            if read.is_err() && tries % 20 == 1 {
+                let (code, answer) = self.tool(&["look", "--id", session]);
+                if code == 0 || screen == "no look was answered" {
+                    screen = public.text(&describe(code, &answer));
+                }
+            }
+            last = match &read {
+                Ok(text) => format!("{} bytes", text.len()),
+                Err(error) => format!("{error}; session: {screen}"),
+            };
+            read.ok()
+        });
+        let text = found.unwrap_or_else(|| {
+            panic!("{}", self.gave_up_line("the-stand-in-never-wrote-its-file", SCREEN_LIMIT, tries, &last))
+        });
+        let mut told = Told { exe: PathBuf::new(), guarded: false, words: Vec::new() };
+        for line in text.lines() {
+            if let Some(exe) = line.strip_prefix("exe=") {
+                told.exe = PathBuf::from(unhex(exe));
+            } else if let Some(guard) = line.strip_prefix("guard=") {
+                told.guarded = guard == "1";
+            } else if let Some(word) = line.strip_prefix("arg=") {
+                told.words.push(unhex(word));
+            }
+        }
+        told
+    }
+
+    /// How many sessions the overview lists.
+    fn sessions(&self) -> usize {
+        let answer = self.done(&["overview", "--scope", "all"]);
+        answer["sessions"].as_array().map_or(0, Vec::len)
+    }
+}
+
+fn id_of(session: &Value) -> String {
+    session["id"].as_str().unwrap_or_default().to_string()
+}
+
+#[test]
+fn a_batch_file_agent_gets_no_prompt_at_its_start_and_a_prompt_said_later_is_no_command() {
+    let mut scene = Scene::with_stand_ins("BATCH-PROMPT");
+    let folder = scene.stand_ins();
+    scene.stand_in(&folder, "tnwwords.exe");
+    scene.batch(
+        "tnwshim.cmd",
+        &[
+            "\"%~dp0tnwwords.exe\" args \"%~dp0got.txt\" %*",
+            "echo TNWREADY",
+            "set /p line=",
+            "echo TNWREAD",
+            "ping -n 60 127.0.0.1 >nul",
+        ],
+    );
+    scene.define("tnwshim", "tnwshim-agent", &[], &["tnwshim", "--tnwfixed"]);
+    scene.choose_to_ask();
+    let work = path_text(&scene.work("prompt"));
+    scene.serve(false);
+    let started =
+        scene.done(&["start_session", "--folder", &work, "--agent", "tnwshim", "--prompt", INJECTING]);
+    assert!(started["prompt_sent"] == json!(false), "BATCH-PROMPT={}", scene.show(&started));
+    let id = id_of(&started);
+    scene.screen_with(&id, "TNWREADY", 1);
+    let told = scene.told(&folder.join("got.txt"), &id);
+    assert!(
+        told.words == ["--tnwfixed"],
+        "BATCH-PROMPT=the batch file was given {} words, not its one fixed argument",
+        told.words.len()
+    );
+    let said = scene.done(&["say", "--id", &id, "--text", INJECTING]);
+    assert!(said["ok"] == json!(true), "BATCH-PROMPT={}", scene.show(&said));
+    let screen = scene.screen_with(&id, "TNWREAD", 2);
+    assert!(
+        screen.contains("TNW^INJECTED") && !screen.contains("TNWINJECTED"),
+        "BATCH-PROMPT=the screen: {}",
+        scene.cut(&screen, 600)
+    );
+    println!("BATCH-PROMPT=no-prompt-at-the-start said-later not-a-command");
+}
+
+#[test]
+fn a_batch_file_does_not_run_the_program_of_that_name_in_the_session_folder() {
+    let mut scene = Scene::with_stand_ins("BATCH-FOLDER");
+    let folder = scene.stand_ins();
+    let work = scene.work("guard");
+    // Two programs of one name: one in the folder of the session, one in the folder of the batch file.
+    scene.stand_in(&work, "tnwinterp.exe");
+    scene.stand_in(&folder, "tnwinterp.exe");
+    // The `PATH` of a terminal is the engine's business and need not hold every folder of the engine's own (run
+    // 51194727458: a name that only such a folder held was not found). So the batch file puts its own folder on its
+    // `PATH` itself: what is shown here is that the folder of the session, which a command prompt looks in first, is
+    // left out. Before that it says, in fixed words, what it was given: whether the terminal's `PATH` holds that
+    // folder, and whether a variable of the engine's environment is still there (tenawa ADDS its one variable).
+    let holds = format!(
+        "set PATH | findstr /i /c:\"{}\" >nul && (echo TNWSERVICEPATH) || (echo TNWOTHERPATH)",
+        folder.file_name().map(|name| name.to_string_lossy()).unwrap_or_default()
+    );
+    scene.batch(
+        "tnwguard.cmd",
+        &[
+            &holds,
+            "if defined USERPROFILE echo TNWENVKEPT",
+            "set \"PATH=%~dp0;%PATH%\"",
+            "tnwinterp args \"%~dp0who.txt\"",
+            "echo TNWDONE",
+            "ping -n 60 127.0.0.1 >nul",
+        ],
+    );
+    scene.define("tnwguard", "tnwguard-agent", &[], &["tnwguard"]);
+    scene.choose_to_ask();
+    scene.serve(false);
+    let id = id_of(&scene.done(&["start_session", "--folder", &path_text(&work), "--agent", "tnwguard"]));
+    let told = scene.told(&folder.join("who.txt"), &id);
+    let ran_in = told.exe.parent().and_then(Path::file_name).map(|name| name.to_ascii_lowercase());
+    assert!(
+        ran_in == folder.file_name().map(|name| name.to_ascii_lowercase()),
+        "BATCH-FOLDER=the program of the session folder ran"
+    );
+    assert!(told.guarded, "BATCH-FOLDER=the variable was not set for what the batch file started");
+    let screen = scene.screen_with(&id, "TNWDONE", 1);
+    assert!(
+        screen.contains("TNWENVKEPT"),
+        "BATCH-FOLDER=a variable of the terminal is gone: {}",
+        scene.cut(&screen, 600)
+    );
+    println!("BATCH-FOLDER=ran-from-the-search-path variable-set");
+    // A fact of the run, not a claim of the test.
+    if screen.contains("TNWSERVICEPATH") {
+        println!("BATCH-FOLDER=fact the-terminal-path-holds-the-folder-of-the-engine-path");
+    } else if screen.contains("TNWOTHERPATH") {
+        println!("BATCH-FOLDER=fact the-terminal-path-lacks-a-folder-of-the-engine-path");
+    }
+}
+
+#[test]
+fn a_batch_file_that_ends_at_once_is_a_failed_start_and_leaves_no_session() {
+    let mut scene = Scene::with_stand_ins("BATCH-ENDED");
+    scene.batch("tnwbroken.cmd", &["tnwmissing", "exit /b %errorlevel%"]);
+    scene.define("tnwbroken", "tnwbroken-agent", &[], &["tnwbroken"]);
+    scene.choose_to_ask();
+    let work = path_text(&scene.work("broken"));
+    scene.serve(false);
+    let (code, answer) = scene.tool(&["start_session", "--folder", &work, "--agent", "tnwbroken"]);
+    assert!(
+        code == 1
+            && answer["error"] == json!("engine_error")
+            && answer["message"].as_str().is_some_and(|message| message.contains("ended at once with code")),
+        "BATCH-ENDED={}",
+        scene.show(&answer)
+    );
+    let left = scene.sessions();
+    assert!(left == 0, "BATCH-ENDED=sessions are left");
+    println!("BATCH-ENDED=failed-start no-session");
+}
+
+#[test]
+fn new_project_starts_an_agent_by_its_full_path_and_no_name_leaves_the_root() {
+    let mut scene = Scene::with_stand_ins("NEW-PROJECT");
+    let folder = scene.stand_ins();
+    scene.stand_in(&folder, "tnwexe.exe");
+    let got = folder.join("got.txt");
+    scene.define("tnwexe", "tnwexe-agent", &[], &["tnwexe", "args", &path_text(&got)]);
+    scene.choose_to_ask();
+    let root = scene.work("projects");
+    let elsewhere = scene.space.root().join("work").join("elsewhere");
+    scene.serve(false);
+    let at = path_text(&root);
+    for name in [r"..\outside".to_string(), path_text(&elsewhere)] {
+        let (code, answer) =
+            scene.tool(&["new_project", "--name", &name, "--root", &at, "--agent", "tnwexe"]);
+        assert!(
+            (code, answer["error"].as_str()) == (1, Some("invalid_input")),
+            "NEW-PROJECT={}",
+            scene.show(&answer)
+        );
+    }
+    assert!(
+        !elsewhere.exists() && !root.with_file_name("outside").exists(),
+        "NEW-PROJECT=a folder was made outside the root"
+    );
+    let made = scene.done(&[
+        "new_project",
+        "--name",
+        "app",
+        "--root",
+        &at,
+        "--agent",
+        "tnwexe",
+        "--prompt",
+        INJECTING,
+    ]);
+    assert!(made["session"]["prompt_sent"] == json!(false), "NEW-PROJECT={}", scene.show(&made));
+    assert!(root.join("app").is_dir(), "NEW-PROJECT=the folder of the project is not there");
+    let told = scene.told(&got, &id_of(&made["session"]));
+    assert!(told.words.is_empty(), "NEW-PROJECT=the program was given {} words", told.words.len());
+    println!("NEW-PROJECT=refused-outside-the-root made no-prompt-at-the-start");
+}
+
+#[test]
+fn the_row_of_an_agent_that_a_batch_file_starts_with_a_script_names_the_agent() {
+    let mut scene = Scene::with_stand_ins("SCRIPT-ROW");
+    let folder = scene.stand_ins();
+    // The shape of a command that a package manager installed: a batch file that starts an interpreter with the path
+    // of a script.
+    scene.stand_in(&folder, "tnwnode.exe");
+    scene.must("the-script-cannot-be-written", std::fs::write(folder.join("tnwscript.js"), ""));
+    scene.batch("tnwnpm.cmd", &["\"%~dp0tnwnode.exe\" \"%~dp0tnwscript.js\" %*"]);
+    scene.define("tnwnpm", "tnwscript.js", &["tnwnode"], &["tnwnpm"]);
+    scene.choose_to_ask();
+    let work = path_text(&scene.work("script"));
+    scene.serve(false);
+    let id = id_of(&scene.done(&["start_session", "--folder", &work, "--agent", "tnwnpm"]));
+    let row = scene.row_when_listed(&id);
+    scene.must("the-stop-file-cannot-be-written", std::fs::write(folder.join("tnwscript.js.stop"), ""));
+    assert!(row["agent"] == json!("tnwnpm"), "SCRIPT-ROW={}", scene.show(&row));
+    println!("SCRIPT-ROW=named-the-agent");
+}
+
+#[test]
+fn open_terminal_opens_the_shell_of_the_engine_and_types_the_command() {
+    let mut scene = Scene::new("OPEN-TERMINAL", true);
+    let work = path_text(&scene.work("terminal"));
+    scene.serve(false);
+    // A shell keeps the lines that are typed: something is typed only where the computer is thrown away.
+    let runner = std::env::var("GITHUB_ACTIONS").is_ok_and(|value| value == "true");
+    let mut words = vec!["open_terminal", "--folder", &work];
+    if runner {
+        words.extend(["--command", "cmd /d /c set /a 1234*5678"]);
+    }
+    let opened = scene.done(&words);
+    assert!(opened["folder"] == json!(work), "OPEN-TERMINAL={}", scene.show(&opened));
+    let id = id_of(&opened);
+    if runner {
+        scene.screen_with(&id, "7006652", 1);
+        println!("OPEN-TERMINAL=opened command=typed-and-run");
+    } else {
+        scene.row_when_listed(&id);
+        println!("OPEN-TERMINAL=opened command=not-typed");
+    }
+}
+
+/// Every string of an answer, however deep.
+fn strings_of<'a>(value: &'a Value, into: &mut Vec<&'a str>) {
+    match value {
+        Value::String(text) => into.push(text),
+        Value::Array(items) => items.iter().for_each(|item| strings_of(item, into)),
+        Value::Object(fields) => fields.values().for_each(|field| strings_of(field, into)),
+        _ => {}
+    }
+}
+
+#[test]
+fn the_home_folder_is_the_profile_folder_and_conversations_under_it_are_found() {
+    let mut scene = Scene::with_stand_ins("HOME-FOLDER");
+    let folder = scene.stand_ins();
+    scene.stand_in(&folder, "tnwexe.exe");
+    scene.define("tnwexe", "tnwexe-agent", &[], &["tnwexe", "args", &path_text(&folder.join("got.txt"))]);
+    scene.choose_to_ask();
+    // The service is told the profile folder and no `HOME`: what it finds, it found through `USERPROFILE`.
+    let profile = scene.space.home();
+    let mut env = scene.space.env();
+    env.remove("HOME");
+    env.insert("USERPROFILE".to_string(), path_text(&profile));
+    scene.must("the-folder-in-the-profile-cannot-be-made", std::fs::create_dir_all(profile.join("sub")));
+    // A made-up conversation where the built-in `claude` definition keeps its logs.
+    let logs = profile.join(".claude").join("projects").join("-tnw-talk");
+    scene.must("the-folder-of-the-logs-cannot-be-made", std::fs::create_dir_all(&logs));
+    let talked_in = path_text(&scene.work("talk"));
+    let line = json!({"type": "user", "timestamp": "2026-01-01T00:00:00Z", "sessionId": "tnwtalk",
+        "cwd": talked_in, "isSidechain": false, "message": {"role": "user", "content": "tnwneedle"}});
+    scene.must("the-log-cannot-be-written", std::fs::write(logs.join("tnwtalk.jsonl"), format!("{line}\n")));
+    scene.serve_with(&env, false);
+    let started = scene.done(&["start_session", "--folder", "~/sub", "--agent", "tnwexe"]);
+    assert!(
+        started["folder"] == json!(path_text(&profile.join("sub"))),
+        "HOME-FOLDER={}",
+        scene.show(&started)
+    );
+    let found = scene.done(&["find_conversations", "--query", "tnwneedle"]);
+    assert!(
+        found["results"].as_array().is_some_and(|results| results.len() == 1)
+            && found["results"][0]["session_id"] == json!("tnwtalk"),
+        "HOME-FOLDER={}",
+        scene.show(&found)
+    );
+    let mut said = Vec::new();
+    strings_of(&found, &mut said);
+    let account = path_text(&profile).to_ascii_lowercase();
+    let names_a_place = said.iter().any(|text| {
+        text.to_ascii_lowercase().contains(&account) || text.to_ascii_lowercase().contains(".jsonl")
+    });
+    assert!(!names_a_place, "HOME-FOLDER=the answer names the profile folder or a log file");
+    println!("HOME-FOLDER=profile-folder conversation-found no-place-of-the-log");
+}
+
+/// `git <words>` through the engine of the space, so that what git makes belongs to the account and not to the
+/// administrators' group of this elevated process. Its exit code.
+fn git_in_the_space(scene: &Scene, folder: &Path, words: &[&str]) -> Option<i64> {
+    let (runtime, engine) = scene.engine_of_the_space();
+    let mut argv = vec!["git"];
+    argv.extend_from_slice(words);
+    let asked = engine.call(
+        "machine.exec",
+        json!({"argv": argv, "cwd": path_text(folder), "timeout": 30}),
+        Some(Duration::from_secs(40)),
+    );
+    runtime.block_on(asked).ok()?["code"].as_i64()
+}
+
+#[test]
+fn new_branch_makes_a_work_folder_with_git_and_starts_an_agent_in_it() {
+    let mut scene = Scene::with_stand_ins("NEW-BRANCH");
+    let folder = scene.stand_ins();
+    scene.stand_in(&folder, "tnwexe.exe");
+    scene.define("tnwexe", "tnwexe-agent", &[], &["tnwexe", "args", &path_text(&folder.join("got.txt"))]);
+    scene.choose_to_ask();
+    let work = scene.work("branch");
+    let repo = work.join("repo");
+    assert!(git_in_the_space(&scene, &work, &["--version"]) == Some(0), "NEW-BRANCH=no-git-on-this-computer");
+    assert!(git_in_the_space(&scene, &work, &["init", "repo"]) == Some(0), "NEW-BRANCH=git-init-failed");
+    let commit = [
+        "-c",
+        "user.name=tnw",
+        "-c",
+        "user.email=tnw@example.invalid",
+        "commit",
+        "--allow-empty",
+        "-m",
+        "one",
+    ];
+    assert!(git_in_the_space(&scene, &repo, &commit) == Some(0), "NEW-BRANCH=git-commit-failed");
+    scene.serve(false);
+    let made =
+        scene.done(&["new_branch", "--repo", &path_text(&repo), "--branch", "fix", "--agent", "tnwexe"]);
+    assert!(made["branch"] == json!("fix"), "NEW-BRANCH={}", scene.show(&made));
+    assert!(work.join("repo-fix").is_dir(), "NEW-BRANCH={}", scene.show(&made));
+    println!("NEW-BRANCH=work-folder-made agent-started");
+}
+
+#[test]
+fn a_program_gets_no_prompt_at_its_start_and_the_prompt_said_later_is_typed_text() {
+    let mut scene = Scene::with_stand_ins("EXE-PROMPT");
+    let folder = scene.stand_ins();
+    scene.stand_in(&folder, "tnwexe.exe");
+    let got = folder.join("got.txt");
+    scene.define("tnwexe", "tnwexe-agent", &[], &["tnwexe", "ask", &path_text(&got), "--tnwfixed"]);
+    scene.choose_to_ask();
+    let work = path_text(&scene.work("exe-prompt"));
+    scene.serve(false);
+    let started =
+        scene.done(&["start_session", "--folder", &work, "--agent", "tnwexe", "--prompt", INJECTING]);
+    assert!(started["prompt_sent"] == json!(false), "EXE-PROMPT={}", scene.show(&started));
+    let id = id_of(&started);
+    scene.screen_with(&id, "TNWREADY", 1);
+    let told = scene.told(&got, &id);
+    assert!(
+        told.words == ["--tnwfixed"],
+        "EXE-PROMPT=the program was given {} words, not its one fixed argument",
+        told.words.len()
+    );
+    let said = scene.done(&["say", "--id", &id, "--text", INJECTING]);
+    assert!(said["ok"] == json!(true), "EXE-PROMPT={}", scene.show(&said));
+    let screen = scene.screen_with(&id, "TNWREAD", 2);
+    scene.must("the-stop-file-cannot-be-written", std::fs::write(folder.join("got.txt.stop"), ""));
+    assert!(screen.contains("TNW^INJECTED"), "EXE-PROMPT=the screen: {}", scene.cut(&screen, 600));
+    println!("EXE-PROMPT=no-prompt-at-the-start said-later typed");
+}
+
+#[test]
+fn args_with_a_character_of_the_command_prompt_are_refused_for_a_program_and_others_arrive_exact() {
+    let mut scene = Scene::with_stand_ins("EXE-ARGS");
+    let folder = scene.stand_ins();
+    scene.stand_in(&folder, "tnwexe.exe");
+    let got = folder.join("got.txt");
+    scene.define("tnwexe", "tnwexe-agent", &[], &["tnwexe", "args", &path_text(&got)]);
+    scene.choose_to_ask();
+    let work = path_text(&scene.work("exe-args"));
+    scene.serve(false);
+    for special in ["a&tnwnone", "%PATH%", "a|tnwnone", "a^b"] {
+        let one = format!("--args={special}");
+        let (code, answer) = scene.tool(&["start_session", "--folder", &work, "--agent", "tnwexe", &one]);
+        assert!(
+            (code, answer["error"].as_str()) == (1, Some("invalid_input")),
+            "EXE-ARGS={}",
+            scene.show(&answer)
+        );
+    }
+    let left = scene.sessions();
+    assert!(left == 0 && !got.exists(), "EXE-ARGS=something was started by a refused call");
+    let started = scene.done(&[
+        "start_session",
+        "--folder",
+        &work,
+        "--agent",
+        "tnwexe",
+        "--args=a b",
+        "--args=--x=1",
+        "--args=(y);,",
+    ]);
+    let told = scene.told(&got, &id_of(&started));
+    assert!(
+        told.words == ["a b", "--x=1", "(y);,"],
+        "EXE-ARGS=the arguments did not arrive as they were given ({} words)",
+        told.words.len()
+    );
+    println!("EXE-ARGS=refused-special others-exact");
 }

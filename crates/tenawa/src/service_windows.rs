@@ -2,7 +2,7 @@
 //! ([`crate::service_body`]) given a named pipe that only this account may open, and the signals
 //! of the console.
 //!
-//! The service serves one shape only here, "this computer, read only" ([`Profile::LocalReadOnly`]),
+//! The service serves one shape only here, "this computer only" ([`Profile::Local`], decision 0116),
 //! and only at the medium integrity level (decision 0102). In order, [`serve`]:
 //!
 //! 1. applies the integrity rule: anything but the medium level is refused with its sentence, and
@@ -80,7 +80,7 @@ pub async fn serve_with(
     log: crate::upkeep::Log,
     seam: &WindowsSeam,
 ) -> Result<(), ServeError> {
-    let ended = serve_after_the_integrity_rule(process, log, seam, Profile::LocalReadOnly).await;
+    let ended = serve_after_the_integrity_rule(process, log, seam, Profile::Local).await;
     end_of(ended, seam.pipe_lost(), || ServeError::Pipe(StartError::PipeLost))
 }
 

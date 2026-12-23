@@ -821,6 +821,7 @@ mod tests {
     use tenawa_core::names::Dirs;
     use tenawa_engine::fake::FakeEngine;
     use tenawa_store::{AlertKind, HistoryEntry, HistoryQuery, NewAlert};
+    use tenawa_testkit::refuse::no_new_files;
 
     #[test]
     fn every_line_of_the_log_starts_with_the_time_the_clock_says() {
@@ -881,6 +882,11 @@ mod tests {
     }
 
     /// A clock that stands at noon.
+    /// What this system says when making a file is refused.
+    fn refused_in_words() -> std::io::Error {
+        std::io::Error::from_raw_os_error(if cfg!(windows) { 5 } else { 13 })
+    }
+
     fn noon() -> tenawa_tools::ManualClock {
         tenawa_tools::ManualClock::new(at("2026-03-01T12:00:00Z"))
     }
@@ -1228,28 +1234,27 @@ mod tests {
     /// Until it is written down that an address is another session's, what
     /// is recorded about that session stays out of outside view: a round
     /// that cannot write it says so.
-    #[cfg(unix)]
     #[tokio::test]
     async fn the_round_says_so_when_it_cannot_write_down_that_an_address_was_taken() {
-        use std::os::unix::fs::PermissionsExt;
         let (_scratch, store) = Scratch::new("address-taken-unwritten");
         let engine = FakeEngine::new();
         end_hidden(&store, "t1", "2026-03-01T10:00:00Z");
         assert_eq!(engine.add_terminal(json!({})), "t1");
-        let allow = |mode| std::fs::set_permissions(store.data_dir(), std::fs::Permissions::from_mode(mode));
 
         // Nothing can be written into the data folder.
-        allow(0o500).unwrap();
+        let refusing = no_new_files(store.data_dir()).unwrap();
         let tidied = tidy_sessions(&engine, &store, "box", &noon(), |_| true).await;
-        allow(0o700).unwrap();
+        drop(refusing);
         let tidied = tidied.unwrap();
         assert!(tidied.failures.is_empty(), "{:?}", tidied.failures);
         let trouble = tidied.entries_trouble.unwrap_or_default();
-        assert!(
-            trouble
-                == "What is kept about the sessions that ended hidden could not be brought up to date \
-                    (Permission denied (os error 13)): until it can, more stays out of outside view than has to.",
-            "{trouble}"
+        assert_eq!(
+            trouble,
+            format!(
+                "What is kept about the sessions that ended hidden could not be brought up to date \
+                 ({}): until it can, more stays out of outside view than has to.",
+                refused_in_words()
+            )
         );
         assert_eq!(store.ended_hidden().unwrap()[0].taken_at, None);
 
@@ -1847,10 +1852,8 @@ mod tests {
     /// The store writes through a file whose name carries a number that
     /// grows with every try: the reason in the sentence is given without
     /// it, or the sentence would be new in every round.
-    #[cfg(unix)]
     #[tokio::test]
     async fn a_mark_that_cannot_be_forgotten_is_said_with_the_same_words_in_every_round() {
-        use std::os::unix::fs::PermissionsExt;
         let service = NoStart::new("marks-same-words");
         service.engine.set_down(false);
         let store = &service.upkeep.store;
@@ -1859,37 +1862,33 @@ mod tests {
         store.set_mark(Mark::Hidden, &ended).unwrap();
         // (An entry was written before: the lock and the file are there.)
         end_hidden(store, "t900", "2026-03-01T09:00:00Z");
-        let allow = |mode| std::fs::set_permissions(store.data_dir(), std::fs::Permissions::from_mode(mode));
-        allow(0o500).unwrap();
+        let refusing = no_new_files(store.data_dir()).unwrap();
         for _ in 0..3 {
             service.upkeep.sessions_round().await;
         }
-        allow(0o700).unwrap();
-        assert_eq!(service.said.lines_with("could not be forgotten: Permission denied"), 1);
+        drop(refusing);
+        assert_eq!(service.said.lines_with(&format!("could not be forgotten: {}", refused_in_words())), 1);
         assert_eq!(service.said.lines_with("could not be forgotten"), 1);
         assert_eq!(store.marked(Mark::Hidden).unwrap().len(), 1);
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn an_address_note_that_cannot_be_written_is_said_once_and_is_the_last_error() {
-        use std::os::unix::fs::PermissionsExt;
         let service = NoStart::new("address-taken-said");
         service.engine.set_down(false);
         let store = &service.upkeep.store;
         end_hidden(store, "t1", "2026-03-01T09:00:00Z");
         assert_eq!(service.engine.add_terminal(json!({})), "t1");
-        let allow = |mode| std::fs::set_permissions(store.data_dir(), std::fs::Permissions::from_mode(mode));
         let words = "could not be brought up to date";
 
-        allow(0o500).unwrap();
+        let refusing = no_new_files(store.data_dir()).unwrap();
         for round in 0..3 {
             service.upkeep.sessions_round().await;
             assert!(service.shown().is_some_and(|said| said.contains(words)), "{:?}", service.shown());
             // Something else goes wrong in between: it is said, and this is not said again.
             service.upkeep.problem(format!("Something else went wrong in round {round}."));
         }
-        allow(0o700).unwrap();
+        drop(refusing);
         assert_eq!(service.said.lines_with(words), 1, "not in every round");
         assert_eq!(service.said.lines_with("Something else went wrong"), 3);
         assert_eq!(store.ended_hidden().unwrap()[0].taken_at, None);
@@ -1904,9 +1903,9 @@ mod tests {
         // Should it come back, it is news again.
         end_hidden(store, "t2", "2026-03-01T09:00:00Z");
         assert_eq!(service.engine.add_terminal(json!({})), "t2");
-        allow(0o500).unwrap();
+        let refusing = no_new_files(store.data_dir()).unwrap();
         service.upkeep.sessions_round().await;
-        allow(0o700).unwrap();
+        drop(refusing);
         assert_eq!(service.said.lines_with(words), 2);
     }
 
@@ -1984,10 +1983,8 @@ mod tests {
 
     /// The moment is written into the entry before the record goes: a
     /// record whose entry cannot be written is left for the next round.
-    #[cfg(unix)]
     #[tokio::test]
     async fn the_record_of_a_session_that_ended_hidden_stays_when_its_entry_cannot_be_written() {
-        use std::os::unix::fs::PermissionsExt;
         let (_scratch, store) = Scratch::new("held-unwritten");
         let engine = FakeEngine::new();
         let ended = captured(&engine, 100, false);
@@ -1996,20 +1993,21 @@ mod tests {
         // The record another ended window left behind, of a session that was never hidden.
         let plain = captured(&engine, 100, false);
         engine.finish(&plain, 0);
-        let allow = |mode| std::fs::set_permissions(store.data_dir(), std::fs::Permissions::from_mode(mode));
 
-        allow(0o500).unwrap();
+        let refusing = no_new_files(store.data_dir()).unwrap();
         let tidied = tidy_sessions(&engine, &store, "box", &noon(), |_| false).await;
-        allow(0o700).unwrap();
+        drop(refusing);
         let tidied = tidied.unwrap();
         assert_eq!(tidied.removed, std::slice::from_ref(&plain), "the other one goes as always");
         assert!(engine.record(&ended).is_some(), "left for the next round");
         let trouble = tidied.entries_trouble.unwrap_or_default();
         assert_eq!(
             trouble,
-            "What is kept about the sessions that ended hidden could not be brought up to date \
-             (Permission denied (os error 13)): until it can, the record the engine still holds of such a \
-             session is not removed."
+            format!(
+                "What is kept about the sessions that ended hidden could not be brought up to date \
+                 ({}): until it can, the record the engine still holds of such a session is not removed.",
+                refused_in_words()
+            )
         );
         assert_eq!(held_at(&store, &format!("box/{ended}")), None);
 

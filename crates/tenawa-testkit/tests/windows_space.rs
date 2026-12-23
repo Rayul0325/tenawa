@@ -5,13 +5,18 @@
 //! space makes no folder where a person's engine would, and the space cleans up.
 //! The guard's decision itself is tested on every platform (`guard::tests`); what is tested
 //! here is the guard run through the space, against the real engine program.
+//!
+//! The log of the job is public, and the failures here quote paths and what the space says: every test puts the
+//! hiding of panic texts in first (`tenawa_testkit::scrub::hide_panics_from_the_public_log`).
 
 use std::path::PathBuf;
 use tenawa_testkit::EngineSpace;
 use tenawa_testkit::guard::REFUSED;
+use tenawa_testkit::scrub::hide_panics_from_the_public_log;
 
 #[test]
 fn the_guard_refuses_another_session_through_the_space() {
+    hide_panics_from_the_public_log();
     let space = EngineSpace::new().unwrap();
     let refused = space.hc().env("HC_SESSION", "default").args(["ls"]).output().unwrap();
     assert_eq!(refused.status.code(), Some(REFUSED), "{}", String::from_utf8_lossy(&refused.stderr));
@@ -20,6 +25,7 @@ fn the_guard_refuses_another_session_through_the_space() {
 
 #[test]
 fn the_guard_refuses_another_socket_through_the_space() {
+    hide_panics_from_the_public_log();
     let space = EngineSpace::new().unwrap();
     let refused = space
         .hc()
@@ -36,6 +42,7 @@ fn the_guard_refuses_another_socket_through_the_space() {
 /// and still tells the programs under test where they are.
 #[test]
 fn a_new_space_leaves_the_two_folders_of_tenawa_to_the_store() {
+    hide_panics_from_the_public_log();
     let space = EngineSpace::new().unwrap();
     assert!(space.root().is_dir(), "the space has no folder");
     assert!(!space.config_dir().exists(), "the space made the config folder of tenawa");
@@ -47,6 +54,7 @@ fn a_new_space_leaves_the_two_folders_of_tenawa_to_the_store() {
 
 #[test]
 fn the_space_finds_the_guard_next_to_the_test_programs() {
+    hide_panics_from_the_public_log();
     let space = EngineSpace::new().unwrap();
     let guard = space.hc_path();
     assert!(guard.is_file(), "{}", guard.display());
@@ -109,6 +117,7 @@ fn named_after_the_engine(session: &str) -> Vec<String> {
 /// only be shown on the runner: dropping one of the redirected variables from the space fails it there.
 #[test]
 fn an_engine_started_in_the_space_makes_no_default_folder() {
+    hide_panics_from_the_public_log();
     let mut space = EngineSpace::new().unwrap();
     let before: Vec<bool> = default_folders().iter().map(|folder| folder.exists()).collect();
     let before_named = named_after_the_engine(space.session());
@@ -131,6 +140,7 @@ fn an_engine_started_in_the_space_makes_no_default_folder() {
 
 #[test]
 fn a_space_starts_its_engine_and_cleans_up() {
+    hide_panics_from_the_public_log();
     let mut space = EngineSpace::new().unwrap();
     let root = space.root().to_path_buf();
     assert!(!space.engine_running(), "a new space has no engine yet");
@@ -147,6 +157,7 @@ fn a_space_starts_its_engine_and_cleans_up() {
 /// carries it: the copy is the guard (it refuses a session that is not the space's), and it is first on `PATH`.
 #[test]
 fn the_environment_to_start_the_product_with_finds_the_guard_as_the_engine_program_first() {
+    hide_panics_from_the_public_log();
     let space = EngineSpace::new().unwrap();
     let env = space.product_env().unwrap();
     let folder = space.engine_program_folder().unwrap();
@@ -175,6 +186,7 @@ fn the_environment_to_start_the_product_with_finds_the_guard_as_the_engine_progr
 /// folder of the guard is not there, and the system folder still is.
 #[test]
 fn the_environment_with_a_stand_in_for_the_engine_program_has_only_that_folder_first() {
+    hide_panics_from_the_public_log();
     let space = EngineSpace::new().unwrap();
     let helper = tenawa_testkit::guard::find_helper_above(&std::env::current_exe().unwrap()).unwrap();
     let folder = space.stand_in_program_folder(&helper).unwrap();
@@ -187,4 +199,18 @@ fn the_environment_with_a_stand_in_for_the_engine_program_has_only_that_folder_f
     assert!(folders[1].ends_with("System32"), "{folders:?}");
     assert!(!env.contains_key("TNW_GUARD_SESSION"));
     assert_eq!(env.get("HC_SESSION"), Some(&space.session().to_string()));
+}
+
+#[test]
+fn a_folder_put_first_leads_the_path_of_the_engine_and_is_refused_once_it_runs() {
+    hide_panics_from_the_public_log();
+    let mut space = EngineSpace::new().unwrap_or_else(|error| panic!("{error}"));
+    let folder = space.folder_first_on_path().unwrap_or_else(|error| panic!("{error}"));
+    assert!(folder.starts_with(space.root()), "the folder is one of the space");
+    let lead = |path: &str| std::env::split_paths(path).next();
+    assert_eq!(space.env().get("PATH").and_then(|path| lead(path)), Some(folder.clone()));
+    assert_eq!(space.guard_env().get("PATH").and_then(|path| lead(path)), Some(folder.clone()));
+    assert_eq!(space.terminal_env().get("PATH").and_then(|path| lead(path)), Some(folder));
+    space.start_engine().unwrap_or_else(|error| panic!("{error}"));
+    assert!(space.folder_first_on_path().is_err(), "a running engine would not see the folder");
 }

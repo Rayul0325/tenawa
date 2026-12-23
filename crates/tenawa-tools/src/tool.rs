@@ -137,6 +137,24 @@ pub fn builtin_tools(extra: impl IntoIterator<Item = SharedTool>) -> Result<Tool
     ToolSet::new(modules.into_iter().flatten().chain(extra))
 }
 
+/// [`builtin_tools`] for a computer that starts programs as `programs` says
+/// (the service of each system passes its own; the two functions beside this one
+/// follow the rules of macOS and Linux), knowing its home folder when there is one.
+pub fn builtin_tools_for(
+    programs: &crate::create::Programs,
+    home: Option<&std::path::Path>,
+    extra: impl IntoIterator<Item = SharedTool>,
+) -> Result<ToolSet, ToolSetError> {
+    let home = home.map(std::path::Path::to_path_buf);
+    let search = match &home {
+        Some(home) => crate::search::tools_with(crate::search::Setup::new().home(home.clone())),
+        None => crate::search::tools(),
+    };
+    let modules =
+        [crate::read::tools(), crate::deliver::tools(), crate::create::tools_for(programs, home), search];
+    ToolSet::new(modules.into_iter().flatten().chain(extra))
+}
+
 /// [`builtin_tools`] for a computer whose owner's home folder is `home`:
 /// `~/…` in a folder input stands for a folder inside it, and the logs and
 /// limits of agents that keep them under `~` (both built-in ones) are found

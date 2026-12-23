@@ -2474,6 +2474,13 @@ fn the_windows_job_of_the_check_builds_the_guard_runs_the_engine_tests_and_count
         "cargo test --no-fail-fast -p tenawa-core --lib -- every_tool_and_action engine_call_and_accounts",
         "cargo test --no-fail-fast -p tenawa-agents --test name_rules",
         "cargo test --no-fail-fast -p tenawa-tools --test windows_gate",
+        "cargo test --no-fail-fast -p tenawa-engine --test windows_facts -- --ignored --test-threads=1 --show-output 2>&1 | Tee-Object",
+        "cargo test --no-fail-fast -p tenawa-core 2>&1 | Tee-Object -FilePath (Join-Path $env:RUNNER_TEMP 'windows-suite-tenawa-core.log') | Out-Null",
+        "cargo test --no-fail-fast -p tenawa-session 2>&1 | Tee-Object -FilePath (Join-Path $env:RUNNER_TEMP 'windows-suite-tenawa-session.log') | Out-Null",
+        "cargo test --no-fail-fast -p tenawa-agents 2>&1 | Tee-Object -FilePath (Join-Path $env:RUNNER_TEMP 'windows-suite-tenawa-agents.log') | Out-Null",
+        "cargo test --no-fail-fast -p tenawa-alerts 2>&1 | Tee-Object -FilePath (Join-Path $env:RUNNER_TEMP 'windows-suite-tenawa-alerts.log') | Out-Null",
+        "cargo test --no-fail-fast -p tenawa-link 2>&1 | Tee-Object -FilePath (Join-Path $env:RUNNER_TEMP 'windows-suite-tenawa-link.log') | Out-Null",
+        "cargo test --no-fail-fast -p tenawa-tools 2>&1 | Tee-Object -FilePath (Join-Path $env:RUNNER_TEMP 'windows-suite-tenawa-tools.log') | Out-Null",
         "TENAWA_TEST_HC=",
     ] {
         assert!(windows.contains(needed), "the Windows job does not contain `{needed}`");
@@ -2507,6 +2514,9 @@ fn the_windows_job_of_the_check_builds_the_guard_runs_the_engine_tests_and_count
         "a_changing_tool_is_refused_with_unsupported_and_reaches_nothing",
         "engine_call_and_accounts_are_refused_on_windows",
         "a_tool_is_listed_on_windows_exactly_when_the_whole_tool_is_allowed_there",
+        "the_changing_tools_of_the_table_reach_the_engine_and_a_hidden_session_answers_as_one_that_is_not_there",
+        "a_dispatcher_of_the_windows_table_lists_only_the_tools_of_that_table",
+        "nothing_can_be_made_in_the_folder_and_what_is_there_can_still_be_read",
         "an_upper_case_exe_name_is_recognized",
         // The rig: a child at the medium integrity level (W1-c).
         "an_engine_started_at_medium_is_greeted_through_the_ordinary_branch",
@@ -2540,6 +2550,7 @@ fn the_windows_job_of_the_check_builds_the_guard_runs_the_engine_tests_and_count
             "crates/tenawa-engine/tests/windows_job.rs",
             "crates/tenawa-engine/tests/windows_start.rs",
             "crates/tenawa-testkit/tests/windows_job.rs",
+            "crates/tenawa-testkit/src/refuse.rs",
         ]
         .iter()
         .any(|file| fs::read_to_string(root().join(file)).unwrap().contains(&format!("fn {name}(")));
@@ -2600,25 +2611,26 @@ fn every_test_step_of_the_windows_job_runs_after_a_failed_one_but_not_without_th
             );
         }
     }
-    assert_eq!(dependent, 9, "eight test steps and the counting step");
+    assert_eq!(dependent, 11, "ten test steps and the counting step");
     assert!(!windows.contains("continue-on-error"), "a failed step must make the job red");
-    // The tests that hide sessions of `tenawa-tools` are back in the Windows job (decision 0101,
-    // which updates part 4 of decision 0100): the store opens there now. They are the only tests
-    // of that crate the job runs, and the two files are named, so that no other test of it creeps
-    // in unnamed.
-    let tools: Vec<&str> = windows.lines().filter(|line| line.contains("tenawa-tools")).collect();
-    assert!(
-        tools.iter().any(|line| line.contains("--test hiding 2>&1"))
-            && tools.iter().any(|line| line.contains("--test ended_hidden 2>&1")),
-        "the tests that hide sessions are not run in the Windows job"
-    );
-    assert!(
-        tools.iter().all(|line| line
-            .contains("cargo test --no-fail-fast -p tenawa-tools --test hiding 2>&1")
-            || line.contains("cargo test --no-fail-fast -p tenawa-tools --test ended_hidden 2>&1")
-            || line.contains("cargo test --no-fail-fast -p tenawa-tools --test windows_gate")
-            || line.contains("name: Tests that hide sessions")),
-        "a test of tenawa-tools other than the two files that hide sessions and the gate's is run in the Windows job: {tools:?}"
+    // What of `tenawa-tools` runs, line by line: the gate's file and the two files that hide sessions in steps of
+    // their own (their tests are counted by name and by number, decision 0101), and then the whole crate in the step
+    // of the suites (decision 0115), into a log of its own that is counted against a floor. No other run of the crate
+    // creeps in, and none of these leaves unseen.
+    let tools: Vec<&str> = windows
+        .lines()
+        .map(str::trim)
+        .filter(|line| line.contains("cargo test") && line.contains("tenawa-tools"))
+        .collect();
+    assert_eq!(
+        tools,
+        [
+            "cargo test --no-fail-fast -p tenawa-tools --test windows_gate 2>&1 | Tee-Object -FilePath $log -Append",
+            "cargo test --no-fail-fast -p tenawa-tools --test hiding 2>&1 | Tee-Object -FilePath $hiding",
+            "cargo test --no-fail-fast -p tenawa-tools --test ended_hidden 2>&1 | Tee-Object -FilePath $ended",
+            "cargo test --no-fail-fast -p tenawa-tools 2>&1 | Tee-Object -FilePath (Join-Path $env:RUNNER_TEMP 'windows-suite-tenawa-tools.log') | Out-Null",
+        ],
+        "the runs of tenawa-tools in the Windows job are not the reviewed four"
     );
 }
 
@@ -2840,15 +2852,15 @@ fn the_windows_job_runs_the_body_and_the_shapes_of_the_service_and_counts_what_r
     let mcp = "crates/tenawa/src/cli/mcp.rs";
     let named: [(&str, &str, &str); 31] = [
         ("the_service_body_runs_over_a_listener_that_is_handed_in", body, "mod handed_in {"),
-        ("the_local_read_only_profile_runs_three_jobs_and_four_ops", body, "mod handed_in {"),
-        ("a_windows_service_sends_only_reading_methods_and_rm", body, "mod handed_in {"),
+        ("the_local_profile_runs_three_jobs_and_four_ops", body, "mod handed_in {"),
+        ("a_windows_service_sends_only_the_listed_methods", body, "mod handed_in {"),
         ("every_rm_of_the_local_profile_names_a_record_that_ended_hidden", body, "mod handed_in {"),
         (
             "under_the_local_profile_a_captured_session_with_a_dead_holder_is_never_ended",
             body,
             "mod handed_in {",
         ),
-        ("the_windows_service_dispatcher_is_read_only", body, "mod handed_in {"),
+        ("the_windows_service_dispatcher_refuses_what_its_table_leaves_out", body, "mod handed_in {"),
         (
             "a_tool_called_over_stdio_that_windows_does_not_list_is_refused_with_unsupported_and_reaches_nothing",
             body,
@@ -2867,17 +2879,13 @@ fn the_windows_job_runs_the_body_and_the_shapes_of_the_service_and_counts_what_r
         ("the_sentences_of_the_engine_job_say_what_the_code_knows", body, "mod handed_in {"),
         ("the_declarations_are_the_registered_tools_in_table_order", assembly, "mod tests {"),
         ("on_every_system_but_windows_the_stdio_list_is_the_whole_list_unchanged", assembly, "mod tests {"),
-        (
-            "on_windows_the_stdio_list_is_the_reading_tools_of_the_table_that_the_gate_reads",
-            assembly,
-            "mod tests {",
-        ),
+        ("on_windows_the_stdio_list_is_the_tools_of_the_table_that_the_gate_reads", assembly, "mod tests {"),
         ("the_server_lists_what_the_operating_system_it_runs_on_allows", mcp, "mod tests {"),
         ("the_declarations_carry_the_hints_of_a_caller_who_may_do_everything", assembly, "mod tests {"),
         ("a_call_on_another_computer_is_given_longer_than_any_tool_may_take", assembly, "mod tests {"),
         ("what_troubles_the_alerts_is_the_last_error_until_it_is_over", assembly, "mod tests {"),
         ("the_assembly_holds_the_dispatcher_the_operations_and_the_named_jobs", assembly, "mod tests {"),
-        ("the_six_methods_go_through_to_the_engine", fence, "mod tests {"),
+        ("the_listed_methods_go_through_to_the_engine", fence, "mod tests {"),
         ("every_other_method_is_refused_in_words_and_nothing_is_sent", fence, "mod tests {"),
         ("a_subscription_is_over_at_once_and_an_attach_is_refused", fence, "mod tests {"),
         // The command line (the tenth plan, S2-b): what Windows refuses, said in both languages.
@@ -2942,7 +2950,7 @@ fn the_windows_job_runs_the_body_and_the_shapes_of_the_service_and_counts_what_r
         );
     }
     // The module `upkeep::tests`: the tests that are not marked for Unix only are the number that is
-    // demanded (27 when this was written).
+    // demanded (31 when this was written).
     let text = fs::read_to_string(root().join("crates/tenawa/src/upkeep.rs")).unwrap();
     let lines: Vec<&str> = text[text.find("\nmod tests {").expect("the tests of upkeep")..].lines().collect();
     let mut open = 0;
@@ -3010,6 +3018,290 @@ fn the_windows_job_runs_the_body_and_the_shapes_of_the_service_and_counts_what_r
     ] {
         assert!(windows.contains(needed), "the counting step does not contain `{needed}`");
     }
+}
+
+/// The fact tests of the Windows job (decision 0115).
+const FACT_FILE: &str = "crates/tenawa-engine/tests/windows_facts.rs";
+
+/// The counting step of the Windows job takes the names of the facts from the table `FACTS` of the test file: the
+/// table holds every name a test says, each said in exactly one place, and as many as it declares.
+#[test]
+fn every_fact_name_is_in_the_counting_table() {
+    let source = fs::read_to_string(root().join(FACT_FILE)).unwrap();
+    let from = source.find("const FACTS: [&str; ").expect("the table of fact names");
+    let table = &source[from..from + source[from..].find("\n];").expect("the end of the table")];
+    let declared: usize = table["const FACTS: [&str; ".len()..]
+        .split(']')
+        .next()
+        .unwrap()
+        .parse()
+        .expect("the declared length");
+    let mut names: Vec<&str> = table.split('"').skip(1).step_by(2).collect();
+    assert_eq!(names.len(), declared, "the table does not hold as many names as it declares");
+    assert!(
+        names
+            .iter()
+            .all(|name| name.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'-')),
+        "a name the counting step would not read: {names:?}"
+    );
+    let code: String = source.chars().filter(|c| !c.is_whitespace()).collect();
+    let written = |call: &'static str| -> Vec<&str> {
+        code.split(call).skip(1).map(|rest| rest.split('"').next().unwrap()).collect()
+    };
+    let (mut said, asked) = (written("say(\""), written(".fact(\""));
+    // (`fnsay(` is the one that is no call, and `Bench::fact` says the name it was handed.)
+    assert_eq!(
+        code.matches("say(").count(),
+        said.len() + 2,
+        "a fact is said under a name that is not written out"
+    );
+    assert_eq!(
+        code.matches(".fact(").count(),
+        asked.len(),
+        "a fact is asked under a name that is not written out"
+    );
+    said.extend(asked);
+    names.sort_unstable();
+    said.sort_unstable();
+    assert_eq!(said, names, "the names the tests say are not the table");
+    // The counting step reads this table and no list of its own, and fails on a name not seen exactly once.
+    let (_, windows) = check_jobs();
+    for needed in [
+        "Get-Content -LiteralPath 'crates/tenawa-engine/tests/windows_facts.rs' -Raw",
+        r"'(?s)const FACTS: \[&str; (\d+)\] = \[(.*?)\];'",
+        "-cmatch ('^WINFACT-' + [regex]::Escape($name) + '=') }).Count -eq 1",
+        "'{0} of {1} fact names seen once' -f $factOnce.Count, $factExpected",
+        "if (($factNames.Count -ne $factExpected) -or ($factOnce.Count -ne $factExpected) -or ($factLines.Count -ne $factExpected)) { throw",
+    ] {
+        assert!(windows.contains(needed), "the counting step does not contain `{needed}`");
+    }
+}
+
+/// The fact tests run once in the job: each is ignored, so that the step that runs every test of the engine's crate
+/// passes over it, and no other step asks for ignored tests.
+#[test]
+fn the_fact_tests_are_run_by_no_step_but_the_one_that_asks_for_them() {
+    let source = fs::read_to_string(root().join(FACT_FILE)).unwrap();
+    let ignored = source.lines().filter(|line| line.starts_with("#[ignore = ")).count();
+    assert_eq!(ignored, test_functions(&source).len(), "a fact test is not ignored");
+    let (_, windows) = check_jobs();
+    assert!(windows.matches("--ignored").count() <= 1, "a second step runs ignored tests");
+    assert!(!windows.contains("--include-ignored"), "a step runs the ignored tests with the others");
+}
+
+/// The crates that do not depend on the operating system are run whole on Windows (decision 0115), each into a log of
+/// its own (not the shared log, so that a named test is still counted only from the step that is meant to run it), and
+/// the counting step demands a number of passed tests of each and no failed one.
+#[test]
+fn the_windows_job_counts_the_tests_of_every_suite_that_does_not_depend_on_the_system() {
+    let (_, windows) = check_jobs();
+    // The floors are pinned here as numbers: lowering one is a change of two files. They are what ran to ok on the
+    // runner in a green run (51205016144, 2026-12-23; run 51194727458 counted the same). tenawa-core is one less than before decision 0116: the
+    // test that a changing tool is refused even when the table names it went with that rule (the table is the whole rule now).
+    const SUITE_FLOORS: [(&str, u32); 6] = [
+        ("tenawa-core", 51),
+        ("tenawa-session", 122),
+        ("tenawa-agents", 100),
+        ("tenawa-alerts", 218),
+        ("tenawa-link", 158),
+        ("tenawa-tools", 448),
+    ];
+    let from = windows.find("$suiteFloors = [ordered]@{").expect("the table of the floors");
+    let floors = &windows[from..from + windows[from..].find("\n          }").unwrap()];
+    let written: Vec<&str> = floors.lines().skip(1).map(str::trim).collect();
+    let pinned: Vec<String> =
+        SUITE_FLOORS.iter().map(|(name, floor)| format!("'{name}' = {floor}")).collect();
+    assert_eq!(written, pinned, "the floors of the job are not the pinned ones");
+    for (name, _) in SUITE_FLOORS {
+        let run = format!(
+            "cargo test --no-fail-fast -p {name} 2>&1 | Tee-Object -FilePath (Join-Path $env:RUNNER_TEMP 'windows-suite-{name}.log') | Out-Null"
+        );
+        assert!(windows.lines().any(|line| line.trim() == run), "no step runs the whole of {name}");
+    }
+    for needed in [
+        r#"$path = Join-Path $env:RUNNER_TEMP "windows-suite-$crate.log""#,
+        r"$passed = @($suiteLog | Where-Object { $_ -match '^test .+ \.\.\. ok$' }).Count",
+        r"$broke = @($suiteLog | Where-Object { $_ -match '^test .+ \.\.\. FAILED$' }).Count",
+        "if (($passed -lt $suiteFloors[$crate]) -or ($broke -gt 0)) { $suiteShort += $crate }",
+        "if ($suiteShort.Count -gt 0) { throw",
+    ] {
+        assert!(windows.contains(needed), "the counting step does not contain `{needed}`");
+    }
+}
+
+/// The step that runs the suites of the six crates, as the review read it (its lines that are not comments), has this
+/// SHA-256. Its tests had never run on Windows and the log of the job is public, so what the step prints is what was
+/// reviewed: the counts, the names of failed tests and hidden failure text.
+const SUITES_STEP_SHA256: &str = "96c6ac65e9d7f639c860add873d24fe611ca5201e9b9d54a37d922f8b3e2931e";
+
+#[test]
+fn the_step_of_the_suites_prints_nothing_but_what_was_reviewed() {
+    let (_, windows) = check_jobs();
+    let step = windows
+        .split("\n      - ")
+        .find(|step| step.starts_with("name: Every test of the six crates"))
+        .expect("the step of the suites");
+    assert_eq!(
+        sha256_hex(step.as_bytes()),
+        SUITES_STEP_SHA256,
+        "the step of the suites changed; it is what keeps untried test output out of the public log. If the change \
+         is on purpose, review what the step prints and put the new SHA-256 in SUITES_STEP_SHA256"
+    );
+    // The counting step reads the same files, for their counts and nothing else.
+    let read: Vec<&str> = windows.lines().map(str::trim).filter(|line| line.contains("$suiteLog")).collect();
+    assert_eq!(
+        read,
+        [
+            "$suiteLog = @()",
+            "if (Test-Path -LiteralPath $path) { $suiteLog = @(Get-Content -LiteralPath $path) }",
+            r"$passed = @($suiteLog | Where-Object { $_ -match '^test .+ \.\.\. ok$' }).Count",
+            r"$broke = @($suiteLog | Where-Object { $_ -match '^test .+ \.\.\. FAILED$' }).Count",
+        ],
+        "the counting step does something else with the output of the suites"
+    );
+}
+
+/// The output of the suites lies in files of the runner's temporary folder, unhidden. Only the step that writes them and
+/// the counting step may reach them: a step of its own that printed them would pass every guard of those two. So every
+/// other part of the job names a file of that folder by one of the reviewed names, and never the folder as a whole.
+#[test]
+fn no_other_step_of_the_windows_job_reaches_the_files_of_the_suites() {
+    const OTHER_FILES: [&str; 6] = [
+        "engine.zip",
+        "engine",
+        "windows-tests.log",
+        "windows-facts.log",
+        "windows-hiding-tests.log",
+        "windows-ended-hidden-tests.log",
+    ];
+    let (_, windows) = check_jobs();
+    assert!(!windows.contains("runner.temp"), "the job reaches the temporary folder through an expression");
+    let mut allowed = 0;
+    for step in windows.split("\n      - ") {
+        if step.starts_with("name: Every test of the six crates") {
+            allowed += 1;
+            continue;
+        }
+        if step.starts_with("name: The tests that must have run, counted") {
+            allowed += 1;
+            // (What it does with what it reads there is held by the guard of the suites step.)
+            let named: Vec<&str> =
+                step.lines().map(str::trim).filter(|line| line.contains("windows-suite")).collect();
+            assert_eq!(named, [r#"$path = Join-Path $env:RUNNER_TEMP "windows-suite-$crate.log""#]);
+            continue;
+        }
+        assert!(!step.contains("windows-suite"), "a step names the files of the suites: {step}");
+        for after in step.split("RUNNER_TEMP").skip(1) {
+            let file = after.strip_prefix(" '").and_then(|rest| rest.split('\'').next());
+            assert!(
+                file.is_some_and(|file| OTHER_FILES.contains(&file)),
+                "a step reaches the temporary folder other than by a reviewed file: {step}"
+            );
+        }
+    }
+    assert_eq!(allowed, 2, "the suites step and the counting step");
+}
+
+/// The failures of the fact tests and of the tests of the Windows space may quote anything, and the log of the job is
+/// public: each puts the hiding of panic texts in before anything else.
+#[test]
+fn the_tests_that_may_quote_anything_hide_their_panics_first() {
+    let facts = fs::read_to_string(root().join(FACT_FILE)).unwrap();
+    for (name, body) in test_functions(&facts) {
+        assert_eq!(body.lines().nth(1).map(str::trim), Some("let bench = Bench::start();"), "{name}");
+    }
+    assert!(
+        facts.contains("fn start() -> Bench {\n        hide_panics_from_the_public_log();\n"),
+        "`Bench::start` does not put the hiding in first"
+    );
+    let space = fs::read_to_string(root().join("crates/tenawa-testkit/tests/windows_space.rs")).unwrap();
+    let tests = test_functions(&space);
+    assert!(tests.len() >= 9, "the tests of the Windows space were not read: {}", tests.len());
+    for (name, body) in tests {
+        assert_eq!(body.lines().nth(1).map(str::trim), Some("hide_panics_from_the_public_log();"), "{name}");
+    }
+}
+
+/// No fact test can take longer than the time limit of the job weighs it at: everything a test waits for is asked
+/// through `Bench::fact` or `Bench::in_time`, which stop at the one limit of the test.
+#[test]
+fn everything_a_fact_test_waits_for_is_inside_the_limit_of_the_test() {
+    let source = fs::read_to_string(root().join(FACT_FILE)).unwrap();
+    for needed in [
+        "tokio::time::timeout_at(self.until, asked)",
+        "let until = tokio::time::Instant::now() + TEST_LIMIT;",
+        "let value = self.in_time(asked).await",
+    ] {
+        assert!(source.contains(needed), "the fact tests do not contain `{needed}`");
+    }
+    for (name, body) in test_functions(&source) {
+        let code: String = body.chars().filter(|c| !c.is_whitespace()).collect();
+        for statement in code.split(';').filter(|statement| statement.contains(".await")) {
+            assert!(
+                statement.contains(".fact(") || statement.contains(".in_time("),
+                "`{name}` waits outside its limit: {statement}"
+            );
+        }
+    }
+}
+
+/// Decision 0115 allows the tests to send methods to the engine, and lists them: the list is what the fact tests
+/// send, no more and no less. (The public copy of this repository has no `docs/`: nothing is compared there.)
+#[test]
+fn the_decision_lists_exactly_the_methods_the_fact_tests_send() {
+    let documents = root().join("docs");
+    if !documents.is_dir() {
+        println!("SKIPPED: this tree has no documents");
+        return;
+    }
+    let source = fs::read_to_string(root().join(FACT_FILE)).unwrap();
+    let code: String = source
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("//"))
+        .collect::<String>()
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
+    let mut sent = std::collections::BTreeSet::new();
+    for rest in code.split("engine.").skip(1) {
+        let name: String = rest.chars().take_while(|c| c.is_ascii_lowercase() || *c == '_').collect();
+        if !rest[name.len()..].starts_with('(') {
+            continue;
+        }
+        sent.insert(match name.as_str() {
+            "hello" => "hello",
+            "run" => "terminal.run",
+            "read" => "terminal.read",
+            "get" => "terminal.get",
+            "send" => "terminal.send",
+            "keys" => "terminal.keys",
+            "interrupt" => "terminal.interrupt",
+            "kill" => "terminal.kill",
+            "remove" => "terminal.rm",
+            "label" => "terminal.label",
+            "wait" => "terminal.wait",
+            "subscribe" => "events.subscribe",
+            "call" => continue,
+            other => {
+                panic!("the fact tests call `engine.{other}`: say here which method of the engine it sends")
+            }
+        });
+    }
+    sent.extend(code.split(".call(\"").skip(1).map(|rest| rest.split('"').next().unwrap()));
+    let decision = fs::read_to_string(documents.join(
+        "tracking/decisions/0115-the-tests-of-the-windows-check-job-may-send-the-writing-methods-to-the-engine-of-their-own-test-space.md",
+    ))
+    .unwrap();
+    let listed: std::collections::BTreeSet<&str> = decision
+        .lines()
+        .find_map(|line| line.strip_prefix("1. ")?.split_once("전부):"))
+        .expect("item 1 of the decision lists the methods")
+        .1
+        .split('`')
+        .skip(1)
+        .step_by(2)
+        .collect();
+    assert_eq!(listed, sent, "the methods of decision 0115 are not the ones the fact tests send");
 }
 
 /// The test functions of a Rust file and their bodies: a `#[test]` or `#[tokio::test..]` attribute, then more attribute
@@ -3181,8 +3473,8 @@ fn the_windows_job_counts_the_eight_tests_of_the_start_of_the_engine_and_demands
     );
 }
 
-/// The real `tenawa.exe serve`, through the rig, at the ordinary level: the twenty-two tests of `windows_serve.rs`
-/// (seventeen of the service, two of the command line at the ordinary level and three building blocks that they stand on) and the
+/// The real `tenawa.exe serve`, through the rig, at the ordinary level: the thirty-nine tests of `windows_serve.rs`
+/// (twenty-four of the service, two of the command line at the ordinary level and three building blocks that they stand on) and the
 /// tests of the client and of the pipe that came before them are counted by name, and each of them says its fixed
 /// lines, which the counting step DEMANDS (a test that ran to `ok` without one of them fails the step). The lines that
 /// may say `unknown` are five, and no other test of the file says it. The commands that run the three files are the
@@ -3208,9 +3500,19 @@ fn the_windows_job_runs_the_real_service_and_demands_the_lines_of_its_tests() {
                 ("serve_at_medium_answers_status_over_its_pipe", &["SERVE-STATUS="]),
                 ("overview_and_look_answer_over_the_cli_at_medium", &["OVERVIEW-LOOK="]),
                 (
-                    "a_changing_tool_through_the_service_is_refused_with_unsupported_and_the_screen_does_not_change",
+                    "a_tool_that_windows_does_not_offer_is_refused_and_the_screen_does_not_change",
                     &["CHANGING-TOOLS="],
                 ),
+                ("what_is_said_into_a_command_prompt_is_run_and_look_shows_it", &["SAY-CMD="]),
+                (
+                    "what_is_said_into_powershell_is_run_and_the_history_file_is_asked_about",
+                    &["SAY-POWERSHELL="],
+                ),
+                ("keys_that_are_pressed_type_a_line_that_the_session_runs", &["PRESS-KEYS="]),
+                ("stop_turn_stops_a_running_program_of_a_session", &["STOP-TURN="]),
+                ("end_session_leaves_no_process_of_the_session", &["END-SESSION="]),
+                ("keep_alive_answers_for_a_session_on_windows", &["KEEP-ALIVE="]),
+                ("say_to_a_hidden_session_answers_an_inside_caller_as_everywhere", &["SAY-HIDDEN="]),
                 ("hide_marks_the_session_and_the_command_line_shows_it_as_hidden", &["HIDE="]),
                 ("a_cli_at_high_talks_to_the_service_at_medium", &["CLI-AT-HIGH="]),
                 (
@@ -3237,7 +3539,7 @@ fn the_windows_job_runs_the_real_service_and_demands_the_lines_of_its_tests() {
                 ("serve_says_once_that_the_engine_program_is_not_on_the_path", &["ENGINE-NO-PROGRAM="]),
                 ("nothing_listens_on_tcp_or_udp_while_serve_runs", &["NO-LISTENER="]),
                 ("the_serve_command_refuses_in_an_elevated_window_and_makes_nothing", &["SERVE-AT-HIGH="]),
-                ("stdio_mcp_lists_only_the_reading_tools_and_look_answers", &["STDIO-MCP="]),
+                ("stdio_mcp_lists_only_the_tools_of_the_table_and_look_answers", &["STDIO-MCP="]),
                 ("doctor_at_medium_names_an_engine_started_as_administrator", &["DOCTOR-AT-MEDIUM="]),
                 (
                     "the_store_that_the_elevated_test_made_opens_in_the_command_line_at_medium",
@@ -3250,6 +3552,37 @@ fn the_windows_job_runs_the_real_service_and_demands_the_lines_of_its_tests() {
                 (
                     "a_setting_that_the_elevated_test_wrote_is_read_by_the_command_line_at_medium",
                     &["SETTINGS-AT-MEDIUM="],
+                ),
+                (
+                    "a_batch_file_agent_gets_no_prompt_at_its_start_and_a_prompt_said_later_is_no_command",
+                    &["BATCH-PROMPT="],
+                ),
+                (
+                    "a_batch_file_does_not_run_the_program_of_that_name_in_the_session_folder",
+                    &["BATCH-FOLDER="],
+                ),
+                ("a_batch_file_that_ends_at_once_is_a_failed_start_and_leaves_no_session", &["BATCH-ENDED="]),
+                (
+                    "new_project_starts_an_agent_by_its_full_path_and_no_name_leaves_the_root",
+                    &["NEW-PROJECT="],
+                ),
+                (
+                    "the_row_of_an_agent_that_a_batch_file_starts_with_a_script_names_the_agent",
+                    &["SCRIPT-ROW="],
+                ),
+                ("open_terminal_opens_the_shell_of_the_engine_and_types_the_command", &["OPEN-TERMINAL="]),
+                (
+                    "the_home_folder_is_the_profile_folder_and_conversations_under_it_are_found",
+                    &["HOME-FOLDER="],
+                ),
+                ("new_branch_makes_a_work_folder_with_git_and_starts_an_agent_in_it", &["NEW-BRANCH="]),
+                (
+                    "a_program_gets_no_prompt_at_its_start_and_the_prompt_said_later_is_typed_text",
+                    &["EXE-PROMPT="],
+                ),
+                (
+                    "args_with_a_character_of_the_command_prompt_are_refused_for_a_program_and_others_arrive_exact",
+                    &["EXE-ARGS="],
                 ),
             ],
         ),
@@ -3367,7 +3700,7 @@ fn the_windows_job_runs_the_real_service_and_demands_the_lines_of_its_tests() {
                     );
                     assert!(arm.find("scene.say(").unwrap() < body.find("scene.say(&line)").unwrap());
                     judge_text.as_str()
-                } else if *name == "stdio_mcp_lists_only_the_reading_tools_and_look_answers" {
+                } else if *name == "stdio_mcp_lists_only_the_tools_of_the_table_and_look_answers" {
                     // The line is made by the judge of the kit (tested on every system) and the test prints it, with
                     // what the server did when its input closed; a failure of the judge is the failure of the test.
                     assert!(
@@ -3466,7 +3799,7 @@ fn the_windows_job_runs_the_real_service_and_demands_the_lines_of_its_tests() {
     // the `fn`), so a test of the other kind is seen too.
     let text = fs::read_to_string(root().join("crates/tenawa/tests/windows_serve.rs")).unwrap();
     let in_file = test_functions(&text);
-    assert_eq!(in_file.len(), 22, "{:?}", in_file.iter().map(|(name, _)| name).collect::<Vec<_>>());
+    assert_eq!(in_file.len(), 39, "{:?}", in_file.iter().map(|(name, _)| name).collect::<Vec<_>>());
     for (name, _) in &in_file {
         assert!(demanded.contains(&format!("'{name}' = @(")), "`{name}` has no demanded line");
     }
@@ -3544,16 +3877,30 @@ fn the_windows_job_runs_the_real_service_and_demands_the_lines_of_its_tests() {
     );
     // The job has the time for the serial tests of the real service when each of them runs into the limits of 90 s
     // twice (the service is not ready, then a command does not answer), which is 3.5 minutes apiece. The file has
-    // twenty-two tests (the stdio MCP test and the doctor test among them wait at most 90 s for each answer, so they
-    // too are two limits of 90 s at the worst), and the eight tests of the start of the engine
-    // (`crates/tenawa-engine/tests/windows_start.rs`) are weighed the same although their longest
-    // waits are far shorter: 30 x 3.5 = 105 minutes. A cold build and the steps before the tests take up to 30 more:
-    // 135. The floor is 138 (three minutes of what the sum does not know), and the limit of the job is 148, ten more
-    // than the floor (it was 134 for 121 before), so that a run that is red from end to end still ends with a summary
-    // instead of being cut off by the limit.
-    const PLANNED_TESTS: u32 = 22 + 8;
-    let worst_minutes = (PLANNED_TESTS * 7).div_ceil(2) + 30;
-    assert_eq!(worst_minutes, 135, "the arithmetic of the time of the Windows job changed");
+    // thirty-nine tests (the stdio MCP test and the doctor test among them wait at most 90 s for each answer, so they
+    // too are two limits of 90 s at the worst). The eight tests of the start of the engine
+    // (`crates/tenawa-engine/tests/windows_start.rs`) and the seventeen fact tests (`windows_facts.rs` beside it, run
+    // one after the other, 150 s for the facts of each) are weighed the same although their longest waits are shorter:
+    // 64 x 3.5 = 224 minutes. A cold build and the steps before the tests take up to 30 more, and the step that runs
+    // the suites of the six crates is budgeted 20 (the whole job took 8 and 7 minutes on 2026-12-22): 274. The floor is
+    // 277 (three minutes of what the sum does not know), and the limit of the job is 287, ten more than the floor, so
+    // that a run that is red from end to end still ends with a summary instead of being cut off.
+    const FACT_TESTS: u32 = 17;
+    const SUITE_MINUTES: u32 = 20;
+    let facts = fs::read_to_string(root().join("crates/tenawa-engine/tests/windows_facts.rs")).unwrap();
+    assert_eq!(test_functions(&facts).len(), FACT_TESTS as usize, "a fact test was added or left");
+    // No fact test can take longer than it is weighed at: its facts share a limit, and the start and the stop of its
+    // engine take at most a minute.
+    let shared: u32 = facts
+        .split("const TEST_LIMIT: Duration = Duration::from_secs(")
+        .nth(1)
+        .and_then(|rest| rest.split(')').next())
+        .and_then(|seconds| seconds.parse().ok())
+        .expect("the limit of the facts of one test");
+    assert!(shared + 60 <= 210, "a fact test may take {shared} s and its engine, more than 3.5 minutes");
+    const PLANNED_TESTS: u32 = 39 + 8 + FACT_TESTS;
+    let worst_minutes = (PLANNED_TESTS * 7).div_ceil(2) + 30 + SUITE_MINUTES;
+    assert_eq!(worst_minutes, 274, "the arithmetic of the time of the Windows job changed");
     let limit: u32 = windows
         .lines()
         .find_map(|line| line.trim().strip_prefix("timeout-minutes:"))
@@ -3572,6 +3919,34 @@ fn the_windows_job_runs_the_real_service_and_demands_the_lines_of_its_tests() {
         !code.contains("TENAWA_DATA_DIR") && !code.contains("LOCALAPPDATA") && !code.contains("temp_dir()"),
         "a test names a folder of its own: the folders are the space's"
     );
+}
+
+/// The counting step demands, for each test of the real service, a fixed text; a test that ran to `ok` without it fails
+/// the step. The table above compares only the start of a line, so a test whose words changed after the word and the
+/// job's text did not would pass here and fail on the runner: the WHOLE demanded text must be in the body of its test.
+/// (Where a line has a part that is only known at run time, the job demands what stands before it.)
+#[test]
+fn every_line_that_the_job_demands_of_the_real_service_is_a_text_that_its_test_holds() {
+    let workflow = fs::read_to_string(root().join(".github/workflows/check.yml")).unwrap();
+    let from = workflow.find("$demanded = @{").expect("the table of the demanded lines");
+    let demanded = &workflow[from..from + workflow[from..].find("\n          }").unwrap()];
+    let text = fs::read_to_string(root().join("crates/tenawa/tests/windows_serve.rs")).unwrap();
+    let mut wrong = Vec::new();
+    let mut looked = 0;
+    for (name, body) in test_functions(&text) {
+        let row = demanded
+            .lines()
+            .find_map(|line| line.trim().strip_prefix(&format!("'{name}' = @(")))
+            .unwrap_or_else(|| panic!("`{name}` has no demanded line"));
+        for line in row.split('\'').skip(1).step_by(2) {
+            looked += 1;
+            if !body.contains(line) {
+                wrong.push(format!("`{name}` holds no text `{line}`"));
+            }
+        }
+    }
+    assert!(looked >= 39, "the guard looked at {looked} lines only");
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
 /// What the tests of the real service print when they fail goes to the public log of the job. The text that a program
@@ -4024,8 +4399,8 @@ fn every_wait_of_the_tests_of_the_real_service_says_its_tries_and_its_last_answe
         }
     }
     assert_eq!(
-        waiting, 6,
-        "the waits of the file are the service, the screen (twice), the overview, the pipe and the answer of the stdio server"
+        waiting, 9,
+        "the waits of the file are the service, the screen (three), the program in front, the overview, the pipe, the answer of the stdio server and the file of a stand-in"
     );
     // Every scene of a test is given the word of the line of that test.
     let workflow = fs::read_to_string(root().join(".github/workflows/check.yml")).unwrap();
@@ -4042,6 +4417,7 @@ fn every_wait_of_the_tests_of_the_real_service_says_its_tries_and_its_last_answe
         // word, the same checks.)
         let mut scenes = calls_of(&body, "Scene::new(");
         scenes.extend(calls_of(&body, "Scene::with_engine_at_the_level_of_this_process("));
+        scenes.extend(calls_of(&body, "Scene::with_stand_ins("));
         assert!(!scenes.is_empty(), "`{name}` makes no scene");
         for (_, args) in scenes {
             assert_eq!(
@@ -4131,11 +4507,9 @@ fn the_tests_of_the_command_line_at_high_and_of_the_changing_tools_ask_what_they
         high.contains("overview_lists_the_session:"),
         "the high-level test does not say whether the list holds the session"
     );
-    let changing = body(
-        "a_changing_tool_through_the_service_is_refused_with_unsupported_and_the_screen_does_not_change",
-    );
+    let pressing = body("keys_that_are_pressed_type_a_line_that_the_session_runs");
     assert!(
-        changing.contains("\"--screen_token\", &token") && changing.contains("looked[\"screen_token\"]"),
+        pressing.contains("\"--screen_token\", &token") && pressing.contains("looked[\"screen_token\"]"),
         "`press` is not given the token of a `look`"
     );
     let kit = fs::read_to_string(root().join("crates/tenawa-testkit/src/serve_judge.rs")).unwrap();
@@ -4153,7 +4527,7 @@ fn the_tests_of_the_command_line_at_high_and_of_the_changing_tools_ask_what_they
 fn the_summary_of_the_windows_job_copies_the_rig_lines_and_the_retry_line() {
     let (_, windows) = check_jobs();
     for needed in [
-        "if (($line -match '^(RIG|RETRY|INHERITED|JOB|GRANDCHILD|PIPE-AT-MEDIUM|ENGINE-AT-MEDIUM|SHUTDOWN)=') -or ($line -match '^RIG-TOKENS ') -or ($line -match '^(SERVE-STATUS|OVERVIEW-LOOK|CHANGING-TOOLS|HIDE|CLI-AT-HIGH|SERVICE-PIPE|NAME-TAKEN|SECOND-SERVE|NO-SERVICE|REMOTE|SERVE-SHUTDOWN|ENGINE-START-SELF|ENGINE-AFTER-SERVE|ENGINE-START-NONE|ENGINE-NO-PROGRAM|NO-LISTENER|SERVE-AT-HIGH|STORE-AT-MEDIUM|VALUE-AT-HIGH|SETTINGS-AT-MEDIUM|STDIO-MCP|DOCTOR-AT-MEDIUM|SERVE-REFUSAL|MASKS|WEDGE|RESTART-WITH-CLIENT|LARGE-ANSWER|LARGE-ANSWER-WAITS|LARGE-ANSWER-UNREAD-AT-RETURN|SETTLE-SENDS-NOTHING|CARRIES|BUSY|PIPE-LOST|STOP-REQUEST)=') -or ($line -match 'failed: (SETTLE-SENDS-NOTHING|CARRIES|LARGE-ANSWER|LARGE-ANSWER-WAITS|BUSY|PIPE-LOST|STOP-REQUEST)=') -or ($line -match '^(CLIENT-TALKS|CLIENT-REFUSES|NO-VALUE|NO-PIPE|BUSY-FREED|BUSY-STAYS|CASE-NOT-BUILT) ') -or ($line -match '^(ENGINE-STARTED|ENGINE-OUTLIVES-STARTER|ENGINE-SURVIVES-CTRL-BREAK|ALREADY-RUNNING|SECOND-SERVER-START|NO-PROGRAM|START-NAME-TAKEN|ENGINE-ENVIRONMENT)=')) {",
+        "if (($line -match '^(RIG|RETRY|INHERITED|JOB|GRANDCHILD|PIPE-AT-MEDIUM|ENGINE-AT-MEDIUM|SHUTDOWN)=') -or ($line -match '^RIG-TOKENS ') -or ($line -match '^(SERVE-STATUS|OVERVIEW-LOOK|CHANGING-TOOLS|SAY-CMD|SAY-POWERSHELL|PRESS-KEYS|STOP-TURN|END-SESSION|KEEP-ALIVE|SAY-HIDDEN|HIDE|CLI-AT-HIGH|SERVICE-PIPE|NAME-TAKEN|SECOND-SERVE|NO-SERVICE|REMOTE|SERVE-SHUTDOWN|ENGINE-START-SELF|ENGINE-AFTER-SERVE|ENGINE-START-NONE|ENGINE-NO-PROGRAM|NO-LISTENER|SERVE-AT-HIGH|STORE-AT-MEDIUM|VALUE-AT-HIGH|SETTINGS-AT-MEDIUM|BATCH-PROMPT|BATCH-FOLDER|BATCH-ENDED|NEW-PROJECT|SCRIPT-ROW|OPEN-TERMINAL|HOME-FOLDER|NEW-BRANCH|EXE-PROMPT|EXE-ARGS|STDIO-MCP|DOCTOR-AT-MEDIUM|SERVE-REFUSAL|MASKS|WEDGE|RESTART-WITH-CLIENT|LARGE-ANSWER|LARGE-ANSWER-WAITS|LARGE-ANSWER-UNREAD-AT-RETURN|SETTLE-SENDS-NOTHING|CARRIES|BUSY|PIPE-LOST|STOP-REQUEST)=') -or ($line -match 'failed: (SETTLE-SENDS-NOTHING|CARRIES|LARGE-ANSWER|LARGE-ANSWER-WAITS|BUSY|PIPE-LOST|STOP-REQUEST)=') -or ($line -match '^(CLIENT-TALKS|CLIENT-REFUSES|NO-VALUE|NO-PIPE|BUSY-FREED|BUSY-STAYS|CASE-NOT-BUILT) ') -or ($line -match '^(ENGINE-STARTED|ENGINE-OUTLIVES-STARTER|ENGINE-SURVIVES-CTRL-BREAK|ALREADY-RUNNING|SECOND-SERVER-START|NO-PROGRAM|START-NAME-TAKEN|ENGINE-ENVIRONMENT)=')) {",
         "$retryNames = @('a_file_held_open_is_replaced_after_a_retry')",
         "$lineNames = @($rigNames) + @($retryNames) + @($serviceNames) + @($serveNames) + @($startNames)",
         "$infoNames = @('an_administrators_owned_file_with_the_exact_list_is_taken_back')",
@@ -4627,7 +5001,7 @@ fn what_a_test_step_of_the_windows_job_reports_is_not_hidden_by_the_step() {
             );
         }
     }
-    assert_eq!(tested, 8, "the eight test steps");
+    assert_eq!(tested, 10, "the ten test steps");
     // The counting step fails the job, it does not just print.
     assert!(windows.contains("throw \"these tests did not run to `ok`"));
 }

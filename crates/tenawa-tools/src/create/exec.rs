@@ -56,7 +56,9 @@ pub(crate) async fn ran(
         "timeout": limit.as_secs_f64(),
     });
     let answer = engine.call("machine.exec", params, Some(limit + ANSWER_MARGIN)).await?;
+    // The program's file name: a full path may name a folder of the account.
     let program = argv.first().copied().unwrap_or_default();
+    let program = program.rsplit(['/', '\\']).next().unwrap_or(program);
     if answer.get("timed_out").and_then(Value::as_bool) == Some(true) {
         return Err(ToolError::new(
             ErrorCode::Timeout,

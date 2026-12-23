@@ -126,7 +126,7 @@ impl Running {
         let log = Log::to(said.clone(), Arc::new(SystemClock));
         let task = tokio::spawn({
             let seam = seam.clone();
-            async move { serve_after_the_integrity_rule(&process, log, &*seam, Profile::LocalReadOnly).await }
+            async move { serve_after_the_integrity_rule(&process, log, &*seam, Profile::Local).await }
         });
         let running = Running { task, seam, said, folder };
         match running.ready().await {
@@ -279,7 +279,7 @@ async fn a_name_that_is_taken_stops_the_listener_and_the_message_holds_no_name()
     let log = Log::to(said.clone(), Arc::new(SystemClock));
     let ended = tokio::time::timeout(
         Duration::from_secs(60),
-        serve_after_the_integrity_rule(&process, log, &seam, Profile::LocalReadOnly),
+        serve_after_the_integrity_rule(&process, log, &seam, Profile::Local),
     )
     .await
     .expect("the service went on although the name was taken");
@@ -378,8 +378,7 @@ async fn a_second_serve_on_the_same_folder_says_already_running() {
     let process = process_in(&service.folder.0, IntegrityReading::Level(Integrity::Medium));
     let seam = WindowsSeam::new(process.dirs());
     let log = Log::to(std::io::sink(), Arc::new(SystemClock));
-    let error =
-        serve_after_the_integrity_rule(&process, log, &seam, Profile::LocalReadOnly).await.unwrap_err();
+    let error = serve_after_the_integrity_rule(&process, log, &seam, Profile::Local).await.unwrap_err();
     assert!(matches!(error, ServeError::AlreadyRunning(_)), "{error}");
     service.stop().await.unwrap();
 }

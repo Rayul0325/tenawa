@@ -897,7 +897,9 @@ async fn an_outside_caller_is_not_told_where_tenawas_files_are() {
         ..bench
     };
     bench.agent("api", Some("idle"));
-    let data_dir = bench.store.data_dir().display().to_string();
+    // As it stands inside a JSON text: the backslashes of Windows are doubled there.
+    let quoted = json!(bench.store.data_dir().display().to_string()).to_string();
+    let data_dir = quoted.trim_matches('"').to_string();
     std::fs::write(bench.store.data_dir().join("marks.json"), "{ not json").unwrap();
     std::fs::remove_file(bench.store.data_dir().join("history.jsonl")).ok();
     std::fs::create_dir_all(bench.store.data_dir().join("alerts.jsonl")).unwrap();

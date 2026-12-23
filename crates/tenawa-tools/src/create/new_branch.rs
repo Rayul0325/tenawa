@@ -25,17 +25,20 @@
 
 use super::exec::{Ran, ran};
 use super::folders::{Home, MAX_FOLDER_CHARS, already_there, must_be_there, shown, taken};
+use super::programs::Programs;
 use super::session::{
     AGENT, PROMPT, agent_started, handed_over, left_in_place, noted, planned, sentence, session_json,
+    the_command_prompt_reads, without_the_folder,
 };
+use super::words;
 use crate::input::invalid;
 use crate::read::MAX_HOST_CHARS;
 use crate::{BoxFuture, Call, Input, InputSpec, Kind, Place, Tool};
 use serde_json::json;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
-use tenawa_core::{ErrorCode, ToolError, ToolResult};
-use tenawa_engine::Engine;
+use tenawa_core::{ErrorCode, System, ToolError, ToolResult};
+use tenawa_engine::{Engine, ProgramFile};
 
 /// The longest branch name an input may carry, in characters.
 const MAX_BRANCH_CHARS: usize = 200;
@@ -71,6 +74,7 @@ const TIME_LIMIT: Duration = Duration::from_secs(400);
 /// whatever repository they are about.
 pub(crate) struct NewBranch {
     pub(crate) home: Home,
+    pub(crate) programs: Programs,
     pub(crate) one_at_a_time: tokio::sync::Mutex<()>,
 }
 
@@ -122,15 +126,30 @@ impl Tool for NewBranch {
                 return handed_over(call, &host, &input).await;
             }
             call.aim_at(Some(call.host()), None);
-            let launch = planned(call, &input, false)?;
+            let planned = planned(call, &input, false, &self.programs)?;
             let repo = self.home.resolve("repo", input.required_text("repo")?)?;
+            // The work folder is made beside the repository, and git gets its path as an argument.
+            if self.programs.system() == System::Windows && the_command_prompt_reads(&shown(&repo)) {
+                return Err(unreadable_path());
+            }
             must_be_there(&repo)?;
             let branch = input.required_text("branch")?;
-            let git = Git { engine: call.engine(), folder: &repo };
+            // Before git is run with it: the name is an argument on git's command line.
+            if self.programs.system() == System::Windows && the_command_prompt_reads(branch) {
+                return Err(invalid(
+                    "On Windows a `branch` that holds `&`, `|`, `<`, `>`, `^`, `%`, `!`, a double quote or a line break is refused: the name is an argument on git's command line, and what stands in front of git may hand it to the command prompt, which would read it as a command. Nothing was started.",
+                ));
+            }
+            let program = git_program(&self.programs)?;
+            let git = Git { engine: call.engine(), folder: &repo, program: &program };
 
             let main = git.main_folder().await?;
             git.takes_branch_name(branch).await?;
             let folder = beside(&main, branch)?;
+            // The main folder is as git named it, which need not be what `repo` said.
+            if self.programs.system() == System::Windows && the_command_prompt_reads(&shown(&folder)) {
+                return Err(unreadable_path());
+            }
 
             let one_at_a_time = self.one_at_a_time.lock().await;
             if taken(&folder) {
@@ -157,11 +176,11 @@ impl Tool for NewBranch {
             }
             drop(one_at_a_time);
 
-            match agent_started(call, &launch, &folder, None).await {
+            match agent_started(call, &planned, &folder, None).await {
                 Ok(terminal) => Ok(json!({
                     "folder": shown(&folder),
                     "branch": branch,
-                    "session": session_json(call, &terminal, &launch, &folder),
+                    "session": session_json(call, &terminal, &planned.launch, &folder),
                 })),
                 Err(not_started) if not_started.may_run => {
                     Err(left_in_place(not_started.error, &format!("The work folder {}", shown(&folder))))
@@ -182,17 +201,44 @@ impl Tool for NewBranch {
     }
 }
 
+/// The refusal of Windows for a repository whose path, or whose work folder beside it, holds a
+/// character the command prompt reads. The path is not said.
+fn unreadable_path() -> ToolError {
+    invalid(
+        "On Windows no work folder is made when the path of the repository (or of the folder it would get beside it) holds `&`, `|`, `<`, `>`, `^`, `%`, `!`, a double quote or a line break: git gets that path as an argument, and what stands in front of git may hand it to the command prompt, which would read it as a command. Nothing was made.",
+    )
+}
+
+/// The git this computer runs. On Windows the full path of the `git.exe` of the
+/// service's search path, so that a file of that name in the repository is never
+/// what runs, and never a batch file, which would read the branch name as the
+/// command prompt does.
+fn git_program(programs: &Programs) -> ToolResult<String> {
+    match programs.file_of("git.exe") {
+        None => Ok("git".to_string()),
+        Some(Ok(ProgramFile::Native(path))) => Ok(path.display().to_string()),
+        Some(_) => Err(ToolError::new(
+            ErrorCode::EngineError,
+            "cannot make a branch: `git.exe` is not on the service's search path.",
+        )
+        .with_engine_kind(Some(words::PROGRAM_NOT_FOUND))),
+    }
+}
+
 /// git, run in one folder through the engine, always from an argument vector.
 struct Git<'a> {
     engine: &'a dyn Engine,
     folder: &'a Path,
+    program: &'a str,
 }
 
 impl Git<'_> {
     async fn git(&self, args: &[&str], limit: Duration) -> ToolResult<Ran> {
-        let mut argv = vec!["git"];
+        let mut argv = vec![self.program];
         argv.extend_from_slice(args);
-        ran(self.engine, &argv, self.folder, limit).await
+        ran(self.engine, &argv, self.folder, limit)
+            .await
+            .map_err(|error| without_the_folder(error, self.program, "git.exe"))
     }
 
     /// The main folder of the repository this folder belongs to: `not_git`
@@ -314,9 +360,11 @@ mod tests {
     #[test]
     fn the_work_folder_is_beside_the_main_folder_and_named_after_it_and_the_branch() {
         let beside_ = |main: &str, branch: &str| beside(Path::new(main), branch).map(|path| shown(&path));
-        assert_eq!(beside_("/w/repo", "fix").unwrap(), "/w/repo-fix");
-        assert_eq!(beside_("/w/repo", "feature/login/v2").unwrap(), "/w/repo-feature-login-v2");
-        assert_eq!(beside_("/w/my repo/", "x").unwrap(), "/w/my repo-x");
+        // The name joined to the folder with the separator of this system.
+        let in_w = |name: &str| shown(&Path::new("/w").join(name));
+        assert_eq!(beside_("/w/repo", "fix").unwrap(), in_w("repo-fix"));
+        assert_eq!(beside_("/w/repo", "feature/login/v2").unwrap(), in_w("repo-feature-login-v2"));
+        assert_eq!(beside_("/w/my repo/", "x").unwrap(), in_w("my repo-x"));
         // Whatever the branch holds, the folder is a single name beside the repository.
         let odd = beside(Path::new("/w/repo"), "a/../../b").unwrap();
         assert_eq!(odd.parent(), Some(Path::new("/w")));

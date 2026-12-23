@@ -1,6 +1,9 @@
 //! `new_project`: make a folder and start an agent in it.
 
-use super::folders::{Home, MAX_FOLDER_CHARS, already_there, must_be_there, shown};
+use super::folders::{
+    Home, MAX_FOLDER_CHARS, already_there, directly_under, must_be_there, shown, windows_name,
+};
+use super::programs::Programs;
 use super::session::{
     AGENT, AGENT_START_TIME, PROMPT, agent_started, disk_failure, handed_over, left_in_place, noted, planned,
     session_json,
@@ -12,13 +15,14 @@ use serde_json::json;
 use std::io::ErrorKind;
 use std::path::PathBuf;
 use std::time::Duration;
-use tenawa_core::ToolResult;
+use tenawa_core::{System, ToolResult};
 
 /// The longest folder name most file systems take, in bytes.
 const MAX_NAME_BYTES: usize = 255;
 
 pub(crate) struct NewProject {
     pub(crate) home: Home,
+    pub(crate) programs: Programs,
 }
 
 impl Tool for NewProject {
@@ -62,11 +66,18 @@ impl Tool for NewProject {
             }
             call.aim_at(Some(call.host()), None);
             // Everything that can be refused is refused before anything is made.
-            let launch = planned(call, &input, false)?;
-            let name = folder_name(input.required_text("name")?)?;
+            let planned = planned(call, &input, false, &self.programs)?;
+            let name = folder_name_by(self.programs.system(), input.required_text("name")?)?;
             let root = self.root(call, &input)?;
             must_be_there(&root)?;
             let folder = root.join(name);
+            // A second look at the path that was built: what is made is a folder directly under
+            // the root. A second line of defence that no input reaches, kept on purpose (and so
+            // no test fails without it): a name that passed `folder_name_by` has no separator, no
+            // `:` and is not `..`, and a link of that name is not followed (`create_dir` below).
+            if self.programs.system() == System::Windows && !directly_under(&root, &folder, name) {
+                return Err(invalid("`name` does not name a folder directly under `root`."));
+            }
             // Making it is the check: it fails when anything is there already
             // (a folder, a file, a link), so what is used is always a folder
             // this call made.
@@ -75,10 +86,10 @@ impl Tool for NewProject {
                 Err(error) if error.kind() == ErrorKind::AlreadyExists => return Err(already_there(&folder)),
                 Err(error) => return Err(disk_failure("make the folder", &folder, &error)),
             }
-            match agent_started(call, &launch, &folder, None).await {
+            match agent_started(call, &planned, &folder, None).await {
                 Ok(terminal) => Ok(json!({
                     "folder": shown(&folder),
-                    "session": session_json(call, &terminal, &launch, &folder),
+                    "session": session_json(call, &terminal, &planned.launch, &folder),
                 })),
                 Err(not_started) if not_started.may_run => {
                     Err(left_in_place(not_started.error, &format!("The folder {}", shown(&folder))))
@@ -109,12 +120,24 @@ impl NewProject {
             return self.home.resolve("root", root);
         }
         match &call.settings().projects_dir {
-            Some(projects) => self.home.resolve("projects_dir", &projects.display().to_string()),
+            Some(projects) => self.home.resolve_own("projects_dir", &projects.display().to_string()),
             None => Err(invalid(
                 "Give `root`: no projects folder has been chosen in the settings, and there is no other default.",
             )),
         }
     }
+}
+
+/// [`folder_name`], and on Windows also the names that a file system of
+/// Windows reads as something else than one folder of that name.
+fn folder_name_by(system: System, name: &str) -> ToolResult<&str> {
+    let name = folder_name(name)?;
+    if system == System::Windows && !windows_name(name) {
+        return Err(invalid(
+            "`name` must be one folder name: no `\\`, `/` or `:`, not a device name of Windows (such as `NUL`, `CON` or `COM1`), and not ending in a dot or a space.",
+        ));
+    }
+    Ok(name)
 }
 
 /// A single folder name: no separator, not `.` or `..`, no NUL and no other
@@ -157,6 +180,25 @@ mod tests {
             assert!(folder_name(name).is_err(), "{name:?}");
         }
         assert!(folder_name(&"가".repeat(85)).is_ok(), "255 bytes fit");
+    }
+
+    #[test]
+    fn by_the_rules_of_windows_a_name_that_is_not_one_folder_there_is_refused() {
+        for name in [
+            r"..\x", r"C:\x", r"a\b", "C:x", "a:stream", "NUL", "nul.txt", "Con", "COM1", "lpt9.log", "x.",
+            "x ",
+        ] {
+            let refused = folder_name_by(System::Windows, name).unwrap_err();
+            assert_eq!(refused.code, ErrorCode::InvalidInput, "{name:?}");
+        }
+        for name in ["app", "my app", "새 프로젝트", ".hidden", "a.b", "console", "com", "com10", "nullable"]
+        {
+            assert_eq!(folder_name_by(System::Windows, name).unwrap(), name);
+        }
+        // The other systems take what they took.
+        for name in [r"..\x", "a:b", "NUL", "x.", "x "] {
+            assert_eq!(folder_name_by(System::Unix, name).unwrap(), name);
+        }
     }
 
     #[test]

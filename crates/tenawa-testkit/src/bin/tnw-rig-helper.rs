@@ -18,6 +18,19 @@
 //!   a test in this very scratch folder started it (`tenawa_testkit::rig::require_parent`), because it sends a
 //!   signal to whatever it is told to; it is started without a console of its own, so that the console of the
 //!   test is never touched.
+//! - `args <file> [word...]`: write the words it was given (and its own path, and whether
+//!   `NoDefaultCurrentDirectoryInExePath` is set) into `<file>`, one per line in hexadecimal, and end.
+//! - `osc-status <stop-file>`: turn on the console's processing of escape sequences, write the status signal
+//!   `OSC 7501` with `state=working` and the word `TNWSENT`, and wait for the stop file (two minutes at most).
+//! - `spawn <file>`: start a `linger` child, write this process id and the child's into `<file>`, and wait for
+//!   `<file>.stop` (two minutes at most).
+//! - `linger <stop-file>`: wait for the stop file (two minutes at most).
+//! - `<something>.js`: the stand-in for a script that an interpreter runs: wait for `<something>.js.stop` (two
+//!   minutes at most).
+//!
+//! `args`, `osc-status`, `spawn`, `linger` and the script word are for the fact tests of the engine
+//! (`tenawa-engine/tests/windows_facts.rs`, decision 0115), which copy this program into their space under names
+//! of their own. They write only the files they are told to and end by themselves.
 
 use std::process::ExitCode;
 
@@ -42,7 +55,9 @@ mod windows {
     use std::time::{Duration, Instant};
     use tenawa_testkit::rig::{self, STAND_IN_EXIT, STAND_IN_LATE};
     use windows_sys::Win32::System::Console::{
-        AttachConsole, CTRL_BREAK_EVENT, FreeConsole, GenerateConsoleCtrlEvent, SetConsoleCtrlHandler,
+        AttachConsole, CTRL_BREAK_EVENT, ENABLE_PROCESSED_OUTPUT, ENABLE_VIRTUAL_TERMINAL_PROCESSING,
+        FreeConsole, GenerateConsoleCtrlEvent, GetConsoleMode, GetStdHandle, STD_OUTPUT_HANDLE,
+        SetConsoleCtrlHandler, SetConsoleMode,
     };
 
     /// The name the rig writes in its marker for the `break` word.
@@ -86,6 +101,12 @@ mod windows {
             Some("stand-in") => stand_in(),
             Some("break") => send_break(args.get(1)),
             Some("server") if args.get(1).map(String::as_str) == Some("start") => write_environment_names(),
+            Some("args") => write_words(args.get(1), args.get(2..).unwrap_or_default()),
+            Some("ask") => ask(args.get(1), args.get(2..).unwrap_or_default()),
+            Some("osc-status") => osc_status(args.get(1)),
+            Some("spawn") => spawn_and_linger(args.get(1)),
+            Some("linger") => args.get(1).map_or(ExitCode::from(2), |stop| linger(stop)),
+            Some(script) if script.ends_with(".js") => linger(&format!("{script}.stop")),
             other => {
                 say(&format!("tnw-rig-helper: unknown word {other:?}"));
                 ExitCode::from(2)
@@ -109,6 +130,101 @@ mod windows {
             Ok(()) => ExitCode::SUCCESS,
             Err(_) => ExitCode::from(3),
         }
+    }
+
+    /// The longest a waiting word of the fact tests stays when nobody makes its stop file.
+    const LINGER: Duration = Duration::from_secs(120);
+
+    fn linger(stop: &str) -> ExitCode {
+        let began = Instant::now();
+        while began.elapsed() < LINGER && !std::path::Path::new(stop).exists() {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        ExitCode::SUCCESS
+    }
+
+    /// `text` as a whole file that appears at once: written beside its place and renamed into it.
+    fn put_whole(file: &str, text: &str) -> std::io::Result<()> {
+        let part = format!("{file}.part");
+        std::fs::write(&part, text)?;
+        std::fs::rename(part, file)
+    }
+
+    fn hex(text: &str) -> String {
+        text.bytes().map(|byte| format!("{byte:02x}")).collect()
+    }
+
+    /// `args`: what reached this program, for a test to compare with what it sent.
+    fn write_words(file: Option<&String>, words: &[String]) -> ExitCode {
+        let (Some(file), Some(me)) = (file, me()) else {
+            return ExitCode::from(2);
+        };
+        let guarded = std::env::var_os("NoDefaultCurrentDirectoryInExePath").is_some();
+        let mut text = format!("exe={}\nguard={}\n", hex(&me.to_string_lossy()), u8::from(guarded));
+        for word in words {
+            text.push_str(&format!("arg={}\n", hex(word)));
+        }
+        match put_whole(file, &text) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(_) => ExitCode::from(3),
+        }
+    }
+
+    /// `ask`: `args`, then it reads one line as a program at a prompt does (the console shows what is typed only
+    /// while somebody reads), says that it read it and waits for its stop file (`<file>.stop`).
+    fn ask(file: Option<&String>, words: &[String]) -> ExitCode {
+        let written = write_words(file, words);
+        let Some(file) = file else {
+            return written;
+        };
+        say("TNWREADY");
+        let mut line = String::new();
+        if std::io::stdin().read_line(&mut line).is_err() {
+            return ExitCode::from(4);
+        }
+        say("TNWREAD");
+        linger(&format!("{file}.stop"))
+    }
+
+    /// `spawn`: a process with a child of its own, both of which write down who they are and wait.
+    fn spawn_and_linger(file: Option<&String>) -> ExitCode {
+        let (Some(file), Some(me)) = (file, me()) else {
+            return ExitCode::from(2);
+        };
+        let stop = format!("{file}.stop");
+        let child = Command::new(me).args(["linger", &stop]).stdin(Stdio::null()).spawn();
+        let Ok(child) = child else {
+            return ExitCode::from(3);
+        };
+        if put_whole(file, &format!("{}\n{}\n", std::process::id(), child.id())).is_err() {
+            return ExitCode::from(4);
+        }
+        linger(&stop)
+    }
+
+    /// `osc-status`: the status signal a coding agent writes, as a program with escape sequences turned on writes it.
+    fn osc_status(stop: Option<&String>) -> ExitCode {
+        let Some(stop) = stop else {
+            return ExitCode::from(2);
+        };
+        // SAFETY: no pointers; it gives a handle that is not closed by this program.
+        #[allow(unsafe_code)]
+        let output = unsafe { GetStdHandle(STD_OUTPUT_HANDLE) };
+        let mut mode = 0;
+        // SAFETY: `output` is the standard output handle; `mode` is a place for one u32.
+        #[allow(unsafe_code)]
+        let read = unsafe { GetConsoleMode(output, &mut mode) };
+        if read != 0 {
+            let wanted = mode | ENABLE_PROCESSED_OUTPUT | ENABLE_VIRTUAL_TERMINAL_PROCESSING;
+            // SAFETY: `output` is the standard output handle of this process's console.
+            #[allow(unsafe_code)]
+            let _ = unsafe { SetConsoleMode(output, wanted) };
+        }
+        let mut out = std::io::stdout();
+        let _ = write!(out, "\x1b]7501;state=working\x1b\\");
+        let _ = out.flush();
+        say("TNWSENT");
+        linger(stop)
     }
 
     fn tree(folder: Option<&String>) -> ExitCode {

@@ -1,6 +1,7 @@
 //! `start_session`: start an agent in a folder.
 
 use super::folders::{Home, MAX_FOLDER_CHARS, must_be_there};
+use super::programs::Programs;
 use super::session::{
     AGENT, AGENT_START_TIME, ARGS, PROMPT, SESSION_NAME, SESSION_NAME_ABOUT, agent_started, handed_over,
     planned, session_json,
@@ -12,6 +13,7 @@ use tenawa_core::ToolResult;
 
 pub(crate) struct StartSession {
     pub(crate) home: Home,
+    pub(crate) programs: Programs,
 }
 
 impl Tool for StartSession {
@@ -60,13 +62,13 @@ impl Tool for StartSession {
                 return handed_over(call, &host, &input).await;
             }
             call.aim_at(Some(call.host()), None);
-            let launch = planned(call, &input, true)?;
+            let planned = planned(call, &input, true, &self.programs)?;
             let folder = self.home.resolve("folder", input.required_text("folder")?)?;
             must_be_there(&folder)?;
-            let terminal = agent_started(call, &launch, &folder, input.text("name"))
+            let terminal = agent_started(call, &planned, &folder, input.text("name"))
                 .await
                 .map_err(|not_started| not_started.error)?;
-            Ok(session_json(call, &terminal, &launch, &folder))
+            Ok(session_json(call, &terminal, &planned.launch, &folder))
         })
     }
 }

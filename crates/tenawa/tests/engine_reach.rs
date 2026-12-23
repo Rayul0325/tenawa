@@ -3,7 +3,7 @@
 //! platform: on Windows the only command that talks to the engine by itself is `status` (and
 //! `doctor`, through it), and it sends `hello` and nothing else. Every other place that makes a
 //! direct client belongs to a command that Windows refuses up front (`NEEDS_UNIX`) or to the
-//! service, which runs on Windows in the shape that only reads (decision 0102). A new place fails
+//! service, which runs on Windows for this computer only (decisions 0102 and 0116). A new place fails
 //! here until it is decided.
 //!
 //! Starting the engine on Windows (`tenawa_engine::ensure_running` finds `herdr-core.exe` on `PATH` and
@@ -58,7 +58,7 @@ fn direct_users() -> Vec<String> {
 #[test]
 fn the_only_command_that_reaches_the_engine_without_the_service_is_status() {
     // Capture and the window commands need Unix; `status` is the one that is not refused there, and
-    // `serve` is not either (the service runs on Windows, in the shape that only reads: decision 0102).
+    // `serve` is not either (the service runs on Windows, for this computer only: decisions 0102 and 0116).
     assert_eq!(
         direct_users(),
         [
@@ -74,7 +74,7 @@ fn the_only_command_that_reaches_the_engine_without_the_service_is_status() {
     let commands = fs::read_to_string(root().join("crates/tenawa/src/cli/mod.rs")).unwrap();
     let refused = commands.split("const NEEDS_UNIX").nth(1).unwrap().split("];").next().unwrap();
     // The commands that use the engine on their own are refused on Windows, except `status` (and `serve`, which
-    // runs there in the shape that only reads and is no longer in the list).
+    // runs there for this computer only and is no longer in the list).
     for name in ["capture", "run", "attach"] {
         assert!(refused.contains(&format!("\"{name}\"")), "`{name}` is not refused on Windows any more");
     }

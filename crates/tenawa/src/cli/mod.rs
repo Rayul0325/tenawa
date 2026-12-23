@@ -187,8 +187,8 @@ pub fn commands() -> Vec<CommandSpec> {
 /// auto-start entry, engine) or open a terminal window, and the ones that
 /// join the service to another computer: none of them can work on Windows yet,
 /// and none of them may begin there (decision 0097). (`serve` is not among
-/// them: the service runs on Windows, in the shape that only reads, decision
-/// 0102.)
+/// them: the service runs on Windows, for this computer only, decisions 0102
+/// and 0116.)
 const NEEDS_UNIX: [&str; 8] = ["setup", "uninstall", "capture", "address", "join", "leave", "run", "attach"];
 
 /// The commands that manage the outside entrance of the service (its
@@ -253,10 +253,10 @@ fn refusal_words(refusal: Refusal, name: &str, lang: Lang) -> String {
         Refusal::NoOutsideEntrance => (
             lang.pick(
                 &format!(
-                    "`{PROGRAM} {name}` is for the outside entrance of the service, and the service on Windows has none: it serves this computer only, and only reads. Nothing was changed."
+                    "`{PROGRAM} {name}` is for the outside entrance of the service, and the service on Windows has none: it serves this computer only. Nothing was changed."
                 ),
                 &format!(
-                    "`{PROGRAM} {name}` 은 서비스의 바깥 입구를 다루는 명령인데, 윈도우의 서비스에는 바깥 입구가 없습니다. 이 컴퓨터만, 읽기만 합니다. 아무것도 바꾸지 않았습니다."
+                    "`{PROGRAM} {name}` 은 서비스의 바깥 입구를 다루는 명령인데, 윈도우의 서비스에는 바깥 입구가 없습니다. 이 컴퓨터만 서비스합니다. 아무것도 바꾸지 않았습니다."
                 ),
             )
             .to_string(),
@@ -265,10 +265,10 @@ fn refusal_words(refusal: Refusal, name: &str, lang: Lang) -> String {
         Refusal::NoChannel => (
             lang.pick(
                 &format!(
-                    "`{PROGRAM} mcp --channel` takes the alerts of a channel from the meeting of the service, and the service on Windows has no meeting: it serves this computer only, and only reads. `{PROGRAM} mcp` without `--channel` is not refused here. Nothing was started."
+                    "`{PROGRAM} mcp --channel` takes the alerts of a channel from the meeting of the service, and the service on Windows has no meeting: it serves this computer only. `{PROGRAM} mcp` without `--channel` is not refused here. Nothing was started."
                 ),
                 &format!(
-                    "`{PROGRAM} mcp --channel` 은 서비스의 모임에서 채널의 알림을 받는데, 윈도우의 서비스에는 모임이 없습니다. 이 컴퓨터만, 읽기만 합니다. `--channel` 없는 `{PROGRAM} mcp` 는 여기서 거절하지 않습니다. 아무것도 시작하지 않았습니다."
+                    "`{PROGRAM} mcp --channel` 은 서비스의 모임에서 채널의 알림을 받는데, 윈도우의 서비스에는 모임이 없습니다. 이 컴퓨터만 서비스합니다. `--channel` 없는 `{PROGRAM} mcp` 는 여기서 거절하지 않습니다. 아무것도 시작하지 않았습니다."
                 ),
             )
             .to_string(),
@@ -638,7 +638,7 @@ mod windows_refusals {
             assert_eq!(refused_on("windows", name), expected, "`{name}` on windows");
             assert!(!refused_on("macos", name) && !refused_on("linux", name), "`{name}` elsewhere");
         }
-        // The service runs on Windows, in the shape that only reads, and everything that reads is asked of it.
+        // The service runs on Windows, for this computer only, and the commands that ask it are not refused.
         for name in ["serve", "status", "doctor", "agents", "ls", "mcp", "hide", "unhide"] {
             assert!(table.contains(&name) && !refused_on("windows", name), "`{name}`");
         }
@@ -713,19 +713,19 @@ mod windows_refusals {
         );
         assert_eq!(
             refusal_words(Refusal::NoOutsideEntrance, "approve", Lang::En),
-            "`tenawa approve` is for the outside entrance of the service, and the service on Windows has none: it serves this computer only, and only reads. Nothing was changed. Inside WSL2 the Linux build runs: see guide/setup.md."
+            "`tenawa approve` is for the outside entrance of the service, and the service on Windows has none: it serves this computer only. Nothing was changed. Inside WSL2 the Linux build runs: see guide/setup.md."
         );
         assert_eq!(
             refusal_words(Refusal::NoOutsideEntrance, "approve", Lang::Ko),
-            "`tenawa approve` 은 서비스의 바깥 입구를 다루는 명령인데, 윈도우의 서비스에는 바깥 입구가 없습니다. 이 컴퓨터만, 읽기만 합니다. 아무것도 바꾸지 않았습니다. WSL2 안에서는 리눅스용 빌드가 돕니다: guide/setup.ko.md 를 보세요."
+            "`tenawa approve` 은 서비스의 바깥 입구를 다루는 명령인데, 윈도우의 서비스에는 바깥 입구가 없습니다. 이 컴퓨터만 서비스합니다. 아무것도 바꾸지 않았습니다. WSL2 안에서는 리눅스용 빌드가 돕니다: guide/setup.ko.md 를 보세요."
         );
         assert_eq!(
             refusal_words(Refusal::NoChannel, "mcp", Lang::En),
-            "`tenawa mcp --channel` takes the alerts of a channel from the meeting of the service, and the service on Windows has no meeting: it serves this computer only, and only reads. `tenawa mcp` without `--channel` is not refused here. Nothing was started."
+            "`tenawa mcp --channel` takes the alerts of a channel from the meeting of the service, and the service on Windows has no meeting: it serves this computer only. `tenawa mcp` without `--channel` is not refused here. Nothing was started."
         );
         assert_eq!(
             refusal_words(Refusal::NoChannel, "mcp", Lang::Ko),
-            "`tenawa mcp --channel` 은 서비스의 모임에서 채널의 알림을 받는데, 윈도우의 서비스에는 모임이 없습니다. 이 컴퓨터만, 읽기만 합니다. `--channel` 없는 `tenawa mcp` 는 여기서 거절하지 않습니다. 아무것도 시작하지 않았습니다."
+            "`tenawa mcp --channel` 은 서비스의 모임에서 채널의 알림을 받는데, 윈도우의 서비스에는 모임이 없습니다. 이 컴퓨터만 서비스합니다. `--channel` 없는 `tenawa mcp` 는 여기서 거절하지 않습니다. 아무것도 시작하지 않았습니다."
         );
         // End to end, for every refused command: the sentence, exit 1, nothing on the standard output, and
         // nothing made in the home (the refusal is before the first step). The refusal is asked of the pure

@@ -194,6 +194,8 @@ What to know:
 - A session you start is watched: it causes alerts. To learn that it has finished without reading its screen, wait for its `done` alert (next section), or call `my_turn` and look for it under `finished`.
 - **`end_session`** ends the session's program and removes the session. It cannot be undone.
 
+On a Windows computer no agent is given the prompt at its start: `prompt_sent` is `false`, so look at the screen and send it with `say`. `args` are refused for an agent that is a `.cmd` or `.bat` file, and for any agent when one holds `&`, `|`, `<`, `>`, `^`, `%`, `!`, a double quote or a line break. A folder must start with a drive letter (`C:\…`) or be `~/…`; a network path is refused ([details](tools.md)).
+
 ## Alerts
 
 tenawa makes an alert when a watched session starts to wait (`needs_you`), reports an error (`error`), finishes a turn nobody answered (`done`, once per turn) or ends while working or waiting (`exited`). A session is watched when it reports a state, was not started by another session, and is not hidden. "Started by another session" means a session that another session opened in the engine by itself: its row has a `parent`. A session started through tenawa (`start_session`, `open_terminal`) has none, and neither has a captured window. An alert carries the session's `host`, `id`, `name`, one-line `msg` and `turn`, never screen text: `look` at `<host>/<id>` to see more.

@@ -6,7 +6,9 @@ mod common;
 mod search_support;
 
 use common::{HOST, cli, viewer};
-use search_support::{Answer, Desk, claude_reply, claude_talk_in, claude_user, unavailable, write_log};
+use search_support::{
+    Answer, Desk, claude_reply, claude_talk_in, claude_user, in_json, unavailable, write_log,
+};
 use serde_json::{Value, json};
 use std::fs;
 use std::time::Duration;
@@ -213,8 +215,8 @@ async fn no_account_folder_and_no_file_path_is_in_a_result() {
         let result = dispatcher.call(&caller, "find_conversations", json!({"query": "heron"})).await.unwrap();
         assert_eq!(ids(&result).len(), 3);
         let shown = result.to_string();
-        let home = desk.home.to_string_lossy().into_owned();
-        let scratch = desk.scratch.root.to_string_lossy().into_owned();
+        let home = in_json(&desk.home);
+        let scratch = in_json(&desk.scratch.root);
         for part in [
             home.as_str(),
             scratch.as_str(),
@@ -373,7 +375,7 @@ async fn a_log_folder_that_cannot_be_read_is_passed_over_and_the_computer_says_i
     assert_eq!(ids(&result), ["c0de-1"]);
     assert_eq!(result["hosts"], json!([{"host": HOST, "ok": true, "count": 1, "partial": true}]));
     let said = result.to_string();
-    assert!(!said.contains(desk.home.to_string_lossy().as_ref()) && !said.contains(".claude"), "{said}");
+    assert!(!said.contains(&in_json(&desk.home)) && !said.contains(".claude"), "{said}");
 
     // Asked for the agent whose logs can be read, the unreadable log folder of the other one does not matter.
     let codex = find(&dispatcher, json!({"query": "heron", "agent": "codex"})).await;
@@ -405,7 +407,7 @@ async fn this_computer_failing_does_not_fail_the_search_but_every_computer_faili
     let failed = refused(&dispatcher, json!({"query": "heron"})).await;
     assert_eq!(failed.code, ErrorCode::SearchFailed);
     let said = failed.to_json().to_string();
-    assert!(!said.contains(desk.home.to_string_lossy().as_ref()) && !said.contains(".claude"), "{said}");
+    assert!(!said.contains(&in_json(&desk.home)) && !said.contains(".claude"), "{said}");
 
     // One computer alone: its failure is the failure of the search.
     let alone = desk.dispatcher();

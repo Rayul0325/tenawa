@@ -50,7 +50,7 @@ pub fn builtin_ops(
     operations(dispatcher, health, pid, link, log, false)
 }
 
-/// The operations of the service that only reads and serves only its own computer: the four of
+/// The operations of the service that serves only its own computer: the four of
 /// the inside channel it needs, and no `leave`. Its `status` says this computer is alone (the
 /// line it is given is an empty main computer, which it does not call a main computer).
 pub fn local_ops(dispatcher: &Dispatcher, health: &Arc<Health>, pid: u32, link: &Link, log: &Log) -> Vec<Op> {
@@ -182,7 +182,7 @@ fn mark_line(done: &Value, caller: &str) -> String {
 /// computer `{role: "main", computers: [{host, connected}]}` (the joined
 /// computers), on a joined one `{role: "member", reached, refused,
 /// main_host, problem}`, and on a computer that serves only itself (the
-/// service that only reads) `{role: "alone"}`.
+/// service of this computer only) `{role: "alone"}`.
 fn status(dispatcher: &Dispatcher, health: &Health, pid: u32, link: &Link, alone: bool) -> Value {
     let link = match link {
         // A computer that serves only itself is alone, not a main computer without computers.

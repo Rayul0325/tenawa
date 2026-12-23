@@ -10,6 +10,10 @@
 /// was not found on the engine's search path (often it is on the search path
 /// of the person's own shell only). A program that itself ends with 127 within
 /// the launcher's short look gives the same word.
+///
+/// On Windows there is no launcher: the word is for a program (or `git.exe`)
+/// that tenawa did not find before anything was started, and for a batch file
+/// that ended at once with the command prompt's code 9009.
 pub const PROGRAM_NOT_FOUND: &str = "program_not_found";
 /// The launcher found something of that name that cannot be run.
 pub const PROGRAM_NOT_RUNNABLE: &str = "program_not_runnable";

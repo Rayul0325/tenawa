@@ -93,6 +93,6 @@ pub use sessions::{Finished, SessionsView};
 pub use since::SinceTracker;
 pub use tool::{
     BoxFuture, DEFAULT_TIME_LIMIT, SharedTool, Tool, ToolInfo, ToolSet, ToolSetError, builtin_tools,
-    builtin_tools_with_home,
+    builtin_tools_for, builtin_tools_with_home,
 };
 pub use withheld::{MAX_WITHHELD, Receipt, Withheld};

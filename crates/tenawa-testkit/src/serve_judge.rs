@@ -386,7 +386,7 @@ pub fn judge_stdio_mcp(
         );
     }
     Ok(format!(
-        "STDIO-MCP=listed {count} reading tools, look showed 42, a changing tool called by name was unsupported and the screen did not change"
+        "STDIO-MCP=listed {count} tools of the table, look showed 42, a tool outside the table called by name was unsupported and the screen did not change"
     ))
 }
 
@@ -771,7 +771,7 @@ mod tests {
     #[test]
     fn a_stdio_server_that_lists_the_table_and_answers_look_and_refuses_a_change_is_seen() {
         let line = judge_stdio_mcp(&good_stdio(), &["file_link", "look", "overview"], &same).unwrap();
-        assert!(line.starts_with("STDIO-MCP=listed 3 reading tools, look showed 42"), "{line}");
+        assert!(line.starts_with("STDIO-MCP=listed 3 tools of the table, look showed 42"), "{line}");
     }
 
     #[test]

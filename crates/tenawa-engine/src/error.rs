@@ -50,10 +50,10 @@ pub enum EngineError {
     /// those, whoever asks; nothing was sent.
     #[error("`{method}` stops or restarts the engine and is never called")]
     Excluded { method: String },
-    /// The service only reads (decision 0102): this method is not one of the six it sends, and
-    /// nothing was sent.
-    #[error("`{method}` is not sent by a read-only service")]
-    ReadOnly { method: String },
+    /// The service serves only its own computer (decisions 0102 and 0116): this method is not one
+    /// of those it sends, and nothing was sent.
+    #[error("`{method}` is not sent by a service that serves only this computer")]
+    NotSent { method: String },
     /// Input for an attach stream that is already over.
     #[error("the attach stream has ended")]
     StreamEnded,
@@ -144,7 +144,7 @@ impl EngineError {
             }
             EngineError::Unsupported { what } => ToolError::unsupported_on_windows(what),
             // The service only reads: what it does not send is `unsupported` there.
-            EngineError::ReadOnly { .. } => ToolError::new(ErrorCode::Unsupported, self.to_string()),
+            EngineError::NotSent { .. } => ToolError::new(ErrorCode::Unsupported, self.to_string()),
         }
     }
 }

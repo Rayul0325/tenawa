@@ -201,12 +201,13 @@ fn nothing_is_read_without_a_method_that_can_be_done_from_files() {
         &[codex_limits("2026-03-01T09:20:00Z", limits(40.0))],
     );
     assert!(read(home.path(), NOW).is_some(), "the logs do hold limits");
-    let logs = home.path().join(".codex/sessions");
+    // With forward slashes: a backslash begins an escape in a TOML string, and Windows takes both.
+    let logs = home.path().join(".codex/sessions").display().to_string().replace('\\', "/");
     let definition = |extra: &str| {
         let text = format!("name = \"robo\"\nprograms = [\"robo\"]\ncommand = [\"robo\"]\n{extra}");
         AgentDefinition::from_toml(&text).unwrap()
     };
-    let history = |format: &str| format!("[history]\npath = \"{}\"\nformat = \"{format}\"\n", logs.display());
+    let history = |format: &str| format!("[history]\npath = \"{logs}\"\nformat = \"{format}\"\n");
     let read = |definition: &AgentDefinition| read_limits(definition, home.path(), at(NOW), &never);
 
     // A user-defined agent that names the Codex method and Codex logs is read the same way.

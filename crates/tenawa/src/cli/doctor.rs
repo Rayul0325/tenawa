@@ -432,7 +432,7 @@ pub fn report(facts: &Facts, remote_port: u16, lang: Lang, zone: Option<LocalZon
     if !member {
         checks.push(address_check(status, lang, zone));
     }
-    checks.push(start_session_check(&facts.start, lang, zone));
+    checks.push(start_session_check(&facts.start, facts.status.choice_file.is_some(), lang, zone));
     if !status.joined.is_empty() {
         checks.push(joined_check(status, lang));
     }
@@ -683,7 +683,8 @@ fn port_of(authority: &str) -> Option<u16> {
     }
 }
 
-fn start_session_check(start: &Start, lang: Lang, zone: Option<LocalZone>) -> Check {
+/// `windows`: known from [`Status::choice_file`], as everywhere in this report.
+fn start_session_check(start: &Start, windows: bool, lang: Lang, zone: Option<LocalZone>) -> Check {
     let label = lang.pick("Starting agents", "에이전트 띄우기");
     let when = |at: &DateTime<Utc>| {
         let utc = at.to_rfc3339_opts(SecondsFormat::Secs, true);
@@ -721,6 +722,11 @@ fn start_session_check(start: &Start, lang: Lang, zone: Option<LocalZone>) -> Ch
             ),
         )
         .noted(match kind.as_deref() {
+            // Windows has no launcher and so no code 127.
+            Some(PROGRAM_NOT_FOUND) if windows => lang.pick(
+                "A program was not found: tenawa found no `.exe`, `.cmd` or `.bat` file for it on the service's search path or at the full path a definition names, and started nothing; or a batch file ended at once with code 9009, the command prompt's code for a command it does not find. The history does not say which. A definition file that names the full path of the program helps (guide/tools.md, \"Agent definition files\").",
+                "프로그램을 찾지 못했습니다. 서비스의 검색 경로에도, 정의에 적힌 전체 경로에도 그 프로그램의 `.exe`, `.cmd`, `.bat` 파일이 없어 아무것도 띄우지 않았거나, 배치 파일이 곧바로 코드 9009(명령 프롬프트가 명령을 찾지 못했을 때의 코드)로 끝난 것입니다. 어느 쪽인지는 기록에 없습니다. 프로그램의 전체 경로를 적은 정의 파일을 더합니다 (guide/tools.md 의 \"Agent definition files\").",
+            ),
             Some(PROGRAM_NOT_FOUND) => lang.pick(
                 "The launcher ended with code 127: the program, or an interpreter it needs (the program named on its first line, such as `node`), was not found on the engine's search path; often it is on the search path of your own shell only. The history does not say which agent. A definition file that names the full path of the program and of its interpreter helps (guide/tools.md, \"Agent definition files\").",
                 "런처가 종료 코드 127 로 끝났습니다. 프로그램이나 그것이 필요로 하는 인터프리터(프로그램의 첫 줄이 가리키는 프로그램, 예: `node`)를 엔진의 검색 경로에서 찾지 못한 것으로, 사용자 셸의 검색 경로에만 있는 경우가 흔합니다. 기록에는 어느 에이전트인지가 없습니다. 프로그램과 그 인터프리터의 전체 경로를 적은 정의 파일을 더합니다 (guide/tools.md 의 \"Agent definition files\").",
@@ -842,22 +848,24 @@ fn start_mode_check(status: &Status, lang: Lang) -> Check {
     let label = lang.pick("Start mode", "시작 모드");
     match &status.start_mode {
         Some(mode) => Check::ok("start_mode", label, mode.clone()),
-        // Where there is no `tenawa setup` (Windows, known from `choice_file`) the way to choose is not offered:
-        // no session is started there, so the mode is not used.
-        None if status.choice_file.is_some() => {
-            Check::unknown("start_mode", label, lang.pick("not chosen yet", "아직 정하지 않음")).noted(
-                lang.pick(
-                    "Not used on Windows yet: tenawa starts no sessions here.",
-                    "윈도우에서는 아직 쓰이지 않습니다. 여기서 tenawa 는 세션을 띄우지 않습니다.",
+        // Where there is no `tenawa setup` (Windows, known from `choice_file`) the settings file is named.
+        None => {
+            let note = match (&status.choice_file, lang) {
+                (Some(file), Lang::En) => format!(
+                    "To choose it: add the line `start_mode = \"ask\"` or `start_mode = \"bypass\"` to the settings file `{file}`, above any `[section]`."
                 ),
-            )
+                (Some(file), Lang::Ko) => format!(
+                    "정하려면 설정 파일 `{file}` 에 `start_mode = \"ask\"` 또는 `start_mode = \"bypass\"` 줄을 어떤 `[section]` 보다 위에 더하세요."
+                ),
+                (None, _) => lang
+                    .pick(
+                        "To choose it: `tenawa setup --start-mode ask|bypass`.",
+                        "정하려면 `tenawa setup --start-mode ask|bypass` 를 실행하세요.",
+                    )
+                    .to_string(),
+            };
+            Check::unknown("start_mode", label, lang.pick("not chosen yet", "아직 정하지 않음")).noted(note)
         }
-        None => Check::unknown("start_mode", label, lang.pick("not chosen yet", "아직 정하지 않음")).noted(
-            lang.pick(
-                "To choose it: `tenawa setup --start-mode ask|bypass`.",
-                "정하려면 `tenawa setup --start-mode ask|bypass` 를 실행하세요.",
-            ),
-        ),
     }
 }
 
@@ -921,8 +929,8 @@ fn nothing_to_fix(lang: Lang) -> String {
 /// What there is to do on Windows when nothing is left to fix: only commands that Windows does not refuse.
 fn what_works_on_windows(lang: Lang) -> &'static str {
     lang.pick(
-        "On Windows there is no outside address and no chat app connection yet; the commands that read, such as `tenawa ls` and `tenawa look`, work on this computer.",
-        "윈도우에는 아직 바깥 주소도 채팅 앱 연결도 없습니다. `tenawa ls`, `tenawa look` 같은 읽는 명령은 이 컴퓨터에서 됩니다.",
+        "On Windows there is no outside address and no chat app connection yet; the commands that read a session or write to one, such as `tenawa ls`, `tenawa look` and `tenawa say`, work on this computer, and so does `tenawa start_session`, which starts an agent.",
+        "윈도우에는 아직 바깥 주소도 채팅 앱 연결도 없습니다. `tenawa ls`, `tenawa look`, `tenawa say` 처럼 세션을 읽거나 세션에 글을 넣는 명령은 이 컴퓨터에서 됩니다. 에이전트를 띄우는 `tenawa start_session` 도 됩니다.",
     )
 }
 
@@ -1280,17 +1288,24 @@ mod tests {
     }
 
     #[test]
-    fn on_windows_the_start_mode_is_not_sent_to_setup_and_says_it_is_not_used_yet() {
+    fn on_windows_the_start_mode_is_not_sent_to_setup_but_to_the_settings_file() {
         let said = |status: &Status, lang: Lang| start_mode_check(status, lang);
         let windows = on_windows(Status::default());
         let en = said(&windows, Lang::En);
         assert_eq!(en.text, "not chosen yet");
-        assert_eq!(en.note.as_deref(), Some("Not used on Windows yet: tenawa starts no sessions here."));
+        assert_eq!(
+            en.note.as_deref(),
+            Some(
+                "To choose it: add the line `start_mode = \"ask\"` or `start_mode = \"bypass\"` to the settings file `a-folder/settings.toml`, above any `[section]`."
+            )
+        );
         let ko = said(&windows, Lang::Ko);
         assert_eq!(ko.text, "아직 정하지 않음");
         assert_eq!(
             ko.note.as_deref(),
-            Some("윈도우에서는 아직 쓰이지 않습니다. 여기서 tenawa 는 세션을 띄우지 않습니다.")
+            Some(
+                "정하려면 설정 파일 `a-folder/settings.toml` 에 `start_mode = \"ask\"` 또는 `start_mode = \"bypass\"` 줄을 어떤 `[section]` 보다 위에 더하세요."
+            )
         );
         // The check is still there, and still unknown (the contract: it is always one of the eight).
         assert_eq!((en.id, en.state), ("start_mode", State::Unknown));
@@ -1308,9 +1323,25 @@ mod tests {
     }
 
     #[test]
+    fn on_windows_a_program_that_was_not_found_is_not_blamed_on_a_launcher() {
+        let start = Start::Seen {
+            ok: false,
+            error: Some(ErrorCode::EngineError),
+            kind: Some(PROGRAM_NOT_FOUND.to_string()),
+            at: Utc::now(),
+        };
+        for lang in [Lang::En, Lang::Ko] {
+            let windows = start_session_check(&start, true, lang, None).note.unwrap();
+            assert!(!windows.contains("127") && windows.contains("9009"), "{windows}");
+            let elsewhere = start_session_check(&start, false, lang, None).note.unwrap();
+            assert!(elsewhere.contains("127") && !elsewhere.contains("9009"), "{elsewhere}");
+        }
+    }
+
+    #[test]
     fn on_windows_with_nothing_to_fix_the_next_step_says_what_works_and_offers_no_address_or_chat_app() {
-        let en = "nothing is left to fix. On Windows there is no outside address and no chat app connection yet; the commands that read, such as `tenawa ls` and `tenawa look`, work on this computer.";
-        let ko = "고칠 것이 더는 없습니다. 윈도우에는 아직 바깥 주소도 채팅 앱 연결도 없습니다. `tenawa ls`, `tenawa look` 같은 읽는 명령은 이 컴퓨터에서 됩니다.";
+        let en = "nothing is left to fix. On Windows there is no outside address and no chat app connection yet; the commands that read a session or write to one, such as `tenawa ls`, `tenawa look` and `tenawa say`, work on this computer, and so does `tenawa start_session`, which starts an agent.";
+        let ko = "고칠 것이 더는 없습니다. 윈도우에는 아직 바깥 주소도 채팅 앱 연결도 없습니다. `tenawa ls`, `tenawa look`, `tenawa say` 처럼 세션을 읽거나 세션에 글을 넣는 명령은 이 컴퓨터에서 됩니다. 에이전트를 띄우는 `tenawa start_session` 도 됩니다.";
         let login = vec![connection(ConnectionKind::Login)];
         for status in [
             main_with(None, Vec::new()),

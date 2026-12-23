@@ -42,15 +42,16 @@ pub use attach::{
 };
 pub use changes::{Change, ChangeStream, EngineEvent, SnapshotCause, SubscribeOptions};
 pub use config::{
-    EngineConfig, EngineStart, START_ENV_KEYS, WINDOWS_PROGRAM, assumed_runtime_dir,
-    environment_for_the_engine, find_on_path, socket_path_from, windows_socket_path_from, with_runtime_dir,
+    EngineConfig, EngineStart, NoProgram, ProgramFile, START_ENV_KEYS, WINDOWS_PROGRAM, assumed_runtime_dir,
+    environment_for_the_engine, find_on_path, find_program, socket_path_from, windows_socket_path_from,
+    with_runtime_dir,
 };
 pub use engine::{
     BoxFuture, Engine, EngineExt, EngineFunction, FunctionArg, LAUNCHER, ListQuery, NEVER_CALLED,
-    ProgramKind, RunRequest, SendOptions, WaitOptions, functions_from, program_kind,
+    ProgramKind, RunRequest, SendOptions, WaitOptions, functions_from, program_kind, program_kind_by,
 };
 pub use error::{EngineError, KIND_FINISHED, KIND_NOT_FOUND, Refusal};
-pub use fence::{READ_ONLY_METHODS, ReadOnlyEngine};
+pub use fence::{LOCAL_METHODS, LocalEngine};
 pub use socket::{DEFAULT_CALL_TIMEOUT, DEFAULT_CONNECT_TIMEOUT, SocketEngine};
 pub use start::{StartOutcome, ensure_running};
 pub use types::{

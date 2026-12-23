@@ -221,23 +221,22 @@ pub const TOOLS: [ToolSpec; 21] = [
     },
 ];
 
-/// What may be done on Windows while only reading is let through there: one
-/// entry per tool, with the action for the two tools that have per-action
-/// rows (`alert_targets`, `file_link`) and `None` for every other tool.
+/// What may be done on Windows: one entry per tool, with the action for the
+/// two tools that have per-action rows (`alert_targets`, `file_link`) and
+/// `None` for every other tool. **Being in this table is the whole rule**: a
+/// call passes when its tool (and action) is written here, whatever its effect.
 ///
-/// Everything that is not listed is refused, and so is every call whose
-/// effect is not [`Effect::Read`], whatever this table says. `accounts`
-/// reads and is left out on purpose: it sends a request to an address of
-/// the outside. `engine_call` is a changing tool in [`TOOLS`] and is
-/// refused by its effect like every other one; it is not named here, and a
-/// test lists it by hand so that a later change of its effect does not let
-/// it through unnoticed. A tool added to [`TOOLS`] is refused on Windows
-/// until it is written here, and a test fails until someone has decided.
+/// Every call that is not listed is refused. `accounts` reads and is left out
+/// on purpose: it sends a request to an address of the outside. `engine_call`
+/// calls any function of the engine by name, so no entry here could say what it
+/// does.
+/// A tool added to [`TOOLS`] is refused on Windows until it is written here,
+/// and a test fails until someone has decided.
 ///
-/// `overview`, `look` and `whats_new` can forward a call to a joined
-/// computer over the link. That only matters once Windows has a service and
-/// joining; whoever assembles the Windows service has to decide it then.
-pub const WINDOWS_READS: [(&str, Option<&str>); 9] = [
+/// `overview`, `look` and `whats_new` can forward a call to a joined computer
+/// over the link. The service of Windows joins none (decision 0102), so that
+/// has not had to be decided.
+pub const WINDOWS_TOOLS: [(&str, Option<&str>); 18] = [
     ("overview", None),
     ("my_turn", None),
     ("look", None),
@@ -246,34 +245,39 @@ pub const WINDOWS_READS: [(&str, Option<&str>); 9] = [
     ("find_conversations", None),
     ("engine_functions", None),
     ("alert_targets", Some("list")),
+    ("say", None),
+    ("press", None),
+    ("stop_turn", None),
+    ("keep_alive", None),
+    ("start_session", None),
+    ("open_terminal", None),
+    ("new_project", None),
+    ("new_branch", None),
+    ("end_session", None),
     ("file_link", Some("status")),
 ];
 
 impl ToolSpec {
-    /// Whether this call may run on Windows while only reading is let
-    /// through: the call reads ([`ToolSpec::effect_for`]) and it is in
-    /// [`WINDOWS_READS`]. `action` is the call's `action` input, if any; for
-    /// a tool without per-action rows it plays no part. A missing or unknown
-    /// action of a tool with rows is checked against its strictest row (see
-    /// [`ToolSpec::effect_for`]), so it is refused.
+    /// Whether this call may run on Windows: it is in [`WINDOWS_TOOLS`].
+    /// `action` is the call's `action` input, if any; for a tool without
+    /// per-action rows it plays no part. A tool with rows passes only with an
+    /// action that is written in the table: a missing or unknown one is not.
     pub fn allowed_on_windows(&self, action: Option<&str>) -> bool {
-        self.allowed_in(&WINDOWS_READS, action)
-    }
-
-    /// Whether stdio MCP lists this tool on Windows: the table [`WINDOWS_READS`] has an entry for the WHOLE tool
-    /// (`(name, None)`). A tool whose only entry is for one of its actions (`alert_targets` with `list`, `file_link`
-    /// with `status`) is not listed: alerts and file transfer are not offered on Windows, and over stdio nothing of
-    /// `file_link` can work on any system. It is still answered when it is called by name, by the gate and only for
-    /// that action ([`ToolSpec::allowed_on_windows`]). Nothing else decides what is listed there: this is the one
-    /// reading of the table for the list.
-    pub fn listed_on_windows(&self) -> bool {
-        WINDOWS_READS.iter().any(|(name, action)| *name == self.name && action.is_none())
-    }
-
-    /// [`ToolSpec::allowed_on_windows`] for a given table of entries.
-    fn allowed_in(&self, table: &[(&str, Option<&str>)], action: Option<&str>) -> bool {
         let listed_as = if self.actions.is_empty() { None } else { action };
-        self.effect_for(action) == Effect::Read && table.contains(&(self.name, listed_as))
+        WINDOWS_TOOLS.contains(&(self.name, listed_as))
+    }
+
+    /// Whether a list of tools for Windows (the one of stdio MCP and the one of
+    /// an outside connection) holds this tool: the table [`WINDOWS_TOOLS`] has an
+    /// entry for the WHOLE tool (`(name, None)`). A tool whose only entry is for
+    /// one of its actions (`alert_targets` with `list`, `file_link` with
+    /// `status`) is not listed: alerts and file transfer are not offered on
+    /// Windows, and over stdio nothing of `file_link` can work on any system. It
+    /// is still answered when it is called by name, by the gate and only for
+    /// that action ([`ToolSpec::allowed_on_windows`]). Nothing else decides what
+    /// is listed there: this is the one reading of the table for the lists.
+    pub fn listed_on_windows(&self) -> bool {
+        WINDOWS_TOOLS.iter().any(|(name, action)| *name == self.name && action.is_none())
     }
 }
 
@@ -427,7 +431,7 @@ mod tests {
     }
 
     /// Decided by a person, tool by tool: nothing here is derived from
-    /// [`TOOLS`] or from [`WINDOWS_READS`], so that adding a tool or an
+    /// [`TOOLS`] or from [`WINDOWS_TOOLS`], so that adding a tool or an
     /// action without a decision fails the test below.
     const DECIDED: [(&str, OnWindows); 21] = [
         ("overview", OnWindows::Whole(true)),
@@ -443,16 +447,16 @@ mod tests {
             "alert_targets",
             OnWindows::Actions(&[("list", true), ("add", false), ("remove", false), ("test", false)]),
         ),
-        ("say", OnWindows::Whole(false)),
-        ("press", OnWindows::Whole(false)),
-        ("stop_turn", OnWindows::Whole(false)),
+        ("say", OnWindows::Whole(true)),
+        ("press", OnWindows::Whole(true)),
+        ("stop_turn", OnWindows::Whole(true)),
         ("mute", OnWindows::Whole(false)),
-        ("keep_alive", OnWindows::Whole(false)),
-        ("start_session", OnWindows::Whole(false)),
-        ("open_terminal", OnWindows::Whole(false)),
-        ("new_project", OnWindows::Whole(false)),
-        ("new_branch", OnWindows::Whole(false)),
-        ("end_session", OnWindows::Whole(false)),
+        ("keep_alive", OnWindows::Whole(true)),
+        ("start_session", OnWindows::Whole(true)),
+        ("open_terminal", OnWindows::Whole(true)),
+        ("new_project", OnWindows::Whole(true)),
+        ("new_branch", OnWindows::Whole(true)),
+        ("end_session", OnWindows::Whole(true)),
         // Calls an engine function by name: the table cannot judge which.
         ("engine_call", OnWindows::Whole(false)),
         ("file_link", OnWindows::Actions(&[("status", true), ("download", false), ("upload", false)])),
@@ -502,44 +506,89 @@ mod tests {
             TOOLS.iter().filter(|spec| spec.listed_on_windows()).map(|spec| spec.name).collect();
         assert_eq!(
             listed,
-            ["overview", "my_turn", "look", "whats_new", "history", "find_conversations", "engine_functions"]
+            [
+                "overview",
+                "my_turn",
+                "look",
+                "whats_new",
+                "history",
+                "find_conversations",
+                "engine_functions",
+                "say",
+                "press",
+                "stop_turn",
+                "keep_alive",
+                "start_session",
+                "open_terminal",
+                "new_project",
+                "new_branch",
+                "end_session"
+            ]
         );
     }
 
     #[test]
-    fn the_windows_table_lists_only_what_reads_and_every_entry_is_a_tool() {
-        for (name, action) in WINDOWS_READS {
-            let spec = tool(name).unwrap_or_else(|| panic!("`{name}` is no tool"));
-            assert_eq!(spec.effect_for(action), Effect::Read, "{name} {action:?}");
-            assert_eq!(spec.actions.is_empty(), action.is_none(), "{name} {action:?}");
-        }
+    fn what_passes_on_windows_is_exactly_these_rows() {
+        // Every tool, and every action of the tools that have rows, asked of the gate's own question: what
+        // passes is written out, so that a row added to the table by mistake fails here.
+        let passing: Vec<(&str, Option<&str>)> = TOOLS
+            .iter()
+            .flat_map(|spec| {
+                let actions: Vec<Option<&str>> = if spec.actions.is_empty() {
+                    vec![None]
+                } else {
+                    spec.actions.iter().map(|row| Some(row.action)).collect()
+                };
+                actions
+                    .into_iter()
+                    .filter(|action| spec.allowed_on_windows(*action))
+                    .map(|action| (spec.name, action))
+            })
+            .collect();
+        assert_eq!(
+            passing,
+            [
+                ("overview", None),
+                ("my_turn", None),
+                ("look", None),
+                ("whats_new", None),
+                ("history", None),
+                ("find_conversations", None),
+                ("engine_functions", None),
+                ("alert_targets", Some("list")),
+                ("say", None),
+                ("press", None),
+                ("stop_turn", None),
+                ("keep_alive", None),
+                ("start_session", None),
+                ("open_terminal", None),
+                ("new_project", None),
+                ("new_branch", None),
+                ("end_session", None),
+                ("file_link", Some("status")),
+            ]
+        );
+        // And every entry of the table is one of those: none names a tool or an action that is not there.
+        assert_eq!(WINDOWS_TOOLS.len(), passing.len());
     }
 
     #[test]
     fn engine_call_and_accounts_are_refused_on_windows() {
         // `accounts` reads, and still sends a request to an address of the
-        // outside, so only the table keeps it out. `engine_call` is a changing
-        // tool: its effect refuses it, the table does not name it.
+        // outside. `engine_call` calls any function of the engine. Only that
+        // neither is in the table keeps them out.
         let accounts = tool("accounts").unwrap();
-        assert_eq!(accounts.effect_for(None), Effect::Read, "it reads: only its name keeps it out");
+        assert_eq!(
+            accounts.effect_for(None),
+            Effect::Read,
+            "it reads: its effect is no reason to keep it out"
+        );
         assert!(!accounts.allowed_on_windows(None));
         assert!(!tool("engine_call").unwrap().allowed_on_windows(None));
         // Whatever `action` a caller adds, a tool without rows stays refused.
         for name in ["accounts", "engine_call"] {
             assert!(!tool(name).unwrap().allowed_on_windows(Some("list")), "{name}");
         }
-    }
-
-    #[test]
-    fn a_table_entry_that_changes_something_is_refused_all_the_same() {
-        // The table is a second guard behind the effect: a wrongly written
-        // entry for a changing tool does not let it through.
-        let say = tool("say").unwrap();
-        assert!(!say.allowed_in(&[("say", None)], None));
-        let file_link = tool("file_link").unwrap();
-        assert!(!file_link.allowed_in(&[("file_link", Some("download"))], Some("download")));
-        // The same lookup does let a reading entry through.
-        assert!(tool("look").unwrap().allowed_in(&[("look", None)], None));
     }
 
     #[test]

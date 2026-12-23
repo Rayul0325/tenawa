@@ -1,5 +1,6 @@
 //! One agent definition and its TOML file format.
 
+use crate::set::NameRule;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use tenawa_session::WaitKind;
@@ -215,7 +216,7 @@ impl PromptAtStart {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct History {
-    /// The folder as written in the file: absolute, or starting with `~`
+    /// The folder as written in the file: a full path of this system, or starting with `~`
     /// for the home folder. Resolve it with [`AgentDefinition::history_dir`].
     pub path: String,
     /// The name of the log format.
@@ -407,7 +408,7 @@ impl AgentDefinition {
             return Err(invalid("subcommands", format!("must hold single words (found `{name}`)")));
         }
         if let Some(history) = &raw.history
-            && !(history.path == "~" || history.path.starts_with("~/") || history.path.starts_with('/'))
+            && !names_logs(NameRule::THIS_OS, &history.path)
         {
             return Err(invalid("history.path", "must be an absolute path or start with `~/`"));
         }
@@ -548,5 +549,86 @@ fn file_names(key: &'static str, entries: &[String]) -> Result<(), DefinitionErr
     match entries.iter().find(|entry| entry.is_empty() || entry.contains('/')) {
         Some(entry) => Err(invalid(key, format!("must hold file names without a folder (found `{entry}`)"))),
         None => Ok(()),
+    }
+}
+
+/// Whether a definition may name `path` for its conversation logs, by the rule of `system`.
+///
+/// Everywhere: `~`, `~/…` and a path from the root, `/…`. On Windows also a full path with its drive (`C:\…`,
+/// `C:/…`; a drive without its root, `C:logs`, is not one). On Windows a path that begins with two separators is
+/// refused, also behind `~/`, where it would take the place of the home folder: it names another computer (or a
+/// device), and reading it would sign in to that computer with the credentials of the account.
+fn names_logs(system: NameRule, path: &str) -> bool {
+    let separator = |byte: Option<&u8>| matches!(byte, Some(b'/' | b'\\'));
+    let elsewhere = |text: &str| {
+        system == NameRule::Windows && separator(text.as_bytes().first()) && separator(text.as_bytes().get(1))
+    };
+    if let Some(rest) = path.strip_prefix("~/") {
+        return !elsewhere(rest.trim_start_matches('/'));
+    }
+    if path == "~" {
+        return true;
+    }
+    if path.starts_with('/') {
+        return !elsewhere(path);
+    }
+    let bytes = path.as_bytes();
+    system == NameRule::Windows
+        && bytes.first().is_some_and(u8::is_ascii_alphabetic)
+        && bytes.get(1) == Some(&b':')
+        && separator(bytes.get(2))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const EVERYWHERE: [&str; 4] = ["~", "~/logs", "~/.codex/sessions", "/var/logs/robo"];
+
+    #[test]
+    fn a_log_folder_is_named_from_the_home_or_from_the_root_on_every_system() {
+        for system in [NameRule::Unix, NameRule::Windows] {
+            for path in EVERYWHERE {
+                assert!(names_logs(system, path), "{system:?} {path}");
+            }
+            for path in ["", "logs", "./logs", "../logs", "~user/logs", "~logs", r"~\logs", r"logs\x"] {
+                assert!(!names_logs(system, path), "{system:?} {path}");
+            }
+        }
+    }
+
+    #[test]
+    fn windows_takes_a_full_path_with_its_drive_and_unix_does_not() {
+        for path in [r"C:\Users\me\logs", "C:/Users/me/logs", r"d:\logs", r"C:\", "Z:/"] {
+            assert!(names_logs(NameRule::Windows, path), "{path}");
+            assert!(!names_logs(NameRule::Unix, path), "{path}");
+        }
+        // A drive without its root is a folder of wherever the program happens to be, and so is a path from the root
+        // of no drive written with a backslash.
+        for path in ["C:", "C:logs", r"\logs", r"1:\logs", r"CC:\logs", "é:/logs"] {
+            assert!(!names_logs(NameRule::Windows, path), "{path}");
+        }
+    }
+
+    /// On Windows a path that begins with two separators names another computer, and reading it signs in there as the
+    /// account. Behind `~/` it would take the place of the home folder.
+    #[test]
+    fn windows_takes_no_folder_of_another_computer() {
+        for path in [
+            r"\\server\share\logs",
+            "//server/share/logs",
+            r"/\server\share",
+            r"\/server/share",
+            r"\\?\C:\logs",
+            r"\\.\pipe\x",
+            r"~/\\server\share",
+            r"~/\/server/share",
+            r"~///\\server\share",
+        ] {
+            assert!(!names_logs(NameRule::Windows, path), "{path}");
+        }
+        // Unix is as it was: two slashes are one there.
+        assert!(names_logs(NameRule::Unix, "//server/share/logs"));
+        assert!(names_logs(NameRule::Unix, r"~/\\server"));
     }
 }

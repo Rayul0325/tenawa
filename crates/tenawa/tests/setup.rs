@@ -15,7 +15,7 @@
 mod common;
 
 use common::{Service, TENAWA};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -2582,6 +2582,135 @@ fn a_service_that_says_it_is_stopping_is_not_taken_for_gone_and_nothing_is_delet
     assert!(bench.space.config_dir().is_dir() && bench.space.data_dir().is_dir());
     assert!(settings.is_file(), "the first file a purge deletes is gone: the purge began");
     assert!(bench.space.data_dir().join("service.sock").exists(), "something in the data folder is gone");
+}
+
+/// A computer that was set up, whose stand-in service manager unloads the entry and leaves `booted-out` behind when it
+/// did; and the service lock of its data folder, held by this process as a service that answers nothing holds it.
+fn set_up_with_a_held_lock() -> (Bench, fs::File) {
+    let bench = Bench::new();
+    let words =
+        ["setup", "--role", "main", "--capture", "off", "--address", "none", "--engine-start", "external"];
+    assert_eq!(bench.tenawa(&words).0, 0);
+    let loaded = format!("'{}/loaded-'\"${{2##*/}}\"", bench.root().display());
+    let done = format!("/usr/bin/touch '{}/booted-out'", bench.root().display());
+    bench.stand_in(
+        "launchctl",
+        &format!("case \"$1\" in\n  print) [ -f {loaded} ] || exit 113 ;;\n  bootout) /bin/rm -f {loaded}\n {done} ;;\nesac\n"),
+    );
+    bench.stand_in(
+        "systemctl",
+        &format!("case \"$*\" in\n  *is-active*) exit 3 ;;\n  *disable*) {done} ;;\nesac\n"),
+    );
+    let lock = fs::File::create(bench.space.data_dir().join("service.lock")).unwrap();
+    lock.try_lock().unwrap();
+    (bench, lock)
+}
+
+/// Run `uninstall --purge` while this process holds `lock`, which it lets go when the command has returned, or
+/// `after` the stand-in service manager left the file `asked` behind, if the command has not returned by then: exit
+/// code, output, error output, and whether the command returned while the lock was still held. A command that waits
+/// longer than `after` (or for ever) gets the lock and shows it by what it then does. The time is counted from the
+/// stand-in's file and not from the start of the program, so that a busy computer that is slow to start it takes
+/// nothing from `after`.
+fn purge_while_the_lock_is_held(
+    bench: &Bench,
+    lock: fs::File,
+    asked: &Path,
+    after: std::time::Duration,
+) -> (i32, String, String, bool) {
+    let (returned, waiting) = std::sync::mpsc::channel::<()>();
+    std::thread::scope(|scope| {
+        let holder = scope.spawn(move || {
+            let tick = std::time::Duration::from_millis(20);
+            while !asked.exists() {
+                if waiting.recv_timeout(tick).is_ok() {
+                    drop(lock);
+                    return true;
+                }
+            }
+            let in_time = waiting.recv_timeout(after).is_ok();
+            drop(lock);
+            in_time
+        });
+        let (code, out, err) = bench.tenawa(&["uninstall", "--purge"]);
+        returned.send(()).ok();
+        (code, out, err, holder.join().unwrap())
+    })
+}
+
+/// Every name in tenawa's two folders.
+fn names_of_tenawa_folders(bench: &Bench) -> (BTreeSet<std::ffi::OsString>, BTreeSet<std::ffi::OsString>) {
+    let of =
+        |folder: PathBuf| fs::read_dir(folder).unwrap().map(|entry| entry.unwrap().file_name()).collect();
+    (of(bench.space.config_dir()), of(bench.space.data_dir()))
+}
+
+const SERVICE_LOCK_IS_HELD: &str = "tenawa: tenawa's folders were not deleted: a tenawa service holds the service lock of the data folder (it is running, or it is starting). Stop it and run `tenawa uninstall --purge` again.\n";
+
+#[test]
+fn a_held_service_lock_is_tried_once_where_this_run_unloads_nothing() {
+    let bench = Bench::new();
+    let words =
+        ["setup", "--role", "main", "--capture", "off", "--address", "none", "--engine-start", "external"];
+    assert_eq!(bench.tenawa(&words).0, 0);
+    // An earlier run took the entry away: the next one has nothing to unload. From here on the stand-in says that
+    // nothing is loaded, and leaves a file behind when it is asked.
+    assert_eq!(bench.tenawa(&["uninstall"]).0, 0);
+    let asked = bench.root().join("asked");
+    let touch = format!("/usr/bin/touch '{}'", asked.display());
+    bench.stand_in("launchctl", &format!("{touch}\ncase \"$1\" in\n  print) exit 113 ;;\nesac\n"));
+    bench.stand_in("systemctl", &format!("{touch}\ncase \"$*\" in\n  *is-active*) exit 3 ;;\nesac\n"));
+    let lock = fs::File::create(bench.space.data_dir().join("service.lock")).unwrap();
+    lock.try_lock().unwrap();
+    let before = names_of_tenawa_folders(&bench);
+
+    // Between the manager being asked and the lock being tried the command has one question to a service that is not
+    // there: eight seconds is far more than that takes on a busy computer, and less than the ten it would wait had it
+    // stopped a service. One that waits gets the lock after eight, and deletes.
+    let (code, out, err, returned_first) =
+        purge_while_the_lock_is_held(&bench, lock, &asked, std::time::Duration::from_secs(8));
+    assert!(out.contains("Auto-start entry: there was none."), "{out}");
+    assert!(asked.exists(), "the stand-in was never asked: {out}");
+    assert_eq!((code, err.as_str()), (1, SERVICE_LOCK_IS_HELD), "{out}");
+    assert!(returned_first, "the command was still waiting when the lock was let go: {out}");
+    assert_eq!(names_of_tenawa_folders(&bench), before, "{out}");
+}
+
+#[test]
+fn a_service_lock_that_is_never_let_go_after_the_entry_was_unloaded_keeps_every_file() {
+    let (bench, lock) = set_up_with_a_held_lock();
+    let before = names_of_tenawa_folders(&bench);
+
+    // Once the entry is unloaded the command waits its ten seconds and gives up; thirty leaves a busy computer twenty.
+    // A wait with no end gets the lock after thirty and deletes.
+    let booted_out = bench.root().join("booted-out");
+    let (code, out, err, returned_first) =
+        purge_while_the_lock_is_held(&bench, lock, &booted_out, std::time::Duration::from_secs(30));
+    assert_eq!((code, err.as_str()), (1, SERVICE_LOCK_IS_HELD), "{out}");
+    assert!(returned_first, "the command was still waiting when the lock was let go: {out}");
+    assert!(bench.root().join("booted-out").exists(), "the entry was not unloaded: {out}");
+    assert_eq!(names_of_tenawa_folders(&bench), before, "{out}");
+}
+
+#[test]
+fn a_service_lock_that_is_let_go_a_while_after_the_entry_was_unloaded_does_not_stop_the_purge() {
+    let (bench, lock) = set_up_with_a_held_lock();
+    let booted_out = bench.root().join("booted-out");
+    let (code, out, err) = std::thread::scope(|scope| {
+        // The process of the service ends a while after its channel is gone: the command is a program of its own, with
+        // no clock to hand it, so this is real time, well inside the ten seconds the command gives.
+        scope.spawn(move || {
+            let began = std::time::Instant::now();
+            while !booted_out.exists() && began.elapsed() < std::time::Duration::from_secs(60) {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            drop(lock);
+        });
+        bench.tenawa(&["uninstall", "--purge"])
+    });
+    assert_eq!((code, err.as_str()), (0, ""), "{out}");
+    assert!(!bench.space.config_dir().exists() && !bench.space.data_dir().exists(), "{out}");
 }
 
 #[test]

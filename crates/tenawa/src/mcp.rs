@@ -302,7 +302,7 @@ mod tests {
     }
 
     #[test]
-    fn the_stdio_list_of_windows_is_the_reading_tools_and_the_list_of_every_other_system_is_whole() {
+    fn the_stdio_list_of_windows_is_the_tools_of_the_table_and_the_list_of_every_other_system_is_whole() {
         use crate::assemble::tool_infos_for;
         let tools = tool_set().unwrap();
         let names_on = |os: &str| -> Vec<String> {
@@ -313,7 +313,24 @@ mod tests {
         assert_eq!(names_on("linux"), names_on("macos"));
         assert_eq!(
             names_on("windows"),
-            ["overview", "my_turn", "look", "whats_new", "history", "find_conversations", "engine_functions"]
+            [
+                "overview",
+                "my_turn",
+                "look",
+                "whats_new",
+                "history",
+                "find_conversations",
+                "engine_functions",
+                "say",
+                "press",
+                "stop_turn",
+                "keep_alive",
+                "start_session",
+                "open_terminal",
+                "new_project",
+                "new_branch",
+                "end_session"
+            ]
         );
     }
 
@@ -335,13 +352,13 @@ mod tests {
                         params["tool"].as_str().unwrap_or_default().to_string(),
                     );
                     seen.lock().unwrap().push((caller, tool));
-                    Err(ToolError::unsupported_on_windows("`say`"))
+                    Err(ToolError::unsupported_on_windows("`mute`"))
                 }
             })
         };
         stand_in_service(&folder.socket(), Ops::new([call]));
         let infos = tool_infos_for(&tool_set().unwrap(), "windows");
-        assert!(infos.iter().all(|info| info.name != "say"));
+        assert!(infos.iter().all(|info| info.name != "mute"));
         let server = StdioServer::new(&infos, Client::at(folder.socket()));
         let (mut agent, pipe) = Agent::pipe();
         let (read, write) = tokio::io::split(pipe);
@@ -354,12 +371,11 @@ mod tests {
             .iter()
             .filter_map(|tool| tool["name"].as_str())
             .collect();
-        assert!(!listed.contains(&"say") && listed.contains(&"look"), "{listed:?}");
-        let answer =
-            agent.request("tools/call", json!({"name": "say", "arguments": {"id": "t1", "text": "x"}})).await;
+        assert!(!listed.contains(&"mute") && listed.contains(&"look"), "{listed:?}");
+        let answer = agent.request("tools/call", json!({"name": "mute", "arguments": {}})).await;
         assert_eq!(answer["result"]["isError"], json!(true), "{answer}");
         assert_eq!(answer["result"]["structuredContent"]["error"], json!("unsupported"), "{answer}");
-        assert_eq!(*seen.lock().unwrap(), [("stdio".to_string(), "say".to_string())]);
+        assert_eq!(*seen.lock().unwrap(), [("stdio".to_string(), "mute".to_string())]);
         serving.abort();
     }
 

@@ -99,10 +99,10 @@ pub enum ServeError {
     /// Another service holds the lock of this data folder.
     #[error("a tenawa service is already running for {}", .0.display())]
     AlreadyRunning(PathBuf),
-    /// The service serves only this computer and only reads, and the place record says this
+    /// The service serves only this computer, and the place record says this
     /// computer is joined to a main computer.
     #[error(
-        "this computer is recorded as joined to a main computer, and this service serves only this computer and only reads: it does not serve a computer that is joined. Take the join out of the settings (`role` and `main_address` in settings.toml) and the join key file (`join-key`), then start the service again"
+        "this computer is recorded as joined to a main computer, and this service serves only this computer: it does not serve a computer that is joined. Take the join out of the settings (`role` and `main_address` in settings.toml) and the join key file (`join-key`), then start the service again"
     )]
     JoinedPlace,
     /// The process runs at an integrity level the service does not run at (Windows, decision
@@ -430,9 +430,9 @@ async fn run_as<S: Seam>(
             };
             (assembly, Some(meeting))
         }
-        // Serves only this computer, and only reads: no senders, no meeting, no joined line,
-        // no outside entrance, and nothing of the line is kept across a change of place.
-        Profile::LocalReadOnly => {
+        // Serves only this computer: no senders, no meeting, no joined line, no outside
+        // entrance, and nothing of the line is kept across a change of place.
+        Profile::Local => {
             let assembly = assemble_local(
                 LocalInputs {
                     engine,
@@ -459,7 +459,7 @@ async fn run_as<S: Seam>(
         listener @ None => listener.insert(seam.listen(&dirs.data)?),
     };
     let role = match (profile, place.joined.is_some()) {
-        (Profile::LocalReadOnly, _) => "this computer only, read only",
+        (Profile::Local, _) => "this computer only",
         (Profile::Full, true) => "joined to a main computer",
         (Profile::Full, false) => "main computer",
     };
@@ -1281,7 +1281,7 @@ mod integrity_rule {
             // A bounded wait: a rule that was skipped would serve for ever.
             let error = tokio::time::timeout(
                 Duration::from_secs(20),
-                serve_after_the_integrity_rule(&process, log, &seam, Profile::LocalReadOnly),
+                serve_after_the_integrity_rule(&process, log, &seam, Profile::Local),
             )
             .await
             .expect("the service went on although the rule said no")
@@ -1647,9 +1647,20 @@ mod handed_in {
         answer["error"]["error"].as_str().unwrap_or("")
     }
 
-    /// The six engine methods a service that only reads sends.
-    const SIX: [&str; 6] =
-        ["hello", "rpc.discover", "terminal.list", "terminal.get", "terminal.read", "terminal.rm"];
+    /// The engine methods a service that serves only its own computer sends, written out here too.
+    const LISTED: [&str; 11] = [
+        "hello",
+        "rpc.discover",
+        "terminal.list",
+        "terminal.get",
+        "terminal.read",
+        "terminal.rm",
+        "terminal.send",
+        "terminal.keys",
+        "terminal.interrupt",
+        "terminal.kill",
+        "terminal.label",
+    ];
 
     /// The addresses a scene is made of.
     struct Scene {
@@ -1680,8 +1691,8 @@ mod handed_in {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn the_local_read_only_profile_runs_three_jobs_and_four_ops() {
-        let service = running(Profile::LocalReadOnly, "three-and-four", |_, _| {}).await;
+    async fn the_local_profile_runs_three_jobs_and_four_ops() {
+        let service = running(Profile::Local, "three-and-four", |_, _| {}).await;
         // The four operations answer; nothing else does.
         let status = service.ask("status", json!({})).await;
         assert_eq!(status["ok"], true, "{status}");
@@ -1699,7 +1710,7 @@ mod handed_in {
             let refused = service.ask(op, json!({})).await;
             assert!(has_no_such_operation(&refused), "{op}: {refused}");
         }
-        assert!(service.said.text().contains("this computer only, read only"), "{}", service.said.text());
+        assert!(service.said.text().contains("(this computer only)"), "{}", service.said.text());
         // The assembly it is put together from: the three jobs, the four operations.
         let root = scratch("three-and-four-assembly");
         let store = Store::open(&Dirs { config: root.join("config"), data: root.join("data") }).unwrap();
@@ -1729,20 +1740,25 @@ mod handed_in {
         assert_eq!(jobs, ["sessions", "retention", "engine"]);
         let ops: Vec<&str> = assembly.ops.iter().map(|op| op.name).collect();
         assert_eq!(ops, ["call", "hide", "unhide", "status"]);
-        assert!(assembly.dispatcher.local_read_only());
+        assert!(assembly.dispatcher.local());
         let _ = fs::remove_dir_all(&root);
         service.stopped().await.unwrap();
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_windows_service_sends_only_reading_methods_and_rm() {
+    async fn a_windows_service_sends_only_the_listed_methods() {
         let mut ids = None;
-        let service = running(Profile::LocalReadOnly, "six-methods", |store, fake| {
+        let service = running(Profile::Local, "six-methods", |store, fake| {
             ids = Some(scene(store, fake));
         })
         .await;
         let scene = ids.unwrap();
         // Every allowed tool, hide and unhide, and every kept job round.
+        let agent = json!({"foreground": {"name": "claude", "argv": ["claude"], "cwd": "/work", "pid": 7}});
+        let worker = service.fake.add_terminal(agent.clone());
+        let busy = service.fake.add_terminal(agent);
+        service.fake.set_status(&worker, Some(json!({"state": "idle"})));
+        service.fake.set_status(&busy, Some(json!({"state": "working"})));
         let inputs = [
             ("overview", json!({})),
             ("my_turn", json!({})),
@@ -1753,21 +1769,44 @@ mod handed_in {
             ("engine_functions", json!({})),
             ("alert_targets", json!({"action": "list"})),
             ("file_link", json!({"action": "status"})),
+            ("say", json!({"id": worker, "text": "hello"})),
+            ("keep_alive", json!({"id": worker, "on": true})),
+            ("stop_turn", json!({"id": busy})),
+            ("end_session", json!({"id": busy})),
         ];
         for (tool, input) in inputs {
             let answered = service.tool(tool, input).await;
             assert_ne!(error_of(&answered), "unsupported", "{tool}: {answered}");
+            if ["say", "keep_alive", "stop_turn", "end_session"].contains(&tool) {
+                assert_eq!(answered["ok"], true, "{tool}: {answered}");
+            }
         }
+        // Keys are pressed on the screen that was looked at.
+        let looked = service.tool("look", json!({"id": worker})).await;
+        let token = looked["result"]["screen_token"].clone();
+        let pressed =
+            service.tool("press", json!({"id": worker, "keys": ["enter"], "screen_token": token})).await;
+        assert_eq!(pressed["ok"], true, "{pressed}");
         for op in ["hide", "unhide"] {
             let done = service.ask(op, json!({"id": scene.live})).await;
             assert_eq!(done["ok"], true, "{op}: {done}");
         }
         service.let_the_jobs_run().await;
         let methods = service.methods();
-        let outside: Vec<&String> = methods.iter().filter(|method| !SIX.contains(&method.as_str())).collect();
-        assert!(outside.is_empty(), "methods outside the six reached the engine: {outside:?}");
-        // Not vacuous: the reading and the removal did happen.
-        for method in ["hello", "terminal.list", "terminal.rm"] {
+        let outside: Vec<&String> =
+            methods.iter().filter(|method| !LISTED.contains(&method.as_str())).collect();
+        assert!(outside.is_empty(), "methods outside the list reached the engine: {outside:?}");
+        // Not vacuous: the reading, the removal and each of the writing methods did happen.
+        for method in [
+            "hello",
+            "terminal.list",
+            "terminal.rm",
+            "terminal.send",
+            "terminal.keys",
+            "terminal.interrupt",
+            "terminal.kill",
+            "terminal.label",
+        ] {
             assert!(methods.iter().any(|sent| sent == method), "`{method}` was never sent: {methods:?}");
         }
         // The fence stands at the one engine handle: whatever else is asked of it is refused and
@@ -1799,9 +1838,12 @@ mod handed_in {
         let engines: [&dyn Engine; 2] =
             [assembly.upkeep.engine.as_ref(), assembly.dispatcher.context().engine()];
         for engine in engines {
-            for method in ["terminal.send", "terminal.run", "terminal.kill", "terminal.interrupt"] {
+            for method in ["terminal.keep", "terminal.put_begin", "machine.add", "server.stop"] {
                 let error = engine.call(method, json!({}), None).await.unwrap_err();
-                assert!(error.to_string().contains("not sent by a read-only service"), "{method}: {error}");
+                assert!(
+                    error.to_string().contains("not sent by a service that serves only this computer"),
+                    "{method}: {error}"
+                );
             }
             assert!(engine.attach(tenawa_engine::AttachRequest::new("1", 80, 24)).await.is_err());
         }
@@ -1813,7 +1855,7 @@ mod handed_in {
     #[tokio::test(start_paused = true)]
     async fn every_rm_of_the_local_profile_names_a_record_that_ended_hidden() {
         let mut ids = None;
-        let service = running(Profile::LocalReadOnly, "rm-hidden", |store, fake| {
+        let service = running(Profile::Local, "rm-hidden", |store, fake| {
             ids = Some(scene(store, fake));
         })
         .await;
@@ -1837,15 +1879,15 @@ mod handed_in {
     #[tokio::test(start_paused = true)]
     async fn under_the_local_profile_a_captured_session_with_a_dead_holder_is_never_ended() {
         let mut ids = None;
-        let service = running(Profile::LocalReadOnly, "dead-holder", |store, fake| {
+        let service = running(Profile::Local, "dead-holder", |store, fake| {
             ids = Some(scene(store, fake));
         })
         .await;
         let scene = ids.unwrap();
         service.let_the_jobs_run().await;
         let said = service.said.text();
-        // The round that would end it did not select it: it was not tried and failed (the fence
-        // would have refused it), and it was not ended.
+        // The round that would end it did not select it: the fence lets `terminal.kill` through (for
+        // `end_session`), so only that no holder is judged gone keeps the round from ending it.
         assert!(!said.contains("could not be ended") && !said.contains("ended session"), "{said}");
         assert!(!service.methods().iter().any(|method| method == "terminal.kill"), "{:?}", service.methods());
         let record = service.fake.record(&scene.dead_holder_live).unwrap();
@@ -1861,12 +1903,11 @@ mod handed_in {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn the_windows_service_dispatcher_is_read_only() {
-        let service = running(Profile::LocalReadOnly, "dispatcher", |_, _| {}).await;
+    async fn the_windows_service_dispatcher_refuses_what_its_table_leaves_out() {
+        let service = running(Profile::Local, "dispatcher", |_, _| {}).await;
         let id = service.fake.add_terminal(json!({}));
         let before = service.methods().len();
         let changing = [
-            ("say", json!({"id": id, "text": "hello"})),
             ("mute", json!({"id": id, "on": true})),
             ("engine_call", json!({"function": "terminal.send", "args": {}})),
             ("accounts", json!({})),
@@ -1886,7 +1927,7 @@ mod handed_in {
     #[tokio::test(start_paused = true)]
     async fn a_tool_called_over_stdio_that_windows_does_not_list_is_refused_with_unsupported_and_reaches_nothing()
      {
-        let service = running(Profile::LocalReadOnly, "stdio-unlisted", |_, _| {}).await;
+        let service = running(Profile::Local, "stdio-unlisted", |_, _| {}).await;
         let id = service.fake.add_terminal(json!({}));
         let before = service.methods().len();
         // The tools that the stdio list of Windows leaves out, by name (they are the tools of the table's complement).
@@ -1895,29 +1936,10 @@ mod handed_in {
             .filter(|spec| !spec.listed_on_windows())
             .map(|spec| spec.name)
             .collect();
-        assert_eq!(
-            unlisted,
-            [
-                "accounts",
-                "alert_targets",
-                "say",
-                "press",
-                "stop_turn",
-                "mute",
-                "keep_alive",
-                "start_session",
-                "open_terminal",
-                "new_project",
-                "new_branch",
-                "end_session",
-                "engine_call",
-                "file_link"
-            ]
-        );
+        assert_eq!(unlisted, ["accounts", "alert_targets", "mute", "engine_call", "file_link"]);
         // Called by name as the caller `stdio` (what the stdio server names itself), each with a well-formed input:
         // the gate comes after the input check.
         let called = [
-            ("say", json!({"id": id, "text": "hello"})),
             ("mute", json!({"id": id, "on": true})),
             ("engine_call", json!({"function": "terminal.send", "args": {}})),
             ("accounts", json!({})),
@@ -1949,7 +1971,7 @@ mod handed_in {
 
     #[tokio::test(start_paused = true)]
     async fn a_named_other_host_is_host_unknown_under_the_local_profile() {
-        let service = running(Profile::LocalReadOnly, "other-host", |_, _| {}).await;
+        let service = running(Profile::Local, "other-host", |_, _| {}).await;
         let named = service.tool("overview", json!({"host": "elsewhere"})).await;
         assert_eq!(error_of(&named), "host_unknown", "{named}");
         // And its own name is no other computer.
@@ -1988,12 +2010,11 @@ mod handed_in {
         // The setting says the service starts the engine, and the engine is down. The first round of the
         // engine job runs before the service listens, so by the time it is ready the start was tried (and
         // here it fails, which is how it is seen).
-        let service =
-            running_with(Profile::LocalReadOnly, "start-self", engine_that_cannot_start, |store, fake| {
-                store.update_settings(|settings| settings.engine_start = Some(EngineStart::Own)).unwrap();
-                fake.set_down(true);
-            })
-            .await;
+        let service = running_with(Profile::Local, "start-self", engine_that_cannot_start, |store, fake| {
+            store.update_settings(|settings| settings.engine_start = Some(EngineStart::Own)).unwrap();
+            fake.set_down(true);
+        })
+        .await;
         let said = service.said.text();
         assert_eq!(said.matches("The engine could not be started: ").count(), 1, "{said}");
         // Where the program can be run, it was run: the start was really tried, not only said.
@@ -2016,8 +2037,8 @@ mod handed_in {
     async fn nothing_is_started_when_no_choice_or_the_choice_external_was_made() {
         // (shape, what the settings say, whether the sentence of where to choose is said)
         let cases = [
-            (Profile::LocalReadOnly, None, true),
-            (Profile::LocalReadOnly, Some(EngineStart::External), false),
+            (Profile::Local, None, true),
+            (Profile::Local, Some(EngineStart::External), false),
             (Profile::Full, None, false),
             (Profile::Full, Some(EngineStart::External), false),
         ];
@@ -2120,16 +2141,17 @@ mod handed_in {
         let (seam, _connections, _stop) = handed_in();
         let said = Said::default();
         let log = Log::to(said.clone(), Arc::new(SystemClock));
-        let ended = tokio::time::timeout(
-            Duration::from_secs(20),
-            serve(&process, log, &*seam, Profile::LocalReadOnly),
-        )
-        .await
-        .expect("a joined computer was served instead of refused");
+        let ended =
+            tokio::time::timeout(Duration::from_secs(20), serve(&process, log, &*seam, Profile::Local))
+                .await
+                .expect("a joined computer was served instead of refused");
         let error = ended.unwrap_err();
         assert!(matches!(error, ServeError::JoinedPlace), "{error}");
         let words = error.to_string();
-        assert!(words.contains("joined to a main computer") && words.contains("only reads"), "{words}");
+        assert!(
+            words.contains("joined to a main computer") && words.contains("serves only this computer"),
+            "{words}"
+        );
         // Nothing was listened on, and nothing is left to clean but what it made itself.
         assert!(seam.connections.lock().unwrap().is_some(), "it listened");
         assert!(!said.text().contains("service ready"), "{}", said.text());
@@ -2200,17 +2222,17 @@ mod handed_in {
         assert_eq!(jobs, ["sessions", "retention", "engine", "alerts", "link"]);
         let ops: Vec<&str> = assembly.ops.iter().map(|op| op.name).collect();
         assert_eq!(ops, ["call", "hide", "unhide", "status", "leave", "channel_next", "channel_ack"]);
-        assert!(!assembly.dispatcher.local_read_only());
+        assert!(!assembly.dispatcher.local());
         // The rules of the shape: today's.
         assert!(Profile::Full.serves_a_joined_computer());
-        assert!(!Profile::LocalReadOnly.serves_a_joined_computer());
+        assert!(!Profile::Local.serves_a_joined_computer());
         // The full profile asks the operating system whether a holder is there.
         #[cfg(unix)]
         {
             let me = tenawa_capture::Holder::new(std::process::id());
             let gone = tenawa_capture::Holder::new(2_000_000_000);
             assert!(Profile::Full.holder_alive(&me) && !Profile::Full.holder_alive(&gone));
-            assert!(Profile::LocalReadOnly.holder_alive(&gone));
+            assert!(Profile::Local.holder_alive(&gone));
         }
         let _ = fs::remove_dir_all(&root);
         service.stopped().await.unwrap();

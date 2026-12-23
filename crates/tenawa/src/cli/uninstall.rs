@@ -39,7 +39,11 @@
 //! up to 20 s earlier, so a missing socket is no proof that no service is
 //! starting. Before anything is purged, uninstall takes that same lock and
 //! keeps it until the purge has returned; when it cannot, a service holds it,
-//! and nothing is deleted. A service that is started while uninstall holds
+//! and nothing is deleted. A service that this run stopped (its entry was
+//! unloaded now) closes its socket a moment before its process lets the lock
+//! go, so for that one the lock is tried again until the end of the same
+//! [`GONE_LIMIT`] window it had to stop answering; anywhere else it is tried
+//! once. A service that is started while uninstall holds
 //! the lock ends with its "already running" message, and is started again
 //! once uninstall is over. The lock file is one of the files the purge
 //! deletes, in the order the store deletes them, so the lock is no longer
@@ -74,6 +78,7 @@ use tenawa_setup::{
     AutoStartError, EntryKind, Os, Place, PurgeError, ShellFileError, Unregistered, capture_off, purge,
 };
 use tenawa_store::{Kept, Others, Purged, SETTINGS_FILE};
+use tokio::time::Instant;
 
 pub fn command() -> CommandSpec {
     CommandSpec {
@@ -138,6 +143,16 @@ async fn still_running(client: &Client, limit: Duration) -> Option<Running> {
         }
         tokio::time::sleep(GONE_POLL).await;
     }
+}
+
+/// What the deleting of `--purge` waits for first: the service that the entry of this run ran
+/// (`unloaded`: the entry was unloaded now) gets [`GONE_LIMIT`] to stop answering, and its lock has
+/// to be free by the END OF THE SAME window (the moment returned). One window for both, counted from
+/// here. Where nothing was unloaded nothing is waited for: one question, one try of the lock.
+async fn wait_for_the_service(client: &Client, unloaded: bool) -> (Option<Running>, Instant) {
+    let limit = if unloaded { GONE_LIMIT } else { Duration::ZERO };
+    let ends = Instant::now() + limit;
+    (still_running(client, limit).await, ends)
 }
 
 /// What is said of a service that is still running.
@@ -322,6 +337,31 @@ fn hold_service_lock(data: &Path) -> Result<Held, LockProblem> {
         Ok(()) => Ok(Held(Some(file))),
         Err(TryLockError::WouldBlock) => Err(LockProblem::Held),
         Err(TryLockError::Error(error)) => Err(LockProblem::Io(error)),
+    }
+}
+
+/// Take the service lock, trying again until `ends` while somebody holds it. A service closes its
+/// channel before its process lets the lock go, so one that has just stopped answering may hold it
+/// for a moment longer. Anything but "held" is the answer at once; at `ends` (or when `ends` is not
+/// in the future) a held lock stays [`LockProblem::Held`].
+async fn hold_service_lock_until(data: &Path, ends: Instant) -> Result<Held, LockProblem> {
+    loop {
+        match hold_service_lock(data) {
+            Err(LockProblem::Held) if Instant::now() < ends => tokio::time::sleep(GONE_POLL).await,
+            answer => return answer,
+        }
+    }
+}
+
+/// The deleting of `--purge`: under the service lock, waited for until `ends`, and held until the
+/// folders are gone. Whether it failed.
+async fn purge_under_the_lock(lang: Lang, place: &Place<'_>, ends: Instant, out: &mut Out<'_>) -> bool {
+    match hold_service_lock_until(&place.dirs.data, ends).await {
+        Ok(held) => purge_folders(lang, place, out, &held),
+        Err(problem) => {
+            out.complain(&lock_sentence(lang, &problem));
+            true
+        }
     }
 }
 
@@ -616,9 +656,11 @@ fn take_away(app: &App<'_>, place: &Place<'_>, purging: bool, out: &mut Out<'_>)
 
     // The service the entry ran ends with the entry: it gets a moment for
     // that. One that somebody started by hand goes on running.
-    let limit = if unloaded { GONE_LIMIT } else { Duration::ZERO };
     let client = app.client();
-    let running = app.block_on(still_running(&client, limit)).ok().flatten();
+    let (running, ends) = match app.block_on(wait_for_the_service(&client, unloaded)) {
+        Ok(waited) => waited,
+        Err(_) => (None, Instant::now()),
+    };
     if let Some(running) = &running {
         out.say(&still_running_sentence(lang, running));
     }
@@ -639,11 +681,11 @@ fn take_away(app: &App<'_>, place: &Place<'_>, purging: bool, out: &mut Out<'_>)
         // The service lock is taken before anything is deleted and held
         // until the purge has returned: a service that is starting has taken
         // it already, well before its socket is there.
-        match hold_service_lock(&place.dirs.data) {
-            Ok(held) => failed |= purge_folders(lang, place, out, &held),
+        match app.block_on(purge_under_the_lock(lang, place, ends, out)) {
+            Ok(purge_failed) => failed |= purge_failed,
             Err(problem) => {
                 failed = true;
-                out.complain(&lock_sentence(lang, &problem));
+                out.complain(&problem);
             }
         }
     }
@@ -744,27 +786,106 @@ mod stays_tests {
 #[cfg(unix)]
 mod tests {
     use super::super::EXIT_USAGE;
-    use super::super::testing::{Scratch, async_stand_in, process, run_line};
+    use super::super::testing::{Scratch, process, run_line};
     use super::*;
     use crate::channel::{Ending, answer_line, refusal};
     use std::sync::atomic::Ordering;
+    use tenawa_core::names::Dirs;
+    use tenawa_setup::{Platform, System};
 
     fn refusal_line(ending: Ending) -> Option<String> {
         Some(answer_line(Err(refusal(ending))))
+    }
+
+    // The tests that ask a stand-in over a real socket run on a paused clock that ONLY [`by_hand`] moves.
+    // Left to itself a paused clock jumps to the next timer whenever the runtime waits, also when it
+    // waits for a socket that is about to be ready: then a question whose answer is on its way ends at
+    // its limit and the service counts as silent. So the clock is held, and the stand-in says when the
+    // product is waiting for time and for how long; what a test measures is then the same however
+    // soon a socket is ready.
+
+    /// How long the clock stays held at most, in real time: a test whose stand-in never says its step
+    /// then fails on the timers of its own instead of hanging.
+    const HELD_AT_MOST: Duration = Duration::from_secs(30);
+
+    /// What the stand-in of a test says: the product now waits this long for time to pass.
+    type Waits = tokio::sync::mpsc::UnboundedSender<Duration>;
+
+    /// Run `asked`, moving the clock only by what the stand-in says on `waits`.
+    async fn by_hand<T>(
+        waits: &mut tokio::sync::mpsc::UnboundedReceiver<Duration>,
+        asked: impl std::future::Future<Output = T>,
+    ) -> T {
+        // A blocking task that runs keeps a paused clock of tokio from moving by itself.
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let holding = tokio::task::spawn_blocking(move || {
+            let _ = held.recv_timeout(HELD_AT_MOST);
+        });
+        let mut asked = std::pin::pin!(asked);
+        let answer = loop {
+            tokio::select! {
+                biased;
+                answer = &mut asked => break answer,
+                // (One millisecond more: a timer fires at the next whole millisecond.)
+                Some(wait) = waits.recv() => tokio::time::advance(wait + Duration::from_millis(1)).await,
+            }
+        };
+        drop(release);
+        holding.await.unwrap();
+        answer
+    }
+
+    /// The stand-in of `testing::async_stand_in` (the lines of `script` in turn, then the last one
+    /// again or no listener), which also says on `waits` that the product waits [`GONE_POLL`]: it
+    /// does once it has let go of a connection that was answered, because its wait starts in the
+    /// same step as it takes the answer.
+    fn stepping_stand_in(
+        socket: &Path,
+        script: Vec<Option<String>>,
+        repeat_last: bool,
+        waits: Waits,
+    ) -> std::sync::Arc<std::sync::atomic::AtomicUsize> {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::UnixListener::bind(socket).unwrap();
+        let seen = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = seen.clone();
+        tokio::spawn(async move {
+            loop {
+                let index = counted.load(Ordering::SeqCst);
+                if index >= script.len() && !repeat_last {
+                    return;
+                }
+                let Ok((stream, _)) = listener.accept().await else { return };
+                counted.fetch_add(1, Ordering::SeqCst);
+                let (read, mut write) = stream.into_split();
+                let mut read = tokio::io::BufReader::new(read);
+                let mut line = String::new();
+                let _ = read.read_line(&mut line).await;
+                if let Some(answer) = &script[index.min(script.len() - 1)] {
+                    let _ = write.write_all(format!("{answer}\n").as_bytes()).await;
+                    // Until the other side has closed: it has then taken the answer.
+                    let _ = read.read_to_end(&mut Vec::new()).await;
+                    let _ = waits.send(GONE_POLL);
+                }
+            }
+        });
+        seen
     }
 
     #[tokio::test(start_paused = true)]
     async fn a_service_that_says_it_is_stopping_is_waited_for_and_is_gone_when_it_stops_answering() {
         let scratch = Scratch::new("gone-after-stopping");
         let socket = scratch.0.join("s.sock");
+        let (waits, mut waited) = tokio::sync::mpsc::unbounded_channel();
         // It refuses twice, then the listener is gone.
-        let seen = async_stand_in(
+        let seen = stepping_stand_in(
             &socket,
             vec![refusal_line(Ending::Stopping), refusal_line(Ending::StartingOver)],
             false,
+            waits,
         );
         let asked = tokio::time::Instant::now();
-        let running = still_running(&Client::at(&socket), GONE_LIMIT).await;
+        let running = by_hand(&mut waited, still_running(&Client::at(&socket), GONE_LIMIT)).await;
         assert_eq!(running, None, "the service stopped answering");
         assert_eq!(seen.load(Ordering::SeqCst), 2, "a refusal was taken for a service that is gone");
         assert!(asked.elapsed() < GONE_LIMIT, "{:?}", asked.elapsed());
@@ -774,15 +895,17 @@ mod tests {
     async fn a_service_that_keeps_saying_it_is_stopping_is_still_running_at_the_limit() {
         let scratch = Scratch::new("refusing");
         let socket = scratch.0.join("s.sock");
-        let seen = async_stand_in(&socket, vec![refusal_line(Ending::Stopping)], true);
+        let (waits, mut waited) = tokio::sync::mpsc::unbounded_channel();
+        let seen = stepping_stand_in(&socket, vec![refusal_line(Ending::Stopping)], true, waits);
         let asked = tokio::time::Instant::now();
-        let running = still_running(&Client::at(&socket), GONE_LIMIT).await;
+        let running = by_hand(&mut waited, still_running(&Client::at(&socket), GONE_LIMIT)).await;
         assert_eq!(running, Some(Running { pid: None }));
         assert!(asked.elapsed() >= GONE_LIMIT, "{:?}", asked.elapsed());
         assert!(seen.load(Ordering::SeqCst) > 2, "it was not asked again and again until the limit");
         // Without a moment to wait it is one question.
         let before = seen.load(Ordering::SeqCst);
-        assert_eq!(still_running(&Client::at(&socket), Duration::ZERO).await, Some(Running { pid: None }));
+        let once = by_hand(&mut waited, still_running(&Client::at(&socket), Duration::ZERO)).await;
+        assert_eq!(once, Some(Running { pid: None }));
         assert_eq!(seen.load(Ordering::SeqCst), before + 1);
     }
 
@@ -791,18 +914,25 @@ mod tests {
     {
         let scratch = Scratch::new("silent");
         let socket = scratch.0.join("s.sock");
-        // It accepts every connection and keeps it open, and says nothing.
+        // It accepts every connection and keeps it open, and says nothing: once it has the question,
+        // what the product waits for is the limit of that question.
+        let (waits, mut waited) = tokio::sync::mpsc::unbounded_channel();
         let listener = tokio::net::UnixListener::bind(&socket).unwrap();
         let holding = tokio::spawn(async move {
+            use tokio::io::AsyncBufReadExt;
             let mut held = Vec::new();
             while let Ok((stream, _)) = listener.accept().await {
+                let mut stream = tokio::io::BufReader::new(stream);
+                let _ = stream.read_line(&mut String::new()).await;
+                let _ = waits.send(STATUS_LIMIT);
                 held.push(stream);
             }
         });
         let asked = tokio::time::Instant::now();
         // (An outer limit, so that a question that never ends fails this test and does not hang it.)
-        let running =
-            tokio::time::timeout(STATUS_LIMIT * 3, still_running(&Client::at(&socket), Duration::ZERO)).await;
+        let client = Client::at(&socket);
+        let question = tokio::time::timeout(STATUS_LIMIT * 3, still_running(&client, Duration::ZERO));
+        let running = by_hand(&mut waited, question).await;
         assert_eq!(running.ok(), Some(Some(Running { pid: None })), "the question did not end by itself");
         assert!(
             asked.elapsed() >= STATUS_LIMIT && asked.elapsed() < STATUS_LIMIT * 2,
@@ -811,11 +941,115 @@ mod tests {
         );
         // It is not asked again until the moment the caller gave: silence is an answer of its own kind.
         let asked = tokio::time::Instant::now();
-        let running =
-            tokio::time::timeout(STATUS_LIMIT * 3, still_running(&Client::at(&socket), GONE_LIMIT)).await;
+        let question = tokio::time::timeout(STATUS_LIMIT * 3, still_running(&client, GONE_LIMIT));
+        let running = by_hand(&mut waited, question).await;
         assert_eq!(running.ok(), Some(Some(Running { pid: None })));
         assert!(asked.elapsed() < STATUS_LIMIT * 2, "{:?}", asked.elapsed());
         holding.abort();
+    }
+
+    /// tenawa's two folders in `scratch`, as a service leaves them behind: the store's files and the lock file.
+    fn left_folders(scratch: &Scratch) -> Dirs {
+        let dirs = Dirs { config: scratch.0.join("c"), data: scratch.0.join("d") };
+        let store = tenawa_store::Store::open(&dirs).unwrap();
+        store.update_settings(|_| {}).unwrap();
+        std::fs::write(dirs.data.join(SERVICE_LOCK_FILE), "").unwrap();
+        dirs
+    }
+
+    /// The service lock as another process holds it, until the file is dropped.
+    fn held_lock(dirs: &Dirs) -> File {
+        let file = OpenOptions::new().write(true).open(dirs.data.join(SERVICE_LOCK_FILE)).unwrap();
+        file.try_lock().unwrap();
+        file
+    }
+
+    /// The deleting step of `--purge` in `scratch`, waited for until `ends`: whether it failed, and what it said.
+    async fn purge_step(scratch: &Scratch, dirs: &Dirs, ends: Instant) -> (bool, String, String) {
+        let env = |_: &str| None;
+        let place = Place {
+            home: scratch.0.join("home"),
+            env: &env,
+            dirs: dirs.clone(),
+            program: scratch.0.join("tenawa"),
+            platform: Platform::of(std::env::consts::OS, std::env::consts::ARCH).unwrap(),
+            uid: 501,
+            apps_root: PathBuf::from("/"),
+            boundary: &System,
+        };
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let failed =
+            purge_under_the_lock(Lang::En, &place, ends, &mut Out { out: &mut out, err: &mut err }).await;
+        (failed, String::from_utf8(out).unwrap(), String::from_utf8(err).unwrap())
+    }
+
+    fn names_in(folder: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(folder)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_service_lock_that_is_let_go_late_but_inside_the_window_is_waited_for_and_the_folders_go() {
+        let scratch = Scratch::new("lock-late");
+        let dirs = left_folders(&scratch);
+        let holder = held_lock(&dirs);
+        let asked = Instant::now();
+        let late = Duration::from_secs(3);
+        let release = tokio::spawn(async move {
+            tokio::time::sleep(late).await;
+            drop(holder);
+        });
+        let (failed, out, err) = purge_step(&scratch, &dirs, asked + GONE_LIMIT).await;
+        assert!(!failed && err.is_empty(), "{out}{err}");
+        assert!(!dirs.data.exists() && !dirs.config.exists(), "{out}");
+        assert!(asked.elapsed() >= late && asked.elapsed() < GONE_LIMIT, "{:?}", asked.elapsed());
+        release.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_service_lock_that_stays_held_refuses_at_the_end_of_the_window_and_nothing_is_deleted() {
+        let scratch = Scratch::new("lock-held");
+        let dirs = left_folders(&scratch);
+        let _holder = held_lock(&dirs);
+        let before = (names_in(&dirs.config), names_in(&dirs.data));
+        let refused = "tenawa: tenawa's folders were not deleted: a tenawa service holds the service lock of the data folder (it is running, or it is starting). Stop it and run `tenawa uninstall --purge` again.\n";
+        // With nothing to wait for, one try: no time passes.
+        let asked = Instant::now();
+        let (failed, out, err) = purge_step(&scratch, &dirs, asked).await;
+        assert_eq!((failed, out.as_str(), err.as_str()), (true, "", refused));
+        assert_eq!(asked.elapsed(), Duration::ZERO);
+        // With a window: the same refusal, and no later than its end.
+        let (failed, out, err) = purge_step(&scratch, &dirs, asked + GONE_LIMIT).await;
+        assert_eq!((failed, out.as_str(), err.as_str()), (true, "", refused));
+        assert!(asked.elapsed() <= GONE_LIMIT + GONE_POLL, "{:?}", asked.elapsed());
+        assert_eq!((names_in(&dirs.config), names_in(&dirs.data)), before);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_lock_has_the_window_of_the_service_and_no_window_where_nothing_was_unloaded() {
+        let scratch = Scratch::new("one-window");
+        let socket = scratch.0.join("s.sock");
+        // It is stopping for thirty questions, and then it is gone: three seconds of the window.
+        let (waits, mut waited) = tokio::sync::mpsc::unbounded_channel();
+        let seen = stepping_stand_in(&socket, vec![refusal_line(Ending::Stopping); 30], false, waits);
+        let asked = Instant::now();
+        let (running, ends) = by_hand(&mut waited, wait_for_the_service(&Client::at(&socket), true)).await;
+        assert_eq!(running, None);
+        assert_eq!(seen.load(Ordering::SeqCst), 30);
+        assert!(asked.elapsed() >= GONE_POLL * 30, "{:?}", asked.elapsed());
+        assert_eq!(ends, asked + GONE_LIMIT, "the window of the lock does not start again after the wait");
+        // Nothing was unloaded: one question, and nothing is left of a window.
+        let socket = scratch.0.join("t.sock");
+        let (waits, mut waited) = tokio::sync::mpsc::unbounded_channel();
+        let seen = stepping_stand_in(&socket, vec![refusal_line(Ending::Stopping)], true, waits);
+        let asked = Instant::now();
+        let (running, ends) = by_hand(&mut waited, wait_for_the_service(&Client::at(&socket), false)).await;
+        assert_eq!((running, ends), (Some(Running { pid: None }), asked));
+        assert_eq!(seen.load(Ordering::SeqCst), 1);
     }
 
     #[test]

@@ -125,7 +125,7 @@ mod tests {
         let tools = tool_set().unwrap();
         let listed = listed_here(&tools);
         if cfg!(windows) {
-            assert_eq!(listed.len(), 7);
+            assert_eq!(listed.len(), 16);
             assert!(
                 listed.iter().all(|info| tenawa_core::tools::tool(info.name).unwrap().listed_on_windows())
             );

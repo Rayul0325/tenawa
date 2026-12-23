@@ -27,8 +27,16 @@ use std::sync::Once;
 
 /// What stands in the place of the value that names a pipe.
 const VALUE_WORD: &str = "<value>";
+const KEY_WORD: &str = "<key>";
 /// The start of that value (the digits that follow it are hexadecimal).
 const VALUE_START: &str = "tnw_pipe_";
+/// How the keys and tokens of the entrance start (`tnw_`, then nothing or `at_`, `rt_`, `ac_`), and how many hex
+/// digits at least follow in one.
+const KEY_START: &str = "tnw_";
+const KEY_KINDS: [&str; 4] = ["at_", "rt_", "ac_", ""];
+const KEY_DIGITS: usize = 32;
+const TICKET_START: &str = "ticket=";
+const TICKET_WORD: &str = "<ticket>";
 /// A name shorter than this is not hidden: it would hide every place it is a part of a word.
 const SHORTEST_NAME: usize = 3;
 
@@ -138,6 +146,8 @@ impl Hide {
     #[must_use]
     pub fn text(&self, text: &str) -> String {
         let text = hide_values(text);
+        let text = hide_keys(&text);
+        let text = hide_tickets(&text);
         // The longest first, in one pass: at each place the longest hidden text that starts there is replaced.
         let mut items: Vec<(String, &'static str)> =
             self.items.iter().map(|(what, word)| (what.to_ascii_lowercase(), *word)).collect();
@@ -235,6 +245,52 @@ pub fn hide_panics_from_the_public_log() {
     });
 }
 
+/// `text` with every key and token of the entrance replaced by one word: a test of the entrance on a public log
+/// never prints one, and a failure that quotes an answer is no exception.
+fn hide_keys(text: &str) -> String {
+    let lower = text.to_ascii_lowercase();
+    let mut out = String::with_capacity(text.len());
+    let (mut at, mut from) = (0, 0);
+    while let Some(found) = lower[from..].find(KEY_START) {
+        let start = from + found;
+        let rest = &lower[start + KEY_START.len()..];
+        let whole = KEY_KINDS.iter().find_map(|kind| {
+            let digits = rest.strip_prefix(kind)?.bytes().take_while(u8::is_ascii_hexdigit).count();
+            (digits >= KEY_DIGITS).then_some(KEY_START.len() + kind.len() + digits)
+        });
+        from = start + KEY_START.len();
+        if let Some(length) = whole {
+            out.push_str(&text[at..start]);
+            out.push_str(KEY_WORD);
+            at = start + length;
+            from = at;
+        }
+    }
+    out.push_str(&text[at..]);
+    out
+}
+
+/// `text` with the ticket in an address (`ticket=` and its hex digits: the page of a waiting login, and the
+/// address of a file link) replaced by one word. A failing login test would otherwise quote it.
+fn hide_tickets(text: &str) -> String {
+    let lower = text.to_ascii_lowercase();
+    let mut out = String::with_capacity(text.len());
+    let (mut at, mut from) = (0, 0);
+    while let Some(found) = lower[from..].find(TICKET_START) {
+        let start = from + found + TICKET_START.len();
+        let digits = lower[start..].bytes().take_while(u8::is_ascii_hexdigit).count();
+        from = start;
+        if digits >= KEY_DIGITS {
+            out.push_str(&text[at..start]);
+            out.push_str(TICKET_WORD);
+            at = start + digits;
+            from = at;
+        }
+    }
+    out.push_str(&text[at..]);
+    out
+}
+
 /// `text` with every value that names a pipe (`tnw_pipe_` and its digits) replaced by one word.
 fn hide_values(text: &str) -> String {
     let lower = text.to_ascii_lowercase();
@@ -275,4 +331,36 @@ pub fn tail(text: &str, most: usize) -> String {
     }
     let kept: String = text.chars().skip(count - most).collect();
     format!("...{kept}")
+}
+
+#[cfg(test)]
+mod key_tests {
+    use super::*;
+
+    #[test]
+    fn a_key_or_a_token_of_the_entrance_is_never_said() {
+        let digits = "0123456789abcdef".repeat(4);
+        for kind in ["", "at_", "rt_", "ac_"] {
+            let said = Hide::new().text(&format!("answered tnw_{kind}{digits} and TNW_{kind}{digits}."));
+            assert_eq!(said, "answered <key> and <key>.", "{kind}");
+        }
+        // What only starts like one stays: a name, a short run of digits.
+        let plain = "tnw_tools tnw_at_12 xtnw";
+        assert_eq!(Hide::new().text(plain), plain);
+    }
+
+    #[test]
+    fn the_ticket_of_a_page_or_of_a_file_link_is_never_said() {
+        let digits = "0123456789abcdef".repeat(4);
+        let page = format!(
+            "no page: 303 http://127.0.0.1:1/oauth/wait?ticket={digits} and /file?TICKET={digits}&x=1"
+        );
+        assert_eq!(
+            Hide::new().text(&page),
+            "no page: 303 http://127.0.0.1:1/oauth/wait?ticket=<ticket> and /file?TICKET=<ticket>&x=1"
+        );
+        // Words that only start like one stay.
+        let plain = "ticket=none ticket=12";
+        assert_eq!(Hide::new().text(plain), plain);
+    }
 }

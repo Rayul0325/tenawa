@@ -1744,6 +1744,7 @@ version = "0.2.0"
 dependencies = [
  "portable-pty",
  "rustls",
+ "socket2",
  "tokio",
  "tokio-rustls",
  "windows-sys 0.61.2",

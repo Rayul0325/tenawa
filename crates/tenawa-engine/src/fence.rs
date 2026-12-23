@@ -1,7 +1,8 @@
 //! The fence of a service that serves only its own computer (decisions 0102 and 0116): a
 //! wrapper around the one engine handle that lets through the fourteen engine methods such a
-//! service needs and refuses every other method, the change subscription and the attach
-//! stream, before anything is sent.
+//! service needs and refuses every other method and the attach stream before anything is
+//! sent. The change subscription passes (the alert watcher follows the engine by it, decision
+//! 0118): it reads what the engine says of changes and changes nothing.
 //!
 //! The fourteen: `hello` and `rpc.discover` (what the engine is), `terminal.list`,
 //! `terminal.get` and `terminal.read` (what the sessions are and show), `terminal.send`,
@@ -13,7 +14,8 @@
 //! of a method and nothing else: what each is sent for, and for which session, is held by
 //! the tools' tests and the service's own tests.
 //!
-//! Not sent: `terminal.keep`, the file transfer methods, everything of the server, and the subscription and the attach.
+//! Not sent: `terminal.keep`, the file transfer methods, everything of the server, and the attach.
+//! (`events.subscribe` goes only as a subscription, never as a call.)
 
 use crate::attach::{AttachRequest, Attachment};
 use crate::changes::{ChangeStream, SubscribeOptions};
@@ -68,11 +70,8 @@ impl Engine for LocalEngine {
         self.inner.call(method, params, timeout)
     }
 
-    fn subscribe(&self, _options: SubscribeOptions) -> ChangeStream {
-        // A subscription that is over at once: nothing is sent to the engine.
-        let (sender, stream) = ChangeStream::channel(1);
-        drop(sender);
-        stream
+    fn subscribe(&self, options: SubscribeOptions) -> ChangeStream {
+        self.inner.subscribe(options)
     }
 
     fn attach(&self, _request: AttachRequest) -> BoxFuture<'_, Result<Attachment, EngineError>> {
@@ -157,11 +156,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_subscription_is_over_at_once_and_an_attach_is_refused() {
+    async fn a_subscription_is_the_engines_and_an_attach_is_refused() {
         let (fake, engine) = fenced();
         let mut stream = engine.subscribe(SubscribeOptions::default());
+        let first = tokio::time::timeout(Duration::from_secs(5), stream.next()).await;
+        assert!(matches!(first, Ok(Some(_))), "the subscription said nothing");
+        let address = fake.add_terminal(json!({}));
+        fake.set_status(&address, Some(json!({"state": "blocked"})));
         let next = tokio::time::timeout(Duration::from_secs(5), stream.next()).await;
-        assert!(matches!(next, Ok(None)), "the subscription went on");
+        assert!(matches!(next, Ok(Some(_))), "what changed in the engine did not arrive");
         let attached = engine.attach(AttachRequest::new("1", 80, 24)).await;
         assert!(matches!(attached, Err(EngineError::NotSent { .. })), "an attach went through");
         assert!(fake.calls().is_empty());

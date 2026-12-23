@@ -1152,7 +1152,35 @@ pub fn table_rows_of(bytes: &[u8], first: usize, stride: usize, owner_at: usize,
         .count()
 }
 
-/// A text on one line (the lines the summary reads are lines), cut at [`REASON_LIMIT`].
+/// The IPv4 address and port of each row of such a table whose owner is `pid`: the address is the four bytes at
+/// `address_at` inside a row, the port the first two bytes at `port_at`, both in the order of the network, as
+/// Windows keeps them. A row that is cut off by the end of the bytes is left out.
+#[must_use]
+pub fn table_ipv4_of(
+    bytes: &[u8],
+    first: usize,
+    stride: usize,
+    owner_at: usize,
+    address_at: usize,
+    port_at: usize,
+    pid: u32,
+) -> Vec<std::net::SocketAddrV4> {
+    let four = |at: usize| bytes.get(at..at + 4).map(|field| [field[0], field[1], field[2], field[3]]);
+    let count = four(0).map_or(0, |head| u32::from_ne_bytes(head) as usize);
+    (0..count.min(bytes.len()))
+        .filter_map(|row| {
+            let at = first + row * stride;
+            (u32::from_ne_bytes(four(at + owner_at)?) == pid).then_some(())?;
+            let port = four(at + port_at)?;
+            Some(std::net::SocketAddrV4::new(
+                four(at + address_at)?.into(),
+                u16::from_be_bytes([port[0], port[1]]),
+            ))
+        })
+        .collect()
+}
+
+/// A text on one line, cut at [`REASON_LIMIT`].
 fn one_line(text: &str) -> String {
     let single: String = text
         .split(['\r', '\n'])
@@ -2319,6 +2347,28 @@ mod tests {
         assert_eq!(table_rows_of(&short, 4, 12, 8, 7), 1);
         // No bytes at all: no rows.
         assert_eq!(table_rows_of(&[], 4, 12, 8, 7), 0);
+    }
+
+    #[test]
+    fn the_addresses_of_the_rows_of_one_owner_are_read_in_the_order_of_the_network() {
+        // A row: the address, the port (two bytes of four), the owner.
+        let row = |address: [u8; 4], port: u16, pid: u32| {
+            let mut row = address.to_vec();
+            row.extend_from_slice(&port.to_be_bytes());
+            row.extend_from_slice(&[0, 0]);
+            row.extend_from_slice(&pid.to_ne_bytes());
+            row
+        };
+        let mut bytes = 3u32.to_ne_bytes().to_vec();
+        bytes.extend(row([127, 0, 0, 1], 8362, 7));
+        bytes.extend(row([0, 0, 0, 0], 80, 9));
+        bytes.extend(row([10, 1, 2, 3], 443, 7));
+        let read = table_ipv4_of(&bytes, 4, 12, 8, 0, 4, 7);
+        let read: Vec<String> = read.iter().map(ToString::to_string).collect();
+        assert_eq!(read, ["127.0.0.1:8362", "10.1.2.3:443"]);
+        // A count that says more rows than are there is cut at the end.
+        assert_eq!(table_ipv4_of(&bytes[..16], 4, 12, 8, 0, 4, 7).len(), 1);
+        assert!(table_ipv4_of(&[], 4, 12, 8, 0, 4, 7).is_empty());
     }
 
     /// The bytes of a process list as the system writes them: two counts, padding up to `header`, then the numbers.

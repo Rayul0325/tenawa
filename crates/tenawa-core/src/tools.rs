@@ -236,7 +236,7 @@ pub const TOOLS: [ToolSpec; 21] = [
 /// `overview`, `look` and `whats_new` can forward a call to a joined computer
 /// over the link. The service of Windows joins none (decision 0102), so that
 /// has not had to be decided.
-pub const WINDOWS_TOOLS: [(&str, Option<&str>); 18] = [
+pub const WINDOWS_TOOLS: [(&str, Option<&str>); 22] = [
     ("overview", None),
     ("my_turn", None),
     ("look", None),
@@ -245,6 +245,10 @@ pub const WINDOWS_TOOLS: [(&str, Option<&str>); 18] = [
     ("find_conversations", None),
     ("engine_functions", None),
     ("alert_targets", Some("list")),
+    ("alert_targets", Some("add")),
+    ("alert_targets", Some("remove")),
+    ("alert_targets", Some("test")),
+    ("mute", None),
     ("say", None),
     ("press", None),
     ("stop_turn", None),
@@ -267,17 +271,29 @@ impl ToolSpec {
         WINDOWS_TOOLS.contains(&(self.name, listed_as))
     }
 
+    /// Why a call that the table lets through is still refused on Windows for what
+    /// it asks: an alert target of kind `channel` cannot be added there, because a
+    /// channel is handed to a bridge that waits at the meeting of the service, and
+    /// the service of Windows has none. `None`: nothing of that kind stands in the way.
+    pub fn refused_input_on_windows(&self, action: Option<&str>, kind: Option<&str>) -> Option<&'static str> {
+        (self.name == "alert_targets" && action == Some("add") && kind == Some("channel")).then_some(
+            "A `channel` alert target is not supported on Windows: the service there has no meeting for a bridge to wait at.",
+        )
+    }
+
     /// Whether a list of tools for Windows (the one of stdio MCP and the one of
-    /// an outside connection) holds this tool: the table [`WINDOWS_TOOLS`] has an
-    /// entry for the WHOLE tool (`(name, None)`). A tool whose only entry is for
-    /// one of its actions (`alert_targets` with `list`, `file_link` with
-    /// `status`) is not listed: alerts and file transfer are not offered on
+    /// an outside connection) holds this tool: the table [`WINDOWS_TOOLS`] allows
+    /// the WHOLE tool, by one entry `(name, None)` or, for a tool with actions, by
+    /// an entry for every one of them. A tool that is allowed for some action only
+    /// (`file_link` with `status`) is not listed: file transfer is not offered on
     /// Windows, and over stdio nothing of `file_link` can work on any system. It
     /// is still answered when it is called by name, by the gate and only for
     /// that action ([`ToolSpec::allowed_on_windows`]). Nothing else decides what
     /// is listed there: this is the one reading of the table for the lists.
     pub fn listed_on_windows(&self) -> bool {
-        WINDOWS_TOOLS.iter().any(|(name, action)| *name == self.name && action.is_none())
+        WINDOWS_TOOLS.contains(&(self.name, None))
+            || (!self.actions.is_empty()
+                && self.actions.iter().all(|row| WINDOWS_TOOLS.contains(&(self.name, Some(row.action)))))
     }
 }
 
@@ -445,12 +461,12 @@ mod tests {
         ("engine_functions", OnWindows::Whole(true)),
         (
             "alert_targets",
-            OnWindows::Actions(&[("list", true), ("add", false), ("remove", false), ("test", false)]),
+            OnWindows::Actions(&[("list", true), ("add", true), ("remove", true), ("test", true)]),
         ),
         ("say", OnWindows::Whole(true)),
         ("press", OnWindows::Whole(true)),
         ("stop_turn", OnWindows::Whole(true)),
-        ("mute", OnWindows::Whole(false)),
+        ("mute", OnWindows::Whole(true)),
         ("keep_alive", OnWindows::Whole(true)),
         ("start_session", OnWindows::Whole(true)),
         ("open_terminal", OnWindows::Whole(true)),
@@ -498,8 +514,11 @@ mod tests {
     fn a_tool_is_listed_on_windows_exactly_when_the_whole_tool_is_allowed_there() {
         for (name, decided) in &DECIDED {
             let spec = tool(name).unwrap();
-            // A tool with actions is allowed for some of them only: it is not listed.
-            let whole = matches!(decided, OnWindows::Whole(true));
+            // A tool with actions is listed when every one of them is allowed.
+            let whole = match decided {
+                OnWindows::Whole(allowed) => *allowed,
+                OnWindows::Actions(decisions) => decisions.iter().all(|(_, allowed)| *allowed),
+            };
             assert_eq!(spec.listed_on_windows(), whole, "{name}");
         }
         let listed: Vec<&str> =
@@ -514,9 +533,11 @@ mod tests {
                 "history",
                 "find_conversations",
                 "engine_functions",
+                "alert_targets",
                 "say",
                 "press",
                 "stop_turn",
+                "mute",
                 "keep_alive",
                 "start_session",
                 "open_terminal",
@@ -556,9 +577,13 @@ mod tests {
                 ("find_conversations", None),
                 ("engine_functions", None),
                 ("alert_targets", Some("list")),
+                ("alert_targets", Some("add")),
+                ("alert_targets", Some("remove")),
+                ("alert_targets", Some("test")),
                 ("say", None),
                 ("press", None),
                 ("stop_turn", None),
+                ("mute", None),
                 ("keep_alive", None),
                 ("start_session", None),
                 ("open_terminal", None),

@@ -191,37 +191,27 @@ pub fn commands() -> Vec<CommandSpec> {
 /// and 0116.)
 const NEEDS_UNIX: [&str; 8] = ["setup", "uninstall", "capture", "address", "join", "leave", "run", "attach"];
 
-/// The commands that manage the outside entrance of the service (its
-/// connections, their keys and the requests to log in or join): the service
-/// of Windows has no outside entrance (decision 0102), so these would answer
-/// that the service cannot be reached or does not know the operation, which is
-/// not what is true. They are refused up front too.
-const NO_OUTSIDE_ENTRANCE: [&str; 6] = ["approve", "deny", "pending", "connect", "keys", "connections"];
-
 /// Why a command is refused on Windows before its first step.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Refusal {
     /// It needs what only Unix has so far (`NEEDS_UNIX`).
     NeedsUnix,
-    /// It is for the outside entrance, which the service of Windows does not have.
-    NoOutsideEntrance,
     /// `tenawa mcp --channel`: the channel is fed by the meeting of the full service, which the service of
     /// Windows does not have.
     NoChannel,
 }
 
 /// Why the command `name` with the words `args` is refused up front on the operating system `os` (the word
-/// `std::env::consts::OS` uses), if it is: on Windows the commands of [`NEEDS_UNIX`] and
-/// [`NO_OUTSIDE_ENTRANCE`] are, and `mcp` with `--channel`; everywhere else none is. It is looked at once, before
-/// the first step of any command, so that nothing is made or changed first.
+/// `std::env::consts::OS` uses), if it is: on Windows the commands of [`NEEDS_UNIX`] are, and `mcp` with
+/// `--channel`; everywhere else none is. It is looked at once, before the first step of any command, so that
+/// nothing is made or changed first. (The commands of the outside entrance are not refused there: its service has
+/// one, on this computer only, decision 0118.)
 pub(crate) fn refusal_on(os: &str, name: &str, args: &[String]) -> Option<Refusal> {
     if os != "windows" {
         return None;
     }
     if NEEDS_UNIX.contains(&name) {
         Some(Refusal::NeedsUnix)
-    } else if NO_OUTSIDE_ENTRANCE.contains(&name) {
-        Some(Refusal::NoOutsideEntrance)
     } else if name == "mcp" && args.iter().any(|word| word == "--channel" || word.starts_with("--channel=")) {
         Some(Refusal::NoChannel)
     } else {
@@ -245,18 +235,6 @@ fn refusal_words(refusal: Refusal, name: &str, lang: Lang) -> String {
                 &format!("`{PROGRAM} {name}` is not supported on Windows yet. Nothing was changed."),
                 &format!(
                     "`{PROGRAM} {name}` 은 윈도우에서 아직 지원하지 않습니다. 아무것도 바꾸지 않았습니다."
-                ),
-            )
-            .to_string(),
-            true,
-        ),
-        Refusal::NoOutsideEntrance => (
-            lang.pick(
-                &format!(
-                    "`{PROGRAM} {name}` is for the outside entrance of the service, and the service on Windows has none: it serves this computer only. Nothing was changed."
-                ),
-                &format!(
-                    "`{PROGRAM} {name}` 은 서비스의 바깥 입구를 다루는 명령인데, 윈도우의 서비스에는 바깥 입구가 없습니다. 이 컴퓨터만 서비스합니다. 아무것도 바꾸지 않았습니다."
                 ),
             )
             .to_string(),
@@ -608,24 +586,10 @@ mod windows_refusals {
     use super::*;
 
     /// Every command that Windows refuses up front, by name: the commands that change the computer or open a window
-    /// or join, and the ones for the outside entrance. (Named here, not read from the lists: taking a name out of a
-    /// list, or putting one in, must fail this.)
-    const REFUSED_ON_WINDOWS: [&str; 14] = [
-        "approve",
-        "attach",
-        "address",
-        "capture",
-        "connect",
-        "connections",
-        "deny",
-        "join",
-        "keys",
-        "leave",
-        "pending",
-        "run",
-        "setup",
-        "uninstall",
-    ];
+    /// or join. (Named here, not read from the list: taking a name out of the list, or putting one in, must fail
+    /// this.)
+    const REFUSED_ON_WINDOWS: [&str; 8] =
+        ["attach", "address", "capture", "join", "leave", "run", "setup", "uninstall"];
 
     #[test]
     fn windows_refuses_exactly_these_commands() {
@@ -646,12 +610,12 @@ mod windows_refusals {
         for name in ["overview", "look", "my_turn", "whats_new", "history", "say"] {
             assert!(!refused_on("windows", name), "`{name}`");
         }
-        // The two groups of reasons.
+        // The reason of the refused ones, and the commands of the outside entrance are not among them.
         for name in ["setup", "uninstall", "capture", "address", "join", "leave", "run", "attach"] {
             assert_eq!(refusal_on("windows", name, &[]), Some(Refusal::NeedsUnix), "{name}");
         }
         for name in ["approve", "deny", "pending", "connect", "keys", "connections"] {
-            assert_eq!(refusal_on("windows", name, &[]), Some(Refusal::NoOutsideEntrance), "{name}");
+            assert!(table.contains(&name) && !refused_on("windows", name), "`{name}`");
         }
     }
 
@@ -668,7 +632,7 @@ mod windows_refusals {
             }
             assert_eq!(refusal_on(os, "mcp", &channel), None, "{os:?}: mcp --channel");
         }
-        for name in ["setup", "approve"] {
+        for name in ["setup", "join"] {
             assert!(refusal_on("windows", name, &[]).is_some(), "windows: {name}");
         }
         assert!(refusal_on("windows", "mcp", &channel).is_some());
@@ -702,7 +666,7 @@ mod windows_refusals {
 
     #[test]
     fn each_refusal_says_what_the_code_knows_in_both_languages_and_makes_nothing() {
-        // The three sentences, pinned in both languages (a person reads them).
+        // The two sentences, pinned in both languages (a person reads them).
         assert_eq!(
             refusal_words(Refusal::NeedsUnix, "setup", Lang::En),
             "`tenawa setup` is not supported on Windows yet. Nothing was changed. Inside WSL2 the Linux build runs: see guide/setup.md."
@@ -710,14 +674,6 @@ mod windows_refusals {
         assert_eq!(
             refusal_words(Refusal::NeedsUnix, "setup", Lang::Ko),
             "`tenawa setup` 은 윈도우에서 아직 지원하지 않습니다. 아무것도 바꾸지 않았습니다. WSL2 안에서는 리눅스용 빌드가 돕니다: guide/setup.ko.md 를 보세요."
-        );
-        assert_eq!(
-            refusal_words(Refusal::NoOutsideEntrance, "approve", Lang::En),
-            "`tenawa approve` is for the outside entrance of the service, and the service on Windows has none: it serves this computer only. Nothing was changed. Inside WSL2 the Linux build runs: see guide/setup.md."
-        );
-        assert_eq!(
-            refusal_words(Refusal::NoOutsideEntrance, "approve", Lang::Ko),
-            "`tenawa approve` 은 서비스의 바깥 입구를 다루는 명령인데, 윈도우의 서비스에는 바깥 입구가 없습니다. 이 컴퓨터만 서비스합니다. 아무것도 바꾸지 않았습니다. WSL2 안에서는 리눅스용 빌드가 돕니다: guide/setup.ko.md 를 보세요."
         );
         assert_eq!(
             refusal_words(Refusal::NoChannel, "mcp", Lang::En),

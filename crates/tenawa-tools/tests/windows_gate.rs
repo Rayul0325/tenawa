@@ -57,7 +57,7 @@ async fn a_changing_tool_is_refused_with_unsupported_and_reaches_nothing() {
     let error = bench.call(&viewer(), "engine_call", called.clone()).await.unwrap_err();
     assert_eq!(error.code, ErrorCode::ForbiddenLevel);
     // Other tools outside the table meet the same gate, with their input in order.
-    let result = bench.call(&cli(), "mute", json!({"id": id, "on": true})).await;
+    let result = bench.call(&cli(), "accounts", json!({})).await;
     assert_eq!(result.unwrap_err().code, ErrorCode::Unsupported);
 
     // A call aimed at a hidden session is refused the same way, and says
@@ -65,7 +65,8 @@ async fn a_changing_tool_is_refused_with_unsupported_and_reaches_nothing() {
     let secret = bench.agent("secret-worker", Some("idle"));
     bench.store.set_mark(Mark::Hidden, &secret).unwrap();
     for caller in [cli(), app()] {
-        let error = bench.call(&caller, "mute", json!({"id": secret, "on": true})).await.unwrap_err();
+        let input = json!({"function": "terminal.send", "args": {"terminal": secret, "text": "x"}});
+        let error = bench.call(&caller, "engine_call", input).await.unwrap_err();
         assert_eq!(error.code, ErrorCode::Unsupported);
         assert!(!error.message.contains(&secret) && !error.message.contains("secret"), "{}", error.message);
     }
@@ -77,7 +78,7 @@ async fn a_changing_tool_is_refused_with_unsupported_and_reaches_nothing() {
     // The refusals are in the history like any other refusal: who, which
     // tool, the code; and no session, no computer.
     let lines: Vec<_> = bench.history().into_iter().filter(|line| line.tool == "engine_call").collect();
-    assert_eq!(lines.len(), 10);
+    assert_eq!(lines.len(), 12);
     for line in &lines {
         assert!(!line.ok);
         assert!(line.session.is_none() && line.host.is_none(), "{line:?}");
@@ -86,7 +87,7 @@ async fn a_changing_tool_is_refused_with_unsupported_and_reaches_nothing() {
     let last = bench.last_line();
     assert_eq!(
         (last.tool.as_str(), last.caller_kind, last.error),
-        ("mute", CallerKind::Connection, Some(ErrorCode::Unsupported))
+        ("engine_call", CallerKind::Connection, Some(ErrorCode::Unsupported))
     );
 }
 
@@ -156,6 +157,7 @@ fn a_dispatcher_of_the_windows_table_lists_only_the_tools_of_that_table() {
         "say",
         "press",
         "stop_turn",
+        "mute",
         "keep_alive",
         "start_session",
         "open_terminal",

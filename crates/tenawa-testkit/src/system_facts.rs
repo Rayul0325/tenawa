@@ -96,6 +96,20 @@ fn udp(family: u16) -> Result<Vec<u8>, String> {
     })
 }
 
+/// The IPv4 addresses and ports that the process `pid` listens on over TCP.
+pub fn tcp4_listening_of(pid: u32) -> Result<Vec<std::net::SocketAddrV4>, String> {
+    use std::mem::{offset_of, size_of};
+    Ok(crate::rig::table_ipv4_of(
+        &tcp(AF_INET)?,
+        offset_of!(MIB_TCPTABLE_OWNER_PID, table),
+        size_of::<MIB_TCPROW_OWNER_PID>(),
+        offset_of!(MIB_TCPROW_OWNER_PID, dwOwningPid),
+        offset_of!(MIB_TCPROW_OWNER_PID, dwLocalAddr),
+        offset_of!(MIB_TCPROW_OWNER_PID, dwLocalPort),
+        pid,
+    ))
+}
+
 /// The rows of the listener tables that belong to the process `pid`.
 ///
 /// # Errors

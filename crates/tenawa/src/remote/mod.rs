@@ -371,7 +371,9 @@ pub fn attach(mut assembly: Assembly, shutdown: &Shutdown, log: &Log) -> Assembl
         assembly.files.clone(),
     ));
     // The main computer takes joined computers at this entrance; requests
-    // to join wait in the same list as logins.
+    // to join wait in the same list as logins. A computer that serves only
+    // itself ([`crate::assemble::Link::Alone`]) takes none: with no link set,
+    // every request of the line is answered 404.
     if let crate::assemble::Link::Main(hub) = &assembly.link {
         remote.set_link(hub.clone());
         hub.set_desk(Arc::new(link::Desk(remote.clone())));

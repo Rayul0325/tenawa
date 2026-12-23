@@ -138,6 +138,8 @@ enum Blocked {
     /// The settings name no outside address (and the entrance's port, for
     /// the way to get one).
     NoAddress(u16),
+    /// [`Blocked::NoAddress`] on Windows, where no command turns an outside address on.
+    NoAddressOnWindows,
     /// The settings name an outside address that is not a plain address.
     UnusableAddress,
     /// The service did not answer on its inside channel.
@@ -173,6 +175,12 @@ impl Blocked {
                 ),
                 how_to(lang, *port)
             ),
+            Blocked::NoAddressOnWindows => lang
+                .pick(
+                    "this computer has no outside address, a chat app outside this computer needs one, and tenawa on Windows cannot turn one on yet. Nothing was approved. An app on this computer can use the entrance with a key (`tenawa keys new`).",
+                    "이 컴퓨터에는 바깥 주소가 없고, 이 컴퓨터 밖의 채팅 앱에는 바깥 주소가 필요한데, 윈도우의 tenawa 는 아직 그것을 켤 수 없습니다. 아무것도 승인하지 않았습니다. 이 컴퓨터에 있는 앱은 열쇠로 입구를 쓸 수 있습니다(`tenawa keys new`).",
+                )
+                .to_string(),
             Blocked::UnusableAddress => format!(
                 "{} {}",
                 lang.pick(
@@ -187,8 +195,7 @@ impl Blocked {
                     "the service of this computer did not answer, so nothing can be approved here. To start it:",
                     "이 컴퓨터의 서비스가 답하지 않아서 여기서는 아무것도 승인할 수 없습니다. 켜려면:"
                 ),
-                // (`connect` is refused on Windows, so it is never said there.)
-                service_start_hint(lang, false)
+                service_start_hint(lang, cfg!(windows))
             ),
             Blocked::NotListening => lang
                 .pick(
@@ -252,6 +259,12 @@ fn refusal(error: &ToolError, lang: Lang) -> String {
     clean(&refusal_text(error, lang))
 }
 
+/// What `connect` says of settings without an outside address: the way to get one, or, where tenawa
+/// cannot turn one on (Windows), that.
+fn no_address(on_windows: bool, port: u16) -> Blocked {
+    if on_windows { Blocked::NoAddressOnWindows } else { Blocked::NoAddress(port) }
+}
+
 /// Whether something can be connected here, from the settings and the
 /// service. Nothing is asked of a person and nothing is changed.
 fn readiness(app: &App<'_>) -> Result<Ready, Blocked> {
@@ -262,7 +275,7 @@ fn readiness(app: &App<'_>) -> Result<Ready, Blocked> {
         return Err(Blocked::Member);
     }
     let address = match (&status.outside_address, status.usable_outside_address()) {
-        (None, _) => return Err(Blocked::NoAddress(settings.remote.port)),
+        (None, _) => return Err(no_address(cfg!(windows), settings.remote.port)),
         (Some(_), None) => return Err(Blocked::UnusableAddress),
         (Some(_), Some(address)) => address.to_string(),
     };
@@ -857,5 +870,19 @@ mod tests {
             assert!(korean.chars().any(|c| ('\u{ac00}'..='\u{d7a3}').contains(&c)), "{korean}");
             assert_eq!(code_spans(&english), code_spans(&korean), "{english}\n{korean}");
         }
+    }
+
+    #[test]
+    fn on_windows_a_computer_without_an_outside_address_is_not_told_to_get_one() {
+        assert_eq!(no_address(false, 8362), Blocked::NoAddress(8362));
+        assert_eq!(no_address(true, 8362), Blocked::NoAddressOnWindows);
+        assert_eq!(
+            Blocked::NoAddressOnWindows.sentence(Lang::En),
+            "this computer has no outside address, a chat app outside this computer needs one, and tenawa on Windows cannot turn one on yet. Nothing was approved. An app on this computer can use the entrance with a key (`tenawa keys new`)."
+        );
+        assert_eq!(
+            Blocked::NoAddressOnWindows.sentence(Lang::Ko),
+            "이 컴퓨터에는 바깥 주소가 없고, 이 컴퓨터 밖의 채팅 앱에는 바깥 주소가 필요한데, 윈도우의 tenawa 는 아직 그것을 켤 수 없습니다. 아무것도 승인하지 않았습니다. 이 컴퓨터에 있는 앱은 열쇠로 입구를 쓸 수 있습니다(`tenawa keys new`)."
+        );
     }
 }

@@ -66,20 +66,19 @@ jobs:
   # summary of the job and fails when one of the four ran to `ok` and said nothing.
   windows:
     runs-on: windows-latest
-    # Thirty-nine tests of the real service run one after the other, each
+    # Forty-five tests of the real service run one after the other, each
     # with an engine space of its own and limits of 90 s for the service to be ready and for each command
-    # (windows_serve.rs). A test that runs into two of the limits takes about 3.5 minutes: 39 x 3.5 = 136.5 minutes in the
+    # (windows_serve.rs). A test that runs into two of the limits takes about 3.5 minutes: 45 x 3.5 = 157.5 minutes in the
     # worst case. Eight tests of the start of the engine (windows_start.rs of tenawa-engine) run in the step before
     # them and are weighed the same, 3.5 minutes apiece (each starts an engine of its own through a child at the
     # ordinary level and stops it; the longest waits are 25 s for the start, 30 s for a break and 15 s for an answer, so
     # this is generous; the eighth starts no engine at all). Seventeen fact tests (windows_facts.rs of tenawa-engine)
     # also run one after the other, each with an engine of its own and 150 s for its facts, and are weighed the same:
-    # 64 x 3.5 = 224 minutes, plus up to 30 for a cold build and the steps before the tests, plus 20 budgeted for the step
-    # that runs the suites of the six crates (the whole job took 8 and 7 minutes in its two runs of 2026-12-22): 274.
-    # The limit is 287 (the guard in xtask/tests/dist.rs demands at least 277), thirteen more than the sum, as the 148
-    # was thirteen more than the 135 before, so that a run that is red from end to end still ends with a summary
+    # 70 x 3.5 = 245 minutes, plus up to 30 for a cold build and the steps before the tests, plus 20 budgeted for the step
+    # that runs the suites of the six crates (the whole job took 8 and 7 minutes in its two runs of 2026-12-22): 295.
+    # The limit is 308 (the guard in xtask/tests/dist.rs demands at least 298), thirteen more than the sum, so that a run that is red from end to end still ends with a summary
     # instead of being cut off. A normal run is far shorter (the first phase's whole job took under 5 minutes).
-    timeout-minutes: 287
+    timeout-minutes: 308
     steps:
       - uses: actions/checkout@v4
       - name: Rust toolchain (pinned in rust-toolchain.toml)
@@ -340,7 +339,7 @@ jobs:
               'an_engine_started_outside_the_job_answers_two_processes_inside_it',
               'a_stand_in_service_ends_on_ctrl_break'
           )
-          # The thirty-nine tests of the real service through the rig (windows_serve: twenty-four of the service, ten of starting sessions, three building blocks and two of the command line at the medium level), each with one line of its own, and the
+          # The forty-five tests of the real service through the rig (windows_serve: twenty-four of the service, five of the outside entrance and the alerts, one fact about a port of loopback, ten of starting sessions, three building blocks and two of the command line at the medium level), each with one line of its own, and the
           # tests of the client and of the pipe that say fixed lines too: the table `$demanded` says which lines of which
           # test the step demands (a test that ran to `ok` without one of them fails the step). Five tests, by name, may say
           # `unknown` instead of the good value, each for one reason that is not the service's doing: `REMOTE=` (no remote
@@ -388,6 +387,12 @@ jobs:
               'new_branch_makes_a_work_folder_with_git_and_starts_an_agent_in_it',
               'a_program_gets_no_prompt_at_its_start_and_the_prompt_said_later_is_typed_text',
               'args_with_a_character_of_the_command_prompt_are_refused_for_a_program_and_others_arrive_exact',
+              'whether_a_second_process_can_listen_on_the_port_of_a_listener_on_loopback',
+              'the_entrance_opens_only_for_something_to_serve_on_one_port_of_loopback_that_no_second_process_takes',
+              'the_entrance_stays_closed_with_a_key_when_the_settings_switch_it_off',
+              'an_app_logs_in_is_approved_and_is_held_to_its_level_through_the_entrance',
+              'a_hidden_session_is_not_there_for_an_outside_caller_and_no_alert_names_it',
+              'a_session_that_directs_gets_the_alert_typed_into_it',
               'every_instance_of_the_service_pipe_is_the_accounts_alone_when_read_back',
               'a_client_that_connects_and_closes_before_the_service_waits_does_not_wedge_the_listener',
               'a_service_started_while_a_command_is_still_connected_to_the_one_that_stopped_is_refused_in_words_and_starts_when_it_ends',
@@ -443,6 +448,12 @@ jobs:
               'new_branch_makes_a_work_folder_with_git_and_starts_an_agent_in_it' = @('NEW-BRANCH=work-folder-made agent-started')
               'a_program_gets_no_prompt_at_its_start_and_the_prompt_said_later_is_typed_text' = @('EXE-PROMPT=no-prompt-at-the-start said-later typed')
               'args_with_a_character_of_the_command_prompt_are_refused_for_a_program_and_others_arrive_exact' = @('EXE-ARGS=refused-special others-exact')
+              'whether_a_second_process_can_listen_on_the_port_of_a_listener_on_loopback' = @('WINFACT-PORT-SHARED=', 'WINFACT-PORT-SHARED-EXCLUSIVE=refused', 'WINFACT-PORT-WILDCARD=', 'WINFACT-PORT-WILDCARD-LOOPBACK=', 'WINFACT-PORT-WILDCARD-PLAIN=', 'WINFACT-PORT-WILDCARD-PLAIN-LOOPBACK=')
+              'the_entrance_opens_only_for_something_to_serve_on_one_port_of_loopback_that_no_second_process_takes' = @('ENTRANCE-PORT=closed-until-a-key one-port-of-loopback second-bind-refused', 'ENTRANCE-WILDCARD=')
+              'the_entrance_stays_closed_with_a_key_when_the_settings_switch_it_off' = @('ENTRANCE-OFF=closed-with-a-key')
+              'an_app_logs_in_is_approved_and_is_held_to_its_level_through_the_entrance' = @('ENTRANCE-LOGIN=approved view-refused-say full-typed', 'NO-JOIN=refused-404 nothing-waits')
+              'a_hidden_session_is_not_there_for_an_outside_caller_and_no_alert_names_it' = @('OUTSIDE-HIDDEN=not-there also-after-its-end', 'ALERT-WEBHOOK=needs-you-posted none-of-the-hidden')
+              'a_session_that_directs_gets_the_alert_typed_into_it' = @('ALERT-TERMINAL=typed-into-the-directing-session')
               'every_instance_of_the_service_pipe_is_the_accounts_alone_when_read_back' = @('MASKS=instance ')
               'a_client_that_connects_and_closes_before_the_service_waits_does_not_wedge_the_listener' = @('WEDGE=')
               'a_service_started_while_a_command_is_still_connected_to_the_one_that_stopped_is_refused_in_words_and_starts_when_it_ends' = @('RESTART-WITH-CLIENT=')
@@ -499,7 +510,7 @@ jobs:
           $section = ''
           foreach ($line in $log) {
               if ($line -match '^---- (\S+) stdout ----$') { $section = ($Matches[1] -split '::')[-1]; continue }
-              if (($line -match '^(RIG|RETRY|INHERITED|JOB|GRANDCHILD|PIPE-AT-MEDIUM|ENGINE-AT-MEDIUM|SHUTDOWN)=') -or ($line -match '^RIG-TOKENS ') -or ($line -match '^(SERVE-STATUS|OVERVIEW-LOOK|CHANGING-TOOLS|SAY-CMD|SAY-POWERSHELL|PRESS-KEYS|STOP-TURN|END-SESSION|KEEP-ALIVE|SAY-HIDDEN|HIDE|CLI-AT-HIGH|SERVICE-PIPE|NAME-TAKEN|SECOND-SERVE|NO-SERVICE|REMOTE|SERVE-SHUTDOWN|ENGINE-START-SELF|ENGINE-AFTER-SERVE|ENGINE-START-NONE|ENGINE-NO-PROGRAM|NO-LISTENER|SERVE-AT-HIGH|STORE-AT-MEDIUM|VALUE-AT-HIGH|SETTINGS-AT-MEDIUM|BATCH-PROMPT|BATCH-FOLDER|BATCH-ENDED|NEW-PROJECT|SCRIPT-ROW|OPEN-TERMINAL|HOME-FOLDER|NEW-BRANCH|EXE-PROMPT|EXE-ARGS|STDIO-MCP|DOCTOR-AT-MEDIUM|SERVE-REFUSAL|MASKS|WEDGE|RESTART-WITH-CLIENT|LARGE-ANSWER|LARGE-ANSWER-WAITS|LARGE-ANSWER-UNREAD-AT-RETURN|SETTLE-SENDS-NOTHING|CARRIES|BUSY|PIPE-LOST|STOP-REQUEST)=') -or ($line -match 'failed: (SETTLE-SENDS-NOTHING|CARRIES|LARGE-ANSWER|LARGE-ANSWER-WAITS|BUSY|PIPE-LOST|STOP-REQUEST)=') -or ($line -match '^(CLIENT-TALKS|CLIENT-REFUSES|NO-VALUE|NO-PIPE|BUSY-FREED|BUSY-STAYS|CASE-NOT-BUILT) ') -or ($line -match '^(ENGINE-STARTED|ENGINE-OUTLIVES-STARTER|ENGINE-SURVIVES-CTRL-BREAK|ALREADY-RUNNING|SECOND-SERVER-START|NO-PROGRAM|START-NAME-TAKEN|ENGINE-ENVIRONMENT)=')) {
+              if (($line -match '^(RIG|RETRY|INHERITED|JOB|GRANDCHILD|PIPE-AT-MEDIUM|ENGINE-AT-MEDIUM|SHUTDOWN)=') -or ($line -match '^RIG-TOKENS ') -or ($line -match '^(SERVE-STATUS|OVERVIEW-LOOK|CHANGING-TOOLS|SAY-CMD|SAY-POWERSHELL|PRESS-KEYS|STOP-TURN|END-SESSION|KEEP-ALIVE|SAY-HIDDEN|HIDE|CLI-AT-HIGH|SERVICE-PIPE|NAME-TAKEN|SECOND-SERVE|NO-SERVICE|REMOTE|SERVE-SHUTDOWN|ENGINE-START-SELF|ENGINE-AFTER-SERVE|ENGINE-START-NONE|ENGINE-NO-PROGRAM|NO-LISTENER|SERVE-AT-HIGH|STORE-AT-MEDIUM|VALUE-AT-HIGH|SETTINGS-AT-MEDIUM|BATCH-PROMPT|BATCH-FOLDER|BATCH-ENDED|NEW-PROJECT|SCRIPT-ROW|OPEN-TERMINAL|HOME-FOLDER|NEW-BRANCH|EXE-PROMPT|EXE-ARGS|STDIO-MCP|WINFACT-PORT-SHARED|WINFACT-PORT-SHARED-DETAIL|WINFACT-PORT-SHARED-EXCLUSIVE|WINFACT-PORT-WILDCARD|WINFACT-PORT-WILDCARD-LOOPBACK|WINFACT-PORT-WILDCARD-PLAIN|WINFACT-PORT-WILDCARD-PLAIN-LOOPBACK|ENTRANCE-WILDCARD|ENTRANCE-PORT|ENTRANCE-OFF|ENTRANCE-LOGIN|NO-JOIN|OUTSIDE-HIDDEN|ALERT-WEBHOOK|ALERT-TERMINAL|DOCTOR-AT-MEDIUM|SERVE-REFUSAL|MASKS|WEDGE|RESTART-WITH-CLIENT|LARGE-ANSWER|LARGE-ANSWER-WAITS|LARGE-ANSWER-UNREAD-AT-RETURN|SETTLE-SENDS-NOTHING|CARRIES|BUSY|PIPE-LOST|STOP-REQUEST)=') -or ($line -match 'failed: (SETTLE-SENDS-NOTHING|CARRIES|LARGE-ANSWER|LARGE-ANSWER-WAITS|BUSY|PIPE-LOST|STOP-REQUEST)=') -or ($line -match '^(CLIENT-TALKS|CLIENT-REFUSES|NO-VALUE|NO-PIPE|BUSY-FREED|BUSY-STAYS|CASE-NOT-BUILT) ') -or ($line -match '^(ENGINE-STARTED|ENGINE-OUTLIVES-STARTER|ENGINE-SURVIVES-CTRL-BREAK|ALREADY-RUNNING|SECOND-SERVER-START|NO-PROGRAM|START-NAME-TAKEN|ENGINE-ENVIRONMENT)=')) {
                   if ($rigSaid.ContainsKey($section)) { $rigSaid[$section] += $line } else { $rigSaid[$section] = @($line) }
               }
           }
@@ -559,7 +570,13 @@ jobs:
               'the_rig_child_reads_medium_and_the_parent_high',
               'the_engine_the_space_ends_is_the_one_that_serves_its_pipe',
               'the_service_body_runs_over_a_listener_that_is_handed_in',
-              'the_local_profile_runs_three_jobs_and_four_ops',
+              'the_local_profile_runs_four_jobs_and_the_ops_of_the_assembly_and_the_entrance',
+              'the_entrance_of_the_local_profile_opens_for_a_key_on_loopback_and_takes_no_request_to_join',
+              'the_entrance_of_the_local_profile_stays_closed_when_the_settings_switch_it_off',
+              'an_outside_caller_of_the_local_profile_is_held_to_its_level_and_the_table_and_sees_nothing_hidden',
+              'the_local_profile_posts_an_alert_to_a_webhook_at_once_and_none_of_a_hidden_session',
+              'the_local_profile_sends_a_test_message_to_a_webhook_when_it_is_asked',
+              'the_local_profile_types_an_alert_into_the_session_that_is_a_target',
               'a_windows_service_sends_only_the_listed_methods',
               'every_rm_of_the_local_profile_names_a_record_that_ended_hidden',
               'under_the_local_profile_a_captured_session_with_a_dead_holder_is_never_ended',
@@ -582,7 +599,7 @@ jobs:
               'the_assembly_holds_the_dispatcher_the_operations_and_the_named_jobs',
               'the_listed_methods_go_through_to_the_engine',
               'every_other_method_is_refused_in_words_and_nothing_is_sent',
-              'a_subscription_is_over_at_once_and_an_attach_is_refused',
+              'a_subscription_is_the_engines_and_an_attach_is_refused',
               'serve_at_medium_answers_status_over_its_pipe',
               'overview_and_look_answer_over_the_cli_at_medium',
               'a_tool_that_windows_does_not_offer_is_refused_and_the_screen_does_not_change',
@@ -622,6 +639,12 @@ jobs:
               'new_branch_makes_a_work_folder_with_git_and_starts_an_agent_in_it',
               'a_program_gets_no_prompt_at_its_start_and_the_prompt_said_later_is_typed_text',
               'args_with_a_character_of_the_command_prompt_are_refused_for_a_program_and_others_arrive_exact',
+              'whether_a_second_process_can_listen_on_the_port_of_a_listener_on_loopback',
+              'the_entrance_opens_only_for_something_to_serve_on_one_port_of_loopback_that_no_second_process_takes',
+              'the_entrance_stays_closed_with_a_key_when_the_settings_switch_it_off',
+              'an_app_logs_in_is_approved_and_is_held_to_its_level_through_the_entrance',
+              'a_hidden_session_is_not_there_for_an_outside_caller_and_no_alert_names_it',
+              'a_session_that_directs_gets_the_alert_typed_into_it',
               'every_instance_of_the_service_pipe_is_the_accounts_alone_when_read_back',
               'a_name_that_is_taken_stops_the_listener_and_the_message_holds_no_name',
               'the_listener_rejects_a_second_first_instance',
@@ -666,6 +689,8 @@ jobs:
           $factFile = Join-Path $env:RUNNER_TEMP 'windows-facts.log'
           $factLines = @()
           if (Test-Path -LiteralPath $factFile) { $factLines = @(Get-Content -LiteralPath $factFile | Where-Object { $_ -cmatch '^WINFACT-[A-Z0-9-]+=' }) }
+          # Four names of the table are not asked of the engine: the port test of the real service says them, in the log of the tests.
+          $factLines += @($log | Where-Object { $_ -cmatch '^WINFACT-PORT-WILDCARD(-PLAIN)?(-LOOPBACK)?=' })
           $factOnce = @($factNames | Where-Object { $name = $_; @($factLines | Where-Object { $_ -cmatch ('^WINFACT-' + [regex]::Escape($name) + '=') }).Count -eq 1 })
           $factSummary = @('### What the Windows build of the engine did on its writing side', '') + @($factLines | ForEach-Object { '- `{0}`' -f $_ })
           $factSummary += ('{0} of {1} fact names seen once' -f $factOnce.Count, $factExpected)

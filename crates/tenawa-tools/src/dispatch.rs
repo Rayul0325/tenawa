@@ -322,6 +322,11 @@ impl Dispatcher {
         if inner.local && !spec.allowed_on_windows(action) {
             return Err(ToolError::unsupported_on_windows(&format!("`{}`", spec.name)));
         }
+        if inner.local
+            && let Some(why) = spec.refused_input_on_windows(action, input.text("kind"))
+        {
+            return Err(ToolError::new(ErrorCode::Unsupported, why));
+        }
 
         // Runaway guard: the call takes its place now and gives it back if it
         // is refused. A call that timed out may have run: it keeps its place.

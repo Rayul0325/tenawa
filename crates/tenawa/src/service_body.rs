@@ -58,7 +58,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use tenawa_agents::{AgentSet, USER_DIR_NAME};
-use tenawa_alerts::{SenderError, Senders};
+use tenawa_alerts::{HttpWebhookSender, SenderError, Senders};
 use tenawa_core::names::Dirs;
 use tenawa_engine::{Engine, EngineConfig, EngineStart, SocketEngine};
 use tenawa_link::{HttpsTransport, Hub, Packet, Transport, TransportError};
@@ -426,12 +426,14 @@ async fn run_as<S: Seam>(
             let assembly = crate::remote::attach(assembly, &shutdown, log);
             kept.hub = match &assembly.link {
                 Link::Main(hub) => Some(hub.clone()),
-                Link::Member(_) => None,
+                // (Never here: the full service is the main computer or a joined one.)
+                Link::Member(_) | Link::Alone(_) => None,
             };
             (assembly, Some(meeting))
         }
-        // Serves only this computer: no senders, no meeting, no joined line, no outside
-        // entrance, and nothing of the line is kept across a change of place.
+        // Serves only this computer: no meeting, no joined line, and nothing of the line is
+        // kept across a change of place. The outside entrance is attached, and takes no
+        // request to join (decision 0118).
         Profile::Local => {
             let assembly = assemble_local(
                 LocalInputs {
@@ -441,13 +443,14 @@ async fn run_as<S: Seam>(
                     agents,
                     host,
                     home: process.home(),
+                    webhook: Arc::new(HttpWebhookSender::new()?),
                     clock: Arc::new(SystemClock),
                     pid: process.pid,
                     log: log.clone(),
                 },
                 &shutdown,
             )?;
-            (assembly, None)
+            (crate::remote::attach(assembly, &shutdown, log), None)
         }
     };
 
@@ -1312,9 +1315,11 @@ mod handed_in {
     use serde_json::json;
     use std::fs;
     use std::fs::OpenOptions;
+    use std::net::SocketAddr;
     use std::sync::Mutex;
     use std::sync::atomic::AtomicBool;
     use std::sync::atomic::Ordering;
+    use tokio::io::AsyncReadExt;
     use tokio::io::DuplexStream;
     use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
@@ -1629,6 +1634,20 @@ mod handed_in {
             self.fake.calls().into_iter().map(|call| call.method).collect()
         }
 
+        /// The sessions that something was typed into, one for each `terminal.send`.
+        fn sent_to(&self) -> Vec<String> {
+            let sent = self.fake.calls_of("terminal.send");
+            sent.iter().filter_map(|params| params["terminal"].as_str().map(str::to_string)).collect()
+        }
+
+        /// The methods asked of the engine that are none of those the rounds and the alert watcher read with: they
+        /// ask at times of their own, so a count of all calls would not hold.
+        fn more_than_reading(&self) -> Vec<String> {
+            const READING: [&str; 5] =
+                ["hello", "rpc.discover", "terminal.list", "terminal.get", "terminal.read"];
+            self.methods().into_iter().filter(|method| !READING.contains(&method.as_str())).collect()
+        }
+
         async fn stopped(self) -> Result<Ended, ServeError> {
             self.stop.send("a stop event").unwrap();
             tokio::time::timeout(Duration::from_secs(60), self.service)
@@ -1691,9 +1710,10 @@ mod handed_in {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn the_local_profile_runs_three_jobs_and_four_ops() {
+    async fn the_local_profile_runs_four_jobs_and_the_ops_of_the_assembly_and_the_entrance() {
         let service = running(Profile::Local, "three-and-four", |_, _| {}).await;
-        // The four operations answer; nothing else does.
+        // The four operations of the assembly and those of the outside entrance answer; the ones of a joined
+        // computer and of the meeting do not.
         let status = service.ask("status", json!({})).await;
         assert_eq!(status["ok"], true, "{status}");
         assert_eq!(status["result"]["link"], json!({"role": "alone"}), "{status}");
@@ -1704,14 +1724,16 @@ mod handed_in {
         }
         let called = service.tool("overview", json!({})).await;
         assert_eq!(called["ok"], true, "{called}");
-        for op in
-            ["leave", "channel_next", "channel_ack", "approve", "deny", "pending", "keys", "connections"]
-        {
+        for op in ["leave", "channel_next", "channel_ack"] {
             let refused = service.ask(op, json!({})).await;
             assert!(has_no_such_operation(&refused), "{op}: {refused}");
         }
+        for op in ["pending", "connections", "remote"] {
+            let answered = service.ask(op, json!({})).await;
+            assert_eq!(answered["ok"], true, "{op}: {answered}");
+        }
         assert!(service.said.text().contains("(this computer only)"), "{}", service.said.text());
-        // The assembly it is put together from: the three jobs, the four operations.
+        // The assembly it is put together from: the four jobs, the four operations.
         let root = scratch("three-and-four-assembly");
         let store = Store::open(&Dirs { config: root.join("config"), data: root.join("data") }).unwrap();
         let (_trigger, shutdown) = Shutdown::new();
@@ -1729,6 +1751,7 @@ mod handed_in {
                 agents: AgentSet::builtin().into(),
                 host: "box".to_string(),
                 home: None,
+                webhook: Arc::new(tenawa_alerts::HttpWebhookSender::new().unwrap()),
                 clock: Arc::new(SystemClock),
                 pid: 7,
                 log: Log::to(std::io::sink(), Arc::new(SystemClock)),
@@ -1737,7 +1760,7 @@ mod handed_in {
         )
         .unwrap();
         let jobs: Vec<&str> = assembly.jobs.iter().map(|job| job.name).collect();
-        assert_eq!(jobs, ["sessions", "retention", "engine"]);
+        assert_eq!(jobs, ["sessions", "retention", "engine", "alerts"]);
         let ops: Vec<&str> = assembly.ops.iter().map(|op| op.name).collect();
         assert_eq!(ops, ["call", "hide", "unhide", "status"]);
         assert!(assembly.dispatcher.local());
@@ -1828,6 +1851,7 @@ mod handed_in {
                 agents: AgentSet::builtin().into(),
                 host: "box".to_string(),
                 home: None,
+                webhook: Arc::new(tenawa_alerts::HttpWebhookSender::new().unwrap()),
                 clock: Arc::new(SystemClock),
                 pid: 7,
                 log: Log::to(std::io::sink(), Arc::new(SystemClock)),
@@ -1906,9 +1930,9 @@ mod handed_in {
     async fn the_windows_service_dispatcher_refuses_what_its_table_leaves_out() {
         let service = running(Profile::Local, "dispatcher", |_, _| {}).await;
         let id = service.fake.add_terminal(json!({}));
-        let before = service.methods().len();
         let changing = [
-            ("mute", json!({"id": id, "on": true})),
+            ("alert_targets", json!({"action": "add", "kind": "channel", "value": "work"})),
+            ("file_link", json!({"action": "download", "id": id, "path": "a.txt"})),
             ("engine_call", json!({"function": "terminal.send", "args": {}})),
             ("accounts", json!({})),
         ];
@@ -1919,7 +1943,7 @@ mod handed_in {
             let words = refused["error"]["message"].as_str().unwrap_or_default();
             assert!(words.contains("Windows"), "{tool}: {refused}");
         }
-        assert_eq!(service.methods().len(), before, "a refused call reached the engine");
+        assert_eq!(service.more_than_reading(), [""; 0], "a refused call reached the engine");
         assert!(service.fake.typed(&id).is_empty());
         service.stopped().await.unwrap();
     }
@@ -1929,18 +1953,17 @@ mod handed_in {
      {
         let service = running(Profile::Local, "stdio-unlisted", |_, _| {}).await;
         let id = service.fake.add_terminal(json!({}));
-        let before = service.methods().len();
         // The tools that the stdio list of Windows leaves out, by name (they are the tools of the table's complement).
         let unlisted: Vec<&str> = tenawa_core::TOOLS
             .iter()
             .filter(|spec| !spec.listed_on_windows())
             .map(|spec| spec.name)
             .collect();
-        assert_eq!(unlisted, ["accounts", "alert_targets", "mute", "engine_call", "file_link"]);
+        assert_eq!(unlisted, ["accounts", "engine_call", "file_link"]);
         // Called by name as the caller `stdio` (what the stdio server names itself), each with a well-formed input:
         // the gate comes after the input check.
         let called = [
-            ("mute", json!({"id": id, "on": true})),
+            ("file_link", json!({"action": "download", "id": id, "path": "a.txt"})),
             ("engine_call", json!({"function": "terminal.send", "args": {}})),
             ("accounts", json!({})),
         ];
@@ -1951,18 +1974,16 @@ mod handed_in {
             let words = answer["error"]["message"].as_str().unwrap_or_default();
             assert!(words.contains("Windows"), "{tool}: {answer}");
         }
-        assert_eq!(service.methods().len(), before, "a refused call reached the engine");
+        assert_eq!(service.more_than_reading(), [""; 0], "a refused call reached the engine");
         assert!(service.fake.typed(&id).is_empty());
-        // `alert_targets` is not listed, and called by name its reading action is still answered while the others
+        // `file_link` is not listed, and called by name its reading action is still answered while the others
         // are refused (the gate reads the table by action, not the list).
-        let listed = service
-            .ask("call", json!({"caller": "stdio", "tool": "alert_targets", "input": {"action": "list"}}))
+        let status = service
+            .ask("call", json!({"caller": "stdio", "tool": "file_link", "input": {"action": "status", "request": "nothing"}}))
             .await;
-        assert_eq!(listed["ok"], true, "{listed}");
-        let removed = service
-            .ask("call", json!({"caller": "stdio", "tool": "alert_targets", "input": {"action": "remove", "target_id": "x"}}))
-            .await;
-        assert_eq!(error_of(&removed), "unsupported", "{removed}");
+        // (It passed the gate: what stdio is told is the tool's own sentence about who file links are for.)
+        let words = status["error"]["message"].as_str().unwrap_or_default();
+        assert!(words.starts_with("File links are made for") && !words.contains("Windows"), "{status}");
         // A reading tool that is listed answers as the same caller.
         let looked = service.ask("call", json!({"caller": "stdio", "tool": "overview", "input": {}})).await;
         assert_eq!(looked["ok"], true, "{looked}");
@@ -2235,6 +2256,331 @@ mod handed_in {
             assert!(Profile::Local.holder_alive(&gone));
         }
         let _ = fs::remove_dir_all(&root);
+        service.stopped().await.unwrap();
+    }
+
+    // --- the outside entrance and the alerts of the local profile (decision 0118)
+
+    /// One HTTP request to the entrance: the status and the body.
+    async fn entrance_request(
+        address: SocketAddr,
+        method: &str,
+        path: &str,
+        headers: &[(&str, &str)],
+        body: &str,
+    ) -> (u16, String) {
+        let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+        let mut head = format!("{method} {path} HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n");
+        for (name, value) in headers {
+            head.push_str(&format!("{name}: {value}\r\n"));
+        }
+        head.push_str(&format!("Content-Length: {}\r\n\r\n{body}", body.len()));
+        stream.write_all(head.as_bytes()).await.unwrap();
+        let mut answer = Vec::new();
+        tokio::time::timeout(Duration::from_secs(60), stream.read_to_end(&mut answer))
+            .await
+            .expect("the entrance never answered")
+            .unwrap();
+        let answer = String::from_utf8_lossy(&answer).into_owned();
+        let status = answer.split(' ').nth(1).and_then(|status| status.parse().ok()).unwrap_or_default();
+        (status, answer.split_once("\r\n\r\n").map(|(_, body)| body.to_string()).unwrap_or_default())
+    }
+
+    /// One MCP request with `key`: the JSON-RPC answer (the last event of an event stream).
+    async fn mcp(
+        address: SocketAddr,
+        key: &str,
+        method: &str,
+        tool: Option<&str>,
+        mut params: Value,
+    ) -> Value {
+        const PROTOCOL: &str = "2026-07-28";
+        params["_meta"] = json!({
+            "io.modelcontextprotocol/protocolVersion": PROTOCOL,
+            "io.modelcontextprotocol/clientInfo": {"name": "tenawa-test", "version": "0"},
+            "io.modelcontextprotocol/clientCapabilities": {},
+        });
+        let body = json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}).to_string();
+        let bearer = format!("Bearer {key}");
+        let mut headers = vec![
+            ("Content-Type", "application/json"),
+            ("Accept", "application/json, text/event-stream"),
+            ("MCP-Protocol-Version", PROTOCOL),
+            ("Mcp-Method", method),
+            ("Authorization", bearer.as_str()),
+        ];
+        if let Some(tool) = tool {
+            headers.push(("Mcp-Name", tool));
+        }
+        let (status, text) = entrance_request(address, "POST", "/", &headers, &body).await;
+        assert_eq!(status, 200, "{method}");
+        let data = text.lines().rev().find_map(|line| line.strip_prefix("data:")).unwrap_or(&text);
+        serde_json::from_str(data.trim()).unwrap()
+    }
+
+    /// The names that `tools/list` gives the key.
+    async fn listed(address: SocketAddr, key: &str) -> Vec<String> {
+        let answer = mcp(address, key, "tools/list", None, json!({})).await;
+        let tools = answer["result"]["tools"].as_array().unwrap();
+        tools.iter().map(|tool| tool["name"].as_str().unwrap().to_string()).collect()
+    }
+
+    /// A tool called through the entrance: whether it is an error, and what it answered.
+    async fn outside(address: SocketAddr, key: &str, tool: &str, arguments: Value) -> (bool, Value) {
+        let params = json!({"name": tool, "arguments": arguments});
+        let answer = mcp(address, key, "tools/call", Some(tool), params).await;
+        let result = &answer["result"];
+        assert!(result.is_object(), "{tool}: {answer}");
+        (result["isError"] == true, result["structuredContent"].clone())
+    }
+
+    /// Where the entrance listens, as the service says it.
+    async fn listening(service: &Running) -> Option<SocketAddr> {
+        let answer = service.ask("remote", json!({})).await;
+        assert_eq!(answer["ok"], true, "{answer}");
+        answer["result"]["listening"].as_str().map(|address| address.parse().unwrap())
+    }
+
+    async fn listening_at_last(service: &Running) -> SocketAddr {
+        for _ in 0..1000 {
+            if let Some(address) = listening(service).await {
+                return address;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("the entrance never listened: {}", service.said.text());
+    }
+
+    /// A key of `level`, made through the inside channel: the key.
+    async fn key_of(service: &Running, level: &str) -> String {
+        let made = service.ask("key_new", json!({"name": format!("app-{level}"), "level": level})).await;
+        assert_eq!(made["ok"], true, "a key could not be made");
+        made["result"]["key"].as_str().unwrap().to_string()
+    }
+
+    /// A session in which an agent reports `state`, as the fake engine is told of it.
+    fn agent_terminal(name: &str, state: &str) -> Value {
+        json!({"name": name, "status": {"state": state},
+            "foreground": {"name": "claude", "argv": ["claude"], "cwd": "/work", "pid": 7}})
+    }
+
+    fn any_port(store: &Store) {
+        store.update_settings(|settings| settings.remote.port = 0).unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_entrance_of_the_local_profile_opens_for_a_key_on_loopback_and_takes_no_request_to_join() {
+        let service = running(Profile::Local, "entrance", |store, _| any_port(store)).await;
+        // Nothing to serve yet: nothing listens. (The service says so when it first looks.)
+        for _ in 0..1000 {
+            if service.said.text().contains("until there is something to serve") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(service.said.text().contains("until there is something to serve"), "{}", service.said.text());
+        assert_eq!(listening(&service).await, None);
+        let key = key_of(&service, "view").await;
+        let address = listening_at_last(&service).await;
+        assert_eq!(address.ip().to_string(), "127.0.0.1");
+        // The line of joined computers is not there: a request to join is answered as an address that takes
+        // none, with and without a token, and nothing waits for a person.
+        let ask = json!({"ask": "join", "host": "other"}).to_string();
+        for path in ["/link", "/link/file"] {
+            let (status, _) =
+                entrance_request(address, "POST", path, &[("Content-Type", "application/json")], &ask).await;
+            assert_eq!(status, 404, "{path}");
+        }
+        let waiting = service.ask("pending", json!({})).await;
+        assert_eq!(waiting["result"]["requests"], json!([]), "{waiting}");
+        // The key opens what it opens everywhere.
+        assert!(listed(address, &key).await.contains(&"overview".to_string()));
+        service.stopped().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_entrance_of_the_local_profile_stays_closed_when_the_settings_switch_it_off() {
+        let service = running(Profile::Local, "entrance-off", |store, _| {
+            store
+                .update_settings(|settings| {
+                    settings.remote.port = 0;
+                    settings.remote.enabled = Some(false);
+                })
+                .unwrap();
+        })
+        .await;
+        let made = service.ask("key_new", json!({"name": "app", "level": "full"})).await;
+        assert_eq!(made["ok"], true, "a key could not be made");
+        assert_eq!(made["result"]["address"], Value::Null);
+        for _ in 0..1000 {
+            if service.said.text().contains("`remote.enabled` is false") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(service.said.text().contains("`remote.enabled` is false"), "{}", service.said.text());
+        assert_eq!(listening(&service).await, None);
+        service.stopped().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_outside_caller_of_the_local_profile_is_held_to_its_level_and_the_table_and_sees_nothing_hidden()
+     {
+        let service = running(Profile::Local, "outside", |store, _| any_port(store)).await;
+        let shown = service.fake.add_terminal(agent_terminal("shown", "idle"));
+        let hidden = service.fake.add_terminal(agent_terminal("secret-name", "idle"));
+        let done = service.ask("hide", json!({"id": hidden})).await;
+        assert_eq!(done["ok"], true, "{done}");
+        let view = key_of(&service, "view").await;
+        let address = listening_at_last(&service).await;
+        let full = key_of(&service, "full").await;
+        let reading = [
+            "overview",
+            "my_turn",
+            "look",
+            "whats_new",
+            "history",
+            "find_conversations",
+            "engine_functions",
+            "alert_targets",
+        ];
+        assert_eq!(listed(address, &view).await, reading);
+        let table: Vec<&str> =
+            tenawa_core::TOOLS.iter().filter(|spec| spec.listed_on_windows()).map(|spec| spec.name).collect();
+        assert_eq!(table.len(), 18);
+        assert_eq!(listed(address, &full).await, table);
+        let (refused, said) = outside(address, &view, "say", json!({"id": shown, "text": "x"})).await;
+        assert!(refused && said["error"] == "forbidden_level", "{said}");
+        assert_eq!(service.sent_to(), [""; 0], "a `view` caller typed");
+        // A tool outside the table is refused to a `full` caller too.
+        let (refused, said) = outside(address, &full, "accounts", json!({})).await;
+        assert!(refused && said["error"] == "unsupported", "{said}");
+        // The hidden session is one that is not there.
+        let (_, rows) = outside(address, &full, "overview", json!({})).await;
+        let rows = rows.to_string();
+        assert!(rows.contains("shown") && !rows.contains("secret-name"), "{rows}");
+        for (tool, input) in [("look", json!({"id": hidden})), ("say", json!({"id": hidden, "text": "x"}))] {
+            let (refused, said) = outside(address, &full, tool, input).await;
+            assert!(refused && said["error"] == "not_found", "{tool}: {said}");
+        }
+        for tool in ["history", "whats_new", "my_turn"] {
+            let (_, said) = outside(address, &full, tool, json!({})).await;
+            assert!(!said.to_string().contains("secret-name"), "{tool}: {said}");
+        }
+        assert_eq!(service.sent_to(), [""; 0], "something was typed into a session");
+        // And a `full` caller types into the one that is shown.
+        let (refused, said) = outside(address, &full, "say", json!({"id": shown, "text": "hello"})).await;
+        assert!(!refused, "{said}");
+        assert_eq!(service.sent_to(), [shown.as_str()]);
+        service.stopped().await.unwrap();
+    }
+
+    /// A receiver of webhooks on this computer: its address, and the bodies that came.
+    async fn receiver() -> (String, Arc<Mutex<Vec<String>>>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/in", listener.local_addr().unwrap());
+        let bodies = Arc::new(Mutex::new(Vec::new()));
+        let kept = bodies.clone();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let kept = kept.clone();
+                tokio::spawn(async move {
+                    let mut request = Vec::new();
+                    let mut part = [0_u8; 4096];
+                    loop {
+                        let read = stream.read(&mut part).await.unwrap_or_default();
+                        request.extend_from_slice(&part[..read]);
+                        let text = String::from_utf8_lossy(&request).into_owned();
+                        let Some((head, body)) = text.split_once("\r\n\r\n") else {
+                            if read == 0 { break } else { continue }
+                        };
+                        let length = head
+                            .lines()
+                            .find_map(|line| {
+                                line.to_ascii_lowercase().strip_prefix("content-length:").map(str::to_string)
+                            })
+                            .and_then(|length| length.trim().parse::<usize>().ok())
+                            .unwrap_or_default();
+                        if body.len() >= length || read == 0 {
+                            kept.lock().unwrap().push(body.to_string());
+                            break;
+                        }
+                    }
+                    let _ = stream.write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n").await;
+                });
+            }
+        });
+        (url, bodies)
+    }
+
+    #[tokio::test]
+    async fn the_local_profile_posts_an_alert_to_a_webhook_at_once_and_none_of_a_hidden_session() {
+        let service = running(Profile::Local, "webhook", |_, _| {}).await;
+        let (url, bodies) = receiver().await;
+        let shown = service.fake.add_terminal(agent_terminal("shown-name", "working"));
+        let hidden = service.fake.add_terminal(agent_terminal("secret-name", "working"));
+        let done = service.ask("hide", json!({"id": hidden})).await;
+        assert_eq!(done["ok"], true, "{done}");
+        let added =
+            service.tool("alert_targets", json!({"action": "add", "kind": "webhook", "value": url})).await;
+        assert_eq!(added["ok"], true, "{added}");
+        // The hidden one first: by the time the other's alert is there, one of it would be too.
+        service.fake.set_status(&hidden, Some(json!({"state": "blocked"})));
+        service.fake.set_status(&shown, Some(json!({"state": "blocked"})));
+        // The alert is waited for, not how fast it came: that the change subscription passes the fence is shown by
+        // the test of the fence.
+        for _ in 0..1500 {
+            if !bodies.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let said = bodies.lock().unwrap().join("\n");
+        assert!(said.contains("shown-name") && said.contains("needs_you"), "no alert arrived: {said}");
+        assert!(!said.contains("secret-name"), "{said}");
+        service.stopped().await.unwrap();
+    }
+
+    /// The senders of the local profile are real ones: a test message that is asked for reaches a webhook. (Not the
+    /// watcher's way: nothing here waits for an answer, so only the sender that the tool was given is used.)
+    #[tokio::test]
+    async fn the_local_profile_sends_a_test_message_to_a_webhook_when_it_is_asked() {
+        let service = running(Profile::Local, "test-message", |_, _| {}).await;
+        let (url, bodies) = receiver().await;
+        let added =
+            service.tool("alert_targets", json!({"action": "add", "kind": "webhook", "value": url})).await;
+        let target = added["result"]["target"]["target_id"].clone();
+        let tried = service.tool("alert_targets", json!({"action": "test", "target_id": target})).await;
+        assert_eq!(tried["result"]["ok"], true, "{tried}");
+        let said = bodies.lock().unwrap().join("\n");
+        assert!(said.contains("tenawa test"), "no test message arrived: {said}");
+        service.stopped().await.unwrap();
+    }
+
+    /// An alert for a `terminal` target is typed into that session through `terminal.send`, over the fence. (The
+    /// watcher's way: no test message is asked for, so the senders of the tool play no part.)
+    #[tokio::test]
+    async fn the_local_profile_types_an_alert_into_the_session_that_is_a_target() {
+        let service = running(Profile::Local, "typed-alert", |_, _| {}).await;
+        let director = service.fake.add_terminal(agent_terminal("director", "idle"));
+        let worker = service.fake.add_terminal(agent_terminal("worker", "working"));
+        let add = json!({"action": "add", "kind": "terminal", "value": director});
+        let added = service.tool("alert_targets", add).await;
+        assert_eq!(added["ok"], true, "{added}");
+        service.fake.set_status(&worker, Some(json!({"state": "blocked"})));
+        let typed = || {
+            let sent = service.fake.calls_of("terminal.send");
+            sent.into_iter().find(|params| params["terminal"] == json!(director))
+        };
+        for _ in 0..1500 {
+            if typed().is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let line = typed().expect("no alert was typed into the session").to_string();
+        assert!(line.contains("[tenawa") && line.contains(&format!("box/{worker}")), "{line}");
         service.stopped().await.unwrap();
     }
 }

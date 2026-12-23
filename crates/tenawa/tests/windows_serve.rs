@@ -105,15 +105,21 @@
 //! What the tests decide is in `tenawa_testkit::serve_judge` (pure, tested on every system). The `unsafe` calls of
 //! this file are single calls with a comment, each allowed on its own statement.
 
+mod remote_support;
+
+use remote_support::{App, Http, Mcp, query_value};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::fs::File;
+use std::io::{Read as _, Write as _};
+use std::net::SocketAddr;
 use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::AsRawHandle;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 use tenawa_core::descriptor::{Descriptor, Who, read_descriptor, sid_to_string};
 use tenawa_core::names::Dirs;
@@ -124,13 +130,13 @@ use tenawa_testkit::EngineSpace;
 use tenawa_testkit::guard::{find_helper_above, is_engine_pipe_of};
 use tenawa_testkit::rig::lowered::{self, HeldChild, Spec, Watched};
 use tenawa_testkit::rig::{self, Report};
-use tenawa_testkit::scrub::{Hide, one_line, tail};
+use tenawa_testkit::scrub::{Hide, hide_panics_from_the_public_log, one_line, tail};
 use tenawa_testkit::serve_judge::{
     HighTalk, Shutdown, StdioEnd, StdioSaid, judge_cli_at_high, judge_doctor_at_medium,
     judge_job_of_a_service_that_started_nothing, judge_job_of_a_service_that_started_the_engine,
     judge_planted_pipe, judge_serve_shutdown, judge_stdio_end, judge_stdio_mcp,
 };
-use tenawa_testkit::system_facts::{descriptor_with_label, listeners_of};
+use tenawa_testkit::system_facts::{descriptor_with_label, listeners_of, tcp4_listening_of};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::windows::named_pipe::{NamedPipeServer, PipeMode, ServerOptions};
 use windows_sys::Win32::Foundation::LocalFree;
@@ -1013,13 +1019,13 @@ fn a_tool_that_windows_does_not_offer_is_refused_and_the_screen_does_not_change(
     let id = scene.open_session();
     scene.serve(false);
     let before = scene.settled_screen(&id);
-    // Two tools that are not in the table: one would change a mark of alerts, one would call a function of the engine.
-    let (mute_code, muted) = scene.tool(&["mute", "--id", &id, "--on=true"]);
+    // Two tools that are not in the table: one would ask an outside address, one would call a function of the engine.
+    let (asked_code, asked) = scene.tool(&["accounts"]);
     let (call_code, called) = scene.tool(&["engine_call", "--function", "terminal.send"]);
     assert!(
-        (mute_code, muted["error"].as_str()) == (1, Some("unsupported")),
+        (asked_code, asked["error"].as_str()) == (1, Some("unsupported")),
         "CHANGING-TOOLS={}",
-        scene.show(&muted)
+        scene.show(&asked)
     );
     assert!(
         (call_code, called["error"].as_str()) == (1, Some("unsupported")),
@@ -1041,7 +1047,7 @@ fn a_tool_that_windows_does_not_offer_is_refused_and_the_screen_does_not_change(
         "CHANGING-TOOLS=there is not exactly one session: {}",
         scene.show(&overview)
     );
-    println!("CHANGING-TOOLS=unsupported mute engine_call screen-unchanged");
+    println!("CHANGING-TOOLS=unsupported accounts engine_call screen-unchanged");
 }
 
 #[test]
@@ -1193,8 +1199,8 @@ fn say_to_a_hidden_session_answers_an_inside_caller_as_everywhere() {
 fn hide_marks_the_session_and_the_command_line_shows_it_as_hidden() {
     // What this test shows, and what it cannot: the command line asks as an INSIDE caller (`cli`), and an inside
     // caller sees a hidden session with its row marked `hidden: true`; the outside view, in which the session is
-    // not there at all, belongs to the outside callers, and the service of Windows has no outside entrance (the
-    // rule of the outside callers is the one the tests of `tenawa-tools` already run on Windows). So here: the hide
+    // not there at all, belongs to the outside callers: the test of a hidden session and the outside entrance shows
+    // that. So here: the hide
     // is made by the real command, the row and the screen say hidden, the mark is in the file of the test folder,
     // and `unhide` takes all of it back.
     let mut scene = Scene::new("HIDE", true);
@@ -2146,7 +2152,7 @@ fn stdio_mcp_lists_only_the_tools_of_the_table_and_look_answers() {
         None => scene.stop("tools-list-gave-no-list", &scene.show(&listed)),
     };
     let looked = mcp.ask(&scene, "tools/call", json!({"name": "look", "arguments": {"id": id}}));
-    let changed = mcp.ask(&scene, "tools/call", json!({"name": "mute", "arguments": {"id": id, "on": true}}));
+    let changed = mcp.ask(&scene, "tools/call", json!({"name": "accounts", "arguments": {}}));
     let after = scene.settled_screen(&id);
     let (ended, disconnect) = mcp.finish();
     let said = StdioSaid {
@@ -2797,4 +2803,625 @@ fn args_with_a_character_of_the_command_prompt_are_refused_for_a_program_and_oth
         told.words.len()
     );
     println!("EXE-ARGS=refused-special others-exact");
+}
+
+impl Scene {
+    fn helper(&self) -> PathBuf {
+        let program = std::env::current_exe().ok();
+        program
+            .and_then(|program| find_helper_above(&program).ok())
+            .unwrap_or_else(|| self.stop("the-rig-helper-was-not-built", ""))
+    }
+
+    /// Whether a second ordinary process can listen on `127.0.0.1:<port>` (or, for the `wildcard` words, on every
+    /// address of `port`), asking to share it (`reuse`) or not (`plain`): `bound` or `refused`.
+    fn second_bind(&self, port: u16, how: &str) -> &'static str {
+        self.second_bind_or(port, how)
+            .unwrap_or_else(|why| self.stop("the-second-process-gave-no-answer", &why))
+    }
+
+    /// [`Scene::second_bind`] for a question that is only a fact: why there is no answer instead of a failure.
+    fn second_bind_or(&self, port: u16, how: &str) -> Result<&'static str, String> {
+        let helper = self.helper();
+        let args = vec!["bind".to_string(), port.to_string(), how.to_string()];
+        let env = self.space.env();
+        let rig_dir = self.rig_dir();
+        let report = lowered::run(&Spec {
+            program: &helper,
+            args: &args,
+            env: &env,
+            cwd: self.space.root(),
+            scratch: &rig_dir,
+            label: "bind",
+            limit: COMMAND_LIMIT,
+        })
+        .map_err(|error| error.to_string())?;
+        match report.stdout.trim() {
+            "BIND=bound" => Ok("bound"),
+            said if said.starts_with("BIND=refused ") => Ok("refused"),
+            _ => Err(self.said(&report)),
+        }
+    }
+
+    /// An ordinary process that listens on a port of `127.0.0.1` in the way `how` (the helper's `hold`), and the
+    /// port it was given. It ends with the value.
+    fn holding(&self, how: &str) -> (HeldChild, u16) {
+        self.holding_or(how, how)
+            .unwrap_or_else(|why| self.stop("the-listening-process-never-said-its-port", &why))
+    }
+
+    /// [`Scene::holding`] for a question that is only a fact; `tag` keeps the files of two holders apart.
+    fn holding_or(&self, how: &str, tag: &str) -> Result<(HeldChild, u16), String> {
+        let helper = self.helper();
+        let file = self.rig_dir().join(format!("held-{tag}"));
+        let args = vec!["hold".to_string(), path_text(&file), how.to_string()];
+        let env = self.space.env();
+        let rig_dir = self.rig_dir();
+        let held = lowered::start_held(
+            &Spec {
+                program: &helper,
+                args: &args,
+                env: &env,
+                cwd: self.space.root(),
+                scratch: &rig_dir,
+                label: "hold",
+                limit: COMMAND_LIMIT,
+            },
+            false,
+        )
+        .map_err(|error| error.to_string())?;
+        let mut tries = 0;
+        let mut last = "no try was made".to_string();
+        let port = wait_until(SCREEN_LIMIT, || {
+            tries += 1;
+            let read = std::fs::read_to_string(&file);
+            last = match &read {
+                Ok(text) => format!("{} bytes", text.len()),
+                Err(error) => error.to_string(),
+            };
+            read.ok()?.trim().parse::<u16>().ok()
+        });
+        match port {
+            Some(port) => Ok((held, port)),
+            None => Err(self.gave_up_line(
+                "the-listening-process-never-said-its-port",
+                SCREEN_LIMIT,
+                tries,
+                &last,
+            )),
+        }
+    }
+
+    /// Two questions about a holder of the shape `holder` (`plain`, or `exclusive`: alone) on loopback, each asked
+    /// of a holder and a port of its own, so that nothing waits for a port to come free after a connection: can a
+    /// second process listen on every address of the port (`shared` or `refused`), and who then answers a
+    /// connection on loopback, with how the second got the port. A step that cannot complete is the value
+    /// `unknown <step>`: these are facts and fail nothing. Asked only on a computer that is thrown away
+    /// (`not-asked` elsewhere): listening on every address may make a computer of a person ask about its firewall.
+    fn wildcard_facts(&self, holder: &str) -> (String, String) {
+        if !std::env::var("GITHUB_ACTIONS").is_ok_and(|value| value == "true") {
+            return ("not-asked".to_string(), "not-asked".to_string());
+        }
+        let unknown = |step: &str, why: String| {
+            self.say(&format!("PORT-STEP-NOT-COMPLETED step={step} {why}"));
+            format!("unknown {step}")
+        };
+        let shared = match self.holding_or(holder, &format!("{holder}-bind")) {
+            Err(why) => unknown("holder", why),
+            Ok((_held, port)) => {
+                let taken = ["wildcard", "wildcard-reuse"].map(|how| self.second_bind_or(port, how));
+                if taken.iter().any(|one| matches!(one, Ok("bound"))) {
+                    "shared".to_string()
+                } else if let Some(why) = taken.iter().find_map(|one| one.clone().err()) {
+                    unknown("bind", why)
+                } else {
+                    "refused".to_string()
+                }
+            }
+        };
+        let loopback = match self.holding_or(holder, &format!("{holder}-loopback")) {
+            Err(why) => unknown("holder", why),
+            Ok((_held, port)) => match self.claiming(port, holder) {
+                Err(why) => unknown("claim", why),
+                Ok((_claimed, got)) => {
+                    format!("{} holder-{holder}-on-loopback second-on-every-address-{got}", who_answers(port))
+                }
+            },
+        };
+        (shared, loopback)
+    }
+
+    /// An ordinary process that asks to listen on `port` of every address beside whoever holds it on loopback (the
+    /// helper's `claim`), and how it got it: `plain`, `reuse` or `refused`. It ends with the value.
+    fn claiming(&self, port: u16, tag: &str) -> Result<(HeldChild, String), String> {
+        let helper = self.helper();
+        let file = self.rig_dir().join(format!("claimed-{tag}-{port}"));
+        let args = vec!["claim".to_string(), path_text(&file), port.to_string()];
+        let env = self.space.env();
+        let rig_dir = self.rig_dir();
+        let held = lowered::start_held(
+            &Spec {
+                program: &helper,
+                args: &args,
+                env: &env,
+                cwd: self.space.root(),
+                scratch: &rig_dir,
+                label: "claim",
+                limit: COMMAND_LIMIT,
+            },
+            false,
+        )
+        .map_err(|error| error.to_string())?;
+        let mut tries = 0;
+        let mut last = "no try was made".to_string();
+        let how = wait_until(SCREEN_LIMIT, || {
+            tries += 1;
+            let read = std::fs::read_to_string(&file);
+            last = match &read {
+                Ok(text) => format!("{} bytes", text.len()),
+                Err(error) => error.to_string(),
+            };
+            read.ok()
+        });
+        match how {
+            Some(how) => Ok((held, how)),
+            None => Err(self.gave_up_line("the-claiming-process-never-said", SCREEN_LIMIT, tries, &last)),
+        }
+    }
+}
+
+/// A fact about Windows, asked before the entrance is opened there (decision 0118): while one ordinary process
+/// listens on a port of `127.0.0.1`, can another ordinary process of the same account listen on it too? Asked of a
+/// listener bound as the standard library binds and of one that asks for the port for itself alone. The first
+/// value is a fact and is not judged; a port that is shared although it was asked for alone fails the test.
+#[test]
+fn whether_a_second_process_can_listen_on_the_port_of_a_listener_on_loopback() {
+    let scene = Scene::new("WINFACT-PORT-SHARED", false);
+    let mut shared = Vec::new();
+    for how in ["plain", "exclusive"] {
+        let (held, port) = scene.holding(how);
+        let plain = scene.second_bind(port, "plain");
+        let reuse = scene.second_bind(port, "reuse");
+        // Facts only, never judged, for a holder of either shape: can a second process listen on every address of
+        // this port, and who then answers on loopback? The product does not ask for its port alone (decision 0118);
+        // whether the two shapes still behave the same says whether that known remedy has become needed.
+        let (wildcard, loopback) = scene.wildcard_facts(how);
+        if how == "exclusive" {
+            scene.say(&format!("WINFACT-PORT-WILDCARD={wildcard}"));
+            scene.say(&format!("WINFACT-PORT-WILDCARD-LOOPBACK={loopback}"));
+        } else {
+            scene.say(&format!("WINFACT-PORT-WILDCARD-PLAIN={wildcard}"));
+            scene.say(&format!("WINFACT-PORT-WILDCARD-PLAIN-LOOPBACK={loopback}"));
+        }
+        drop(held);
+        // The control: a port nobody holds (a fresh one, never connected to) can be listened on by the same
+        // process, so a refusal above is a refusal. A fact, never judged.
+        let control = match std::net::TcpListener::bind("127.0.0.1:0").and_then(|free| free.local_addr()) {
+            Ok(address) => scene.second_bind_or(address.port(), "plain").unwrap_or("unknown bind"),
+            Err(_) => "unknown port",
+        };
+        scene.say(&format!(
+            "WINFACT-PORT-SHARED-DETAIL=listener-{how} second-plain-{plain} second-reuse-{reuse} nobody-{control}"
+        ));
+        shared.push(if plain == "bound" || reuse == "bound" { "shared" } else { "refused" });
+    }
+    scene.say(&format!("WINFACT-PORT-SHARED={}", shared[0]));
+    assert!(shared[1] == "refused", "WINFACT-PORT-SHARED=shared-although-asked-for-alone");
+    println!("WINFACT-PORT-SHARED-EXCLUSIVE=refused");
+}
+
+// --- the outside entrance and the alerts of the service of Windows (decision 0118)
+
+/// Who answers a connection to `127.0.0.1:<port>`: the word of a stand-in that listens (`first` or `second`),
+/// `none` when the connection was closed with another word or none, or the step that did not complete.
+fn who_answers(port: u16) -> &'static str {
+    let address = SocketAddr::from(([127, 0, 0, 1], port));
+    let Ok(mut stream) = std::net::TcpStream::connect_timeout(&address, Duration::from_secs(5)) else {
+        return "unknown connect";
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let mut said = [0_u8; 16];
+    match stream.read(&mut said) {
+        Ok(read) if said[..read].starts_with(b"first") => "first",
+        Ok(read) if said[..read].starts_with(b"second") => "second",
+        Ok(_) => "none",
+        Err(_) => "unknown read",
+    }
+}
+
+/// Who answers a request without a key at `address`: `entrance` (the 401 the entrance gives), `other` (anything
+/// else that was said: a stand-in says its word), or the step at which nobody answered. Every limit is the one of the
+/// other requests of the tests.
+fn answers_as_the_entrance(address: SocketAddr) -> &'static str {
+    let Ok(mut stream) = std::net::TcpStream::connect_timeout(&address, remote_support::PATIENCE) else {
+        return "nobody connect";
+    };
+    let _ = stream.set_read_timeout(Some(remote_support::PATIENCE));
+    let _ = stream.set_write_timeout(Some(remote_support::PATIENCE));
+    let request = format!(
+        "POST / HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\nContent-Type: application/json\r\n\
+         Content-Length: 2\r\n\r\n{{}}"
+    );
+    // What was said before an end, an error or a time that ran out is kept.
+    let _ = stream.write_all(request.as_bytes());
+    let mut said = Vec::new();
+    let _ = stream.read_to_end(&mut said);
+    if said.starts_with(b"HTTP/1.1 401 ") {
+        "entrance"
+    } else if said.is_empty() {
+        "nobody read"
+    } else {
+        "other"
+    }
+}
+
+/// What the receiver of webhooks was posted: the bodies, in the order they came.
+type Posted = Arc<Mutex<Vec<String>>>;
+
+/// A receiver of webhooks on this computer: its address, and what is posted to it. It answers 204.
+fn receiver() -> std::io::Result<(String, Posted)> {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let url = format!("http://{}/in", listener.local_addr()?);
+    let posted = Posted::default();
+    let kept = posted.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { return };
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+            let mut request = Vec::new();
+            let mut part = [0_u8; 4096];
+            while let Ok(read) = stream.read(&mut part) {
+                request.extend_from_slice(&part[..read]);
+                let text = String::from_utf8_lossy(&request).into_owned();
+                let body = text.split_once("\r\n\r\n").map(|(head, body)| {
+                    let length = head.lines().find_map(|line| {
+                        line.to_ascii_lowercase()
+                            .strip_prefix("content-length:")?
+                            .trim()
+                            .parse::<usize>()
+                            .ok()
+                    });
+                    (length.unwrap_or_default(), body.to_string())
+                });
+                match body {
+                    Some((length, body)) if body.len() >= length || read == 0 => {
+                        kept.lock().unwrap_or_else(PoisonError::into_inner).push(body);
+                        break;
+                    }
+                    _ if read == 0 => break,
+                    _ => {}
+                }
+            }
+            let _ = stream.write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n");
+        }
+    });
+    Ok((url, posted))
+}
+
+/// The ids of the sessions that the alerts of these bodies are about.
+fn alerted(posted: &Posted) -> Vec<String> {
+    let bodies = posted.lock().unwrap_or_else(PoisonError::into_inner).clone();
+    bodies
+        .iter()
+        .filter_map(|body| serde_json::from_str::<Value>(body).ok())
+        .flat_map(|body| body["alerts"].as_array().cloned().unwrap_or_default())
+        .filter_map(|alert| alert["id"].as_str().map(str::to_string))
+        .collect()
+}
+
+/// Whether a text of `value` names the session `id`, or holds `word`.
+fn names_session(value: &Value, id: &str, word: &str) -> bool {
+    let mut said = Vec::new();
+    strings_of(value, &mut said);
+    let qualified = format!("/{id}");
+    said.iter().any(|text| *text == id || text.ends_with(&qualified) || text.contains(word))
+}
+
+/// The tools a connection of this level is shown on Windows.
+fn tools_shown(view_only: bool) -> Vec<String> {
+    tenawa_core::TOOLS
+        .iter()
+        .filter(|spec| spec.listed_on_windows() && (!view_only || spec.level == tenawa_core::Level::View))
+        .map(|spec| spec.name.to_string())
+        .collect()
+}
+
+impl Scene {
+    /// The entrance takes a port that the system chooses; `switched_on` is the setting `remote.enabled`.
+    fn any_port(&self, switched_on: Option<bool>) {
+        self.must(
+            "the-settings-cannot-be-written",
+            self.store().update_settings(|settings| {
+                settings.remote.port = 0;
+                settings.remote.enabled = switched_on;
+            }),
+        );
+    }
+
+    /// A key of `level` made by the command line, and whether an address was said with it. The key is never
+    /// printed, in a failure neither.
+    fn key(&self, level: &str) -> (String, bool) {
+        let name = format!("tnw-{level}");
+        let report = self.cli(&["keys", "new", "--name", &name, "--level", level, "--json"]);
+        let answer: Value = serde_json::from_str(report.stdout.trim()).unwrap_or_default();
+        match answer["key"].as_str() {
+            Some(key) if report.exit_code == 0 => (key.to_string(), answer["address"].is_string()),
+            _ => self.stop("a-key-could-not-be-made", &format!("exit={}", report.exit_code)),
+        }
+    }
+
+    /// Where the service listens on TCP, waited for.
+    fn listens_on(&self) -> SocketAddr {
+        let mut tries = 0;
+        let mut last = "no try was made".to_string();
+        let found = wait_until(SCREEN_LIMIT, || {
+            tries += 1;
+            let rows = tcp4_listening_of(self.serve_pid());
+            last = match &rows {
+                Ok(rows) => format!("{} rows", rows.len()),
+                Err(why) => why.clone(),
+            };
+            rows.ok().and_then(|rows| rows.first().copied())
+        });
+        let found = found.unwrap_or_else(|| {
+            panic!("{}", self.gave_up_line("the-service-never-listened", SCREEN_LIMIT, tries, &last))
+        });
+        SocketAddr::V4(found)
+    }
+
+    /// The rows of the tables of listeners that are the service's.
+    fn listeners(&self) -> tenawa_testkit::system_facts::Listeners {
+        listeners_of(self.serve_pid())
+            .unwrap_or_else(|why| self.stop("the-table-of-listeners-cannot-be-read", &why))
+    }
+
+    /// Wait until an alert about the session `id` was posted.
+    fn posted_about(&self, posted: &Posted, id: &str) {
+        let mut tries = 0;
+        let mut last = "no try was made".to_string();
+        let found = wait_until(SCREEN_LIMIT, || {
+            tries += 1;
+            let ids = alerted(posted);
+            last = format!("alerts about {ids:?}");
+            ids.iter().any(|alerted| alerted == id).then_some(())
+        });
+        if found.is_none() {
+            panic!("{}", self.gave_up_line("no-alert-was-posted", SCREEN_LIMIT, tries, &last));
+        }
+    }
+
+    /// Put the file `path` there: a stand-in waits for it.
+    fn put(&self, path: &Path) {
+        self.must("a-file-for-a-stand-in-cannot-be-written", std::fs::write(path, ""));
+    }
+
+    /// A definition of a stand-in agent that reports `state` once `<name>.go` is there and ends once
+    /// `<name>.stop` is: the two files.
+    fn reporting_agent(&self, name: &str, state: &str) -> (PathBuf, PathBuf) {
+        let folder = self.stand_ins();
+        self.stand_in(&folder, "tnwagent.exe");
+        let go = folder.join(format!("{name}.go"));
+        let stop = folder.join(format!("{name}.stop"));
+        let command = ["tnwagent", "agent", state, &path_text(&go), &path_text(&stop)];
+        self.define(name, &format!("{name}-agent"), &[], &command);
+        (go, stop)
+    }
+
+    /// A session of the definition `name`, started by the command line, once its program reads.
+    fn start_agent(&self, name: &str) -> String {
+        let work = path_text(&self.work(name));
+        let id = id_of(&self.done(&["start_session", "--folder", &work, "--agent", name]));
+        self.screen_with(&id, "TNWREADY", 1);
+        id
+    }
+}
+
+#[test]
+fn the_entrance_opens_only_for_something_to_serve_on_one_port_of_loopback_that_no_second_process_takes() {
+    hide_panics_from_the_public_log();
+    let mut scene = Scene::new("ENTRANCE-PORT", false);
+    scene.any_port(None);
+    scene.serve(false);
+    for _ in 0..3 {
+        let rows = scene.listeners();
+        assert!(
+            rows.total() == 0,
+            "ENTRANCE-PORT=it listens with nothing to serve: {}",
+            scene.scrub(&rows.line())
+        );
+        std::thread::sleep(Duration::from_secs(1));
+    }
+    let _ = scene.key("view");
+    let address = scene.listens_on();
+    let listening = tcp4_listening_of(scene.serve_pid())
+        .unwrap_or_else(|why| scene.stop("the-table-of-listeners-cannot-be-read", &why));
+    assert!(
+        listening.len() == 1 && listening[0].ip().octets() == [127, 0, 0, 1],
+        "ENTRANCE-PORT=not one port of 127.0.0.1: {} rows",
+        listening.len()
+    );
+    let rows = scene.listeners();
+    assert!(
+        (rows.tcp4, rows.tcp6, rows.udp4, rows.udp6) == (1, 0, 0, 0),
+        "ENTRANCE-PORT=it listens on more: {}",
+        scene.scrub(&rows.line())
+    );
+    let refused = Http::to(address).request("POST", "/", &[("Content-Type", "application/json")], b"{}");
+    assert!(refused.status == 401, "ENTRANCE-PORT=a request without a key was not answered 401");
+    for how in ["plain", "reuse"] {
+        let second = scene.second_bind(address.port(), how);
+        assert!(second == "refused", "ENTRANCE-PORT=a second process took the port");
+    }
+    println!("ENTRANCE-PORT=closed-until-a-key one-port-of-loopback second-bind-refused");
+    // While another process listens on the same port of every address, is loopback still the entrance's? The
+    // entrance has to answer there, whatever became of the second process: nobody answering fails as anything else
+    // answering does. A second process that could not listen, or whose step did not complete, shows nothing about
+    // the port and says so. (Only on a computer that is thrown away: see the port test.)
+    let said = if std::env::var("GITHUB_ACTIONS").is_ok_and(|value| value == "true") {
+        let claimed = scene.claiming(address.port(), "entrance");
+        let answered = answers_as_the_entrance(address);
+        assert!(
+            answered == "entrance",
+            "ENTRANCE-PORT=loopback was not answered by the entrance: {}",
+            scene.scrub(answered)
+        );
+        match claimed {
+            Err(why) => {
+                scene.say(&format!("PORT-STEP-NOT-COMPLETED step=claim {why}"));
+                "not-shown second-unknown".to_string()
+            }
+            Ok((_claimed, got)) if got == "refused" => "not-shown second-refused".to_string(),
+            Ok((_claimed, got)) => format!("loopback-answered-by-the-entrance second-on-every-address-{got}"),
+        }
+    } else {
+        "not-asked".to_string()
+    };
+    scene.say(&format!("ENTRANCE-WILDCARD={said}"));
+}
+
+#[test]
+fn the_entrance_stays_closed_with_a_key_when_the_settings_switch_it_off() {
+    hide_panics_from_the_public_log();
+    let mut scene = Scene::new("ENTRANCE-OFF", false);
+    scene.any_port(Some(false));
+    scene.serve(false);
+    let (_, addressed) = scene.key("full");
+    assert!(!addressed, "ENTRANCE-OFF=an address was said for an entrance that is switched off");
+    // The entrance looks at its settings every two seconds: give it time to open, if it would.
+    std::thread::sleep(Duration::from_secs(5));
+    let rows = scene.listeners();
+    assert!(rows.total() == 0, "ENTRANCE-OFF=it listens: {}", scene.scrub(&rows.line()));
+    println!("ENTRANCE-OFF=closed-with-a-key");
+}
+
+#[test]
+fn an_app_logs_in_is_approved_and_is_held_to_its_level_through_the_entrance() {
+    hide_panics_from_the_public_log();
+    let mut scene = Scene::new("ENTRANCE-LOGIN", true);
+    scene.any_port(Some(true));
+    let id = scene.open_session();
+    scene.serve(false);
+    scene.look_at_42(&id);
+    let http = Http::to(scene.listens_on());
+    let app = App::register(&http, "tnw-app", "http://127.0.0.1:1/back");
+    let (page, number) = app.open_page();
+    scene.done(&["approve", &number, "--level", "view", "--json"]);
+    let sent_on = app.follow(&page);
+    let code = query_value(&sent_on, "code")
+        .unwrap_or_else(|| scene.stop("the-page-sent-the-browser-on-without-a-code", ""));
+    let tokens = app.exchange(&code);
+    let mcp = Mcp::new(&http, &tokens.access);
+    assert!(
+        mcp.tools() == tools_shown(true),
+        "ENTRANCE-LOGIN=the list of a `view` connection is another one"
+    );
+    let (failed, rows) = mcp.call("overview", json!({"scope": "all"}));
+    assert!(!failed && names_session(&rows, &id, "calc"), "ENTRANCE-LOGIN={}", scene.show(&rows));
+    let say = json!({"id": id, "text": "set /a 1234*5678"});
+    let (failed, said) = mcp.call("say", say.clone());
+    assert!(failed && said["error"] == json!("forbidden_level"), "ENTRANCE-LOGIN={}", scene.show(&said));
+    let connections = scene.done(&["connections", "--json"]);
+    let connection = connections[0]["id"].as_str().unwrap_or_default().to_string();
+    scene.done(&["connections", "level", &connection, "full", "--json"]);
+    assert!(
+        mcp.tools() == tools_shown(false),
+        "ENTRANCE-LOGIN=the list of a `full` connection is another one"
+    );
+    let (failed, said) = mcp.call("say", say);
+    assert!(!failed, "ENTRANCE-LOGIN={}", scene.show(&said));
+    scene.screen_with(&id, "7006652", 1);
+    // No request to join: both addresses of the line answer 404, and nothing waits for a person.
+    for path in ["/link", "/link/file"] {
+        let status = http.post_json(path, &json!({"ask": "join", "host": "tnw-other"})).status;
+        assert!(status == 404, "ENTRANCE-LOGIN=a request to join was not answered 404");
+    }
+    let waiting = scene.done(&["pending", "--json"]);
+    assert!(
+        waiting["requests"].as_array().is_some_and(Vec::is_empty),
+        "ENTRANCE-LOGIN=something waits: {}",
+        scene.show(&waiting)
+    );
+    println!("ENTRANCE-LOGIN=approved view-refused-say full-typed");
+    println!("NO-JOIN=refused-404 nothing-waits");
+}
+
+#[test]
+fn a_hidden_session_is_not_there_for_an_outside_caller_and_no_alert_names_it() {
+    hide_panics_from_the_public_log();
+    let mut scene = Scene::with_stand_ins("OUTSIDE-HIDDEN");
+    let (shown_go, shown_stop) = scene.reporting_agent("tnwshown", "blocked");
+    let (hidden_go, hidden_stop) = scene.reporting_agent("tnwsecret", "blocked");
+    scene.choose_to_ask();
+    scene.any_port(None);
+    scene.serve(false);
+    let (url, posted) = scene.must("the-receiver-cannot-be-made", receiver());
+    scene.done(&["alert_targets", "--action", "add", "--kind", "webhook", "--value", &url]);
+    let shown = scene.start_agent("tnwshown");
+    let hidden = scene.start_agent("tnwsecret");
+    let done = scene.cli(&["hide", &hidden]);
+    assert!(done.exit_code == 0, "OUTSIDE-HIDDEN={}", scene.said(&done));
+    let (key, _) = scene.key("full");
+    let mcp = Mcp::new(&Http::to(scene.listens_on()), &key);
+    // The hidden one first: by the time the other's alert is there, one of it would be too.
+    scene.put(&hidden_go);
+    scene.screen_with(&hidden, "TNWSENT", 1);
+    scene.put(&shown_go);
+    scene.posted_about(&posted, &shown);
+    let not_there = |scene: &Scene| {
+        let (failed, rows) = mcp.call("overview", json!({"scope": "all"}));
+        assert!(
+            !failed && !names_session(&rows, &hidden, "tnwsecret"),
+            "OUTSIDE-HIDDEN=overview: {}",
+            scene.show(&rows)
+        );
+        for (tool, input) in [("look", json!({"id": hidden})), ("say", json!({"id": hidden, "text": "x"}))] {
+            let (failed, said) = mcp.call(tool, input);
+            assert!(failed && said["error"] == json!("not_found"), "OUTSIDE-HIDDEN={}", scene.show(&said));
+        }
+        for tool in ["history", "whats_new", "my_turn"] {
+            let (failed, said) = mcp.call(tool, json!({}));
+            // (The history line of the calls just refused names no session.)
+            assert!(
+                !failed && !names_session(&said, &hidden, "tnwsecret"),
+                "OUTSIDE-HIDDEN={}",
+                scene.show(&said)
+            );
+        }
+    };
+    not_there(&scene);
+    // It ends while it is hidden, and stays out.
+    scene.put(&hidden_stop);
+    std::thread::sleep(Duration::from_secs(8));
+    not_there(&scene);
+    let posted_of_it = alerted(&posted).contains(&hidden);
+    let bodies = posted.lock().unwrap_or_else(PoisonError::into_inner).join(" ");
+    assert!(
+        !posted_of_it && !bodies.contains("tnwsecret"),
+        "OUTSIDE-HIDDEN=an alert names the hidden session"
+    );
+    scene.put(&shown_stop);
+    println!("OUTSIDE-HIDDEN=not-there also-after-its-end");
+    println!("ALERT-WEBHOOK=needs-you-posted none-of-the-hidden");
+}
+
+#[test]
+fn a_session_that_directs_gets_the_alert_typed_into_it() {
+    hide_panics_from_the_public_log();
+    let mut scene = Scene::with_stand_ins("ALERT-TERMINAL");
+    let (director_go, director_stop) = scene.reporting_agent("tnwdirector", "idle");
+    let (worker_go, worker_stop) = scene.reporting_agent("tnwworker", "blocked");
+    scene.choose_to_ask();
+    scene.serve(false);
+    // The director reports at once: an alert is typed only into a session that says it is an agent.
+    scene.put(&director_go);
+    let director = scene.start_agent("tnwdirector");
+    scene.screen_with(&director, "TNWSENT", 1);
+    scene.done(&["alert_targets", "--action", "add", "--kind", "terminal", "--value", &director]);
+    let _worker = scene.start_agent("tnwworker");
+    scene.put(&worker_go);
+    scene.screen_with(&director, "[tenawa alert]", 1);
+    scene.screen_with(&director, "TNWGOT", 1);
+    scene.put(&director_stop);
+    scene.put(&worker_stop);
+    println!("ALERT-TERMINAL=typed-into-the-directing-session");
 }

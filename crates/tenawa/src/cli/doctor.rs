@@ -429,6 +429,9 @@ pub fn report(facts: &Facts, remote_port: u16, lang: Lang, zone: Option<LocalZon
     if let Registration::PointsNowhere(program) = &facts.registration {
         checks.push(registration_check(program, lang));
     }
+    if let Some(listens) = status.entrance {
+        checks.push(entrance_check(status, listens, lang));
+    }
     if !member {
         checks.push(address_check(status, lang, zone));
     }
@@ -584,6 +587,33 @@ fn service_check(status: &Status, lang: Lang) -> Check {
     }
 }
 
+/// The entrance line, on Windows only ([`Status::entrance`]): where it stands, and that tenawa cannot
+/// turn an outside address on there yet.
+fn entrance_check(status: &Status, listens: bool, lang: Lang) -> Check {
+    let label = lang.pick("Outside entrance", "바깥 입구");
+    let text = status::entrance_text(listens, lang);
+    let check = if listens {
+        Check::ok("outside_entrance", label, text)
+    } else {
+        Check::unknown("outside_entrance", label, text).noted(lang.pick(
+            "It opens when the settings turn it on (`enabled = true` under `[remote]`), or when a key or an approved login exists; `enabled = false` keeps it closed.",
+            "설정에서 켜거나(`[remote]` 아래의 `enabled = true`), 열쇠나 승인한 로그인이 있으면 열립니다. `enabled = false` 면 닫혀 있습니다.",
+        ))
+    };
+    let cannot = lang.pick(
+        "tenawa on Windows cannot turn an outside address on yet.",
+        "윈도우의 tenawa 는 아직 바깥 주소를 켤 수 없습니다.",
+    );
+    let check = check.also_noted(cannot);
+    if status.outside_address.is_some() {
+        return check;
+    }
+    check.also_noted(lang.pick(
+        "So a chat app outside this computer cannot reach it.",
+        "그래서 이 컴퓨터 밖의 채팅 앱은 닿을 수 없습니다.",
+    ))
+}
+
 /// The outside address line: its state is the address's own (see
 /// [`address_state`]); when the running service says so, one sentence is
 /// added about the last request that came in by the address's name. The
@@ -652,13 +682,12 @@ pub(super) fn not_usable_note(lang: Lang) -> &'static str {
 }
 
 /// [`not_usable_note`] for the computer this runs on: where there is no `tenawa address` (Windows, known from
-/// [`Status::choice_file`]) the way to write an address is not offered, because the service there has no
-/// outside entrance that would use one.
+/// [`Status::choice_file`]) no command is offered, because there is none.
 fn not_usable_note_here(status: &Status, lang: Lang) -> &'static str {
     if status.choice_file.is_some() {
         lang.pick(
-            "tenawa on Windows does not use an outside address yet.",
-            "윈도우의 tenawa 는 아직 바깥 주소를 쓰지 않습니다.",
+            "It has to be a plain `https://host[:port][/path]` address; tenawa on Windows has no command that writes one yet.",
+            "`https://호스트[:포트][/경로]` 꼴의 평범한 주소여야 합니다. 윈도우의 tenawa 에는 아직 그것을 적는 명령이 없습니다.",
         )
     } else {
         not_usable_note(lang)
@@ -901,8 +930,8 @@ fn next_step(facts: &Facts, to_fix: usize, remote_port: u16, lang: Lang) -> Stri
             not_usable_note_here(status, lang)
         );
     }
-    // Windows (known from `choice_file`): there is no outside address and no chat app connection, so
-    // neither is offered; what works there is said instead.
+    // Windows (known from `choice_file`): tenawa cannot turn an outside address on there, so none is
+    // offered; what works there is said instead.
     if status.choice_file.is_some() {
         return format!("{} {}", nothing_to_fix(lang), what_works_on_windows(lang));
     }
@@ -929,8 +958,8 @@ fn nothing_to_fix(lang: Lang) -> String {
 /// What there is to do on Windows when nothing is left to fix: only commands that Windows does not refuse.
 fn what_works_on_windows(lang: Lang) -> &'static str {
     lang.pick(
-        "On Windows there is no outside address and no chat app connection yet; the commands that read a session or write to one, such as `tenawa ls`, `tenawa look` and `tenawa say`, work on this computer, and so does `tenawa start_session`, which starts an agent.",
-        "윈도우에는 아직 바깥 주소도 채팅 앱 연결도 없습니다. `tenawa ls`, `tenawa look`, `tenawa say` 처럼 세션을 읽거나 세션에 글을 넣는 명령은 이 컴퓨터에서 됩니다. 에이전트를 띄우는 `tenawa start_session` 도 됩니다.",
+        "On Windows tenawa cannot turn an outside address on yet; the commands that read a session or write to one, such as `tenawa ls`, `tenawa look` and `tenawa say`, work on this computer, and so does `tenawa start_session`, which starts an agent.",
+        "윈도우의 tenawa 는 아직 바깥 주소를 켤 수 없습니다. `tenawa ls`, `tenawa look`, `tenawa say` 처럼 세션을 읽거나 세션에 글을 넣는 명령은 이 컴퓨터에서 됩니다. 에이전트를 띄우는 `tenawa start_session` 도 됩니다.",
     )
 }
 
@@ -1340,8 +1369,8 @@ mod tests {
 
     #[test]
     fn on_windows_with_nothing_to_fix_the_next_step_says_what_works_and_offers_no_address_or_chat_app() {
-        let en = "nothing is left to fix. On Windows there is no outside address and no chat app connection yet; the commands that read a session or write to one, such as `tenawa ls`, `tenawa look` and `tenawa say`, work on this computer, and so does `tenawa start_session`, which starts an agent.";
-        let ko = "고칠 것이 더는 없습니다. 윈도우에는 아직 바깥 주소도 채팅 앱 연결도 없습니다. `tenawa ls`, `tenawa look`, `tenawa say` 처럼 세션을 읽거나 세션에 글을 넣는 명령은 이 컴퓨터에서 됩니다. 에이전트를 띄우는 `tenawa start_session` 도 됩니다.";
+        let en = "nothing is left to fix. On Windows tenawa cannot turn an outside address on yet; the commands that read a session or write to one, such as `tenawa ls`, `tenawa look` and `tenawa say`, work on this computer, and so does `tenawa start_session`, which starts an agent.";
+        let ko = "고칠 것이 더는 없습니다. 윈도우의 tenawa 는 아직 바깥 주소를 켤 수 없습니다. `tenawa ls`, `tenawa look`, `tenawa say` 처럼 세션을 읽거나 세션에 글을 넣는 명령은 이 컴퓨터에서 됩니다. 에이전트를 띄우는 `tenawa start_session` 도 됩니다.";
         let login = vec![connection(ConnectionKind::Login)];
         for status in [
             main_with(None, Vec::new()),
@@ -1374,8 +1403,8 @@ mod tests {
 
     #[test]
     fn on_windows_an_outside_address_tenawa_cannot_use_is_not_sent_to_the_address_command() {
-        let en = "tenawa on Windows does not use an outside address yet.";
-        let ko = "윈도우의 tenawa 는 아직 바깥 주소를 쓰지 않습니다.";
+        let en = "It has to be a plain `https://host[:port][/path]` address; tenawa on Windows has no command that writes one yet.";
+        let ko = "`https://호스트[:포트][/경로]` 꼴의 평범한 주소여야 합니다. 윈도우의 tenawa 에는 아직 그것을 적는 명령이 없습니다.";
         let hand_written = "https://user:pw@h.example/x";
         let status = on_windows(main_with(Some(hand_written), Vec::new()));
         // The address line carries it as its note ...
@@ -1505,5 +1534,42 @@ mod tests {
         for name in ["serve", "status", "ls", "look"] {
             assert!(named.contains(name), "{named:?}");
         }
+    }
+
+    #[test]
+    fn on_windows_the_entrance_line_says_where_it_stands_and_that_no_outside_address_can_be_turned_on() {
+        let line = |entrance: Option<bool>, address: Option<&str>, lang: Lang| {
+            let status = on_windows(Status {
+                role: Some("main".to_string()),
+                outside_address: address.map(str::to_string),
+                entrance,
+                ..Status::default()
+            });
+            let facts = Facts { status, start: Start::Never, registration: Registration::Silent };
+            let report = report(&facts, 8362, lang, None);
+            let check = report.checks.into_iter().find(|check| check.id == "outside_entrance");
+            check.map(|check| (check.state, check.text, check.note.unwrap_or_default()))
+        };
+        let (state, text, note) = line(Some(true), None, Lang::En).unwrap();
+        assert_eq!((state, text.as_str()), (State::Ok, "listening, on this computer only"));
+        assert_eq!(
+            note,
+            "tenawa on Windows cannot turn an outside address on yet. So a chat app outside this computer cannot reach it."
+        );
+        let (_, text, note) = line(Some(true), None, Lang::Ko).unwrap();
+        assert_eq!(text, "열려 있음, 이 컴퓨터에서만");
+        assert_eq!(
+            note,
+            "윈도우의 tenawa 는 아직 바깥 주소를 켤 수 없습니다. 그래서 이 컴퓨터 밖의 채팅 앱은 닿을 수 없습니다."
+        );
+        // An address that a person wrote into the settings by hand: nothing is claimed about what reaches it.
+        let (_, _, note) = line(Some(true), Some("https://h.example"), Lang::En).unwrap();
+        assert_eq!(note, "tenawa on Windows cannot turn an outside address on yet.");
+        let (state, text, note) = line(Some(false), None, Lang::En).unwrap();
+        assert_eq!((state, text.as_str()), (State::Unknown, "closed"));
+        assert!(note.starts_with("It opens when the settings turn it on"), "{note}");
+        assert!(!note.contains("127.0.0.1"), "{note}");
+        // Where nobody was asked there is no line.
+        assert_eq!(line(None, None, Lang::En), None);
     }
 }

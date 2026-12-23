@@ -3,6 +3,9 @@
 //! the page, tokens, MCP calls), the inside channel for the test's own
 //! questions, and a search for secrets in files and output.
 //!
+//! The HTTP and MCP parts also build on Windows, where the inside channel is no Unix socket and the
+//! tests of the service ask it through the command line.
+//!
 //! The client talks to `127.0.0.1` only. When the service advertises an
 //! outside address, the client keeps the address's host in the `Host`
 //! header, the way a tunnel in front of the service would.
@@ -12,8 +15,11 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::io::{BufRead, BufReader, Read, Write};
+#[cfg(unix)]
+use std::io::{BufRead, BufReader};
+use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
+#[cfg(unix)]
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -39,6 +45,7 @@ pub fn outside_settings(more: &str) -> String {
 }
 
 /// Ask the service of the space for one operation of the inside channel.
+#[cfg(unix)]
 pub fn inside(space: &EngineSpace, op: &str, params: Value) -> Value {
     let mut stream = UnixStream::connect(space.data_dir().join("service.sock")).unwrap();
     stream.set_read_timeout(Some(PATIENCE)).unwrap();
@@ -49,6 +56,7 @@ pub fn inside(space: &EngineSpace, op: &str, params: Value) -> Value {
 }
 
 /// Where the remote entrance of the space's service listens.
+#[cfg(unix)]
 pub fn entrance(space: &EngineSpace) -> SocketAddr {
     let started = Instant::now();
     loop {
@@ -62,11 +70,27 @@ pub fn entrance(space: &EngineSpace) -> SocketAddr {
 }
 
 /// One HTTP answer.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Answer {
     pub status: u16,
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
+}
+
+/// An answer in a failure text: its status, its headers, the length of its body and the body as text, all of it
+/// with keys, tokens and tickets hidden. (A body printed as byte numbers would pass every scrub.)
+impl std::fmt::Debug for Answer {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let hide = tenawa_testkit::scrub::Hide::for_a_public_log_of_this_process();
+        write!(
+            formatter,
+            "status {} headers {} body of {} bytes: {}",
+            self.status,
+            hide.text(&format!("{:?}", self.headers)),
+            self.body.len(),
+            hide.text(&self.text())
+        )
+    }
 }
 
 impl Answer {

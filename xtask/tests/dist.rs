@@ -2850,9 +2850,35 @@ fn the_windows_job_runs_the_body_and_the_shapes_of_the_service_and_counts_what_r
     let cli = "crates/tenawa/src/cli/mod.rs";
     let serve = "crates/tenawa/src/cli/serve.rs";
     let mcp = "crates/tenawa/src/cli/mcp.rs";
-    let named: [(&str, &str, &str); 31] = [
+    let named: [(&str, &str, &str); 37] = [
         ("the_service_body_runs_over_a_listener_that_is_handed_in", body, "mod handed_in {"),
-        ("the_local_profile_runs_three_jobs_and_four_ops", body, "mod handed_in {"),
+        (
+            "the_local_profile_runs_four_jobs_and_the_ops_of_the_assembly_and_the_entrance",
+            body,
+            "mod handed_in {",
+        ),
+        (
+            "the_entrance_of_the_local_profile_opens_for_a_key_on_loopback_and_takes_no_request_to_join",
+            body,
+            "mod handed_in {",
+        ),
+        (
+            "the_entrance_of_the_local_profile_stays_closed_when_the_settings_switch_it_off",
+            body,
+            "mod handed_in {",
+        ),
+        (
+            "an_outside_caller_of_the_local_profile_is_held_to_its_level_and_the_table_and_sees_nothing_hidden",
+            body,
+            "mod handed_in {",
+        ),
+        (
+            "the_local_profile_posts_an_alert_to_a_webhook_at_once_and_none_of_a_hidden_session",
+            body,
+            "mod handed_in {",
+        ),
+        ("the_local_profile_sends_a_test_message_to_a_webhook_when_it_is_asked", body, "mod handed_in {"),
+        ("the_local_profile_types_an_alert_into_the_session_that_is_a_target", body, "mod handed_in {"),
         ("a_windows_service_sends_only_the_listed_methods", body, "mod handed_in {"),
         ("every_rm_of_the_local_profile_names_a_record_that_ended_hidden", body, "mod handed_in {"),
         (
@@ -2887,7 +2913,7 @@ fn the_windows_job_runs_the_body_and_the_shapes_of_the_service_and_counts_what_r
         ("the_assembly_holds_the_dispatcher_the_operations_and_the_named_jobs", assembly, "mod tests {"),
         ("the_listed_methods_go_through_to_the_engine", fence, "mod tests {"),
         ("every_other_method_is_refused_in_words_and_nothing_is_sent", fence, "mod tests {"),
-        ("a_subscription_is_over_at_once_and_an_attach_is_refused", fence, "mod tests {"),
+        ("a_subscription_is_the_engines_and_an_attach_is_refused", fence, "mod tests {"),
         // The command line (the tenth plan, S2-b): what Windows refuses, said in both languages.
         ("windows_refuses_exactly_these_commands", cli, "mod windows_refusals {"),
         ("mcp_is_refused_on_windows_only_with_a_channel", cli, "mod windows_refusals {"),
@@ -2930,10 +2956,10 @@ fn the_windows_job_runs_the_body_and_the_shapes_of_the_service_and_counts_what_r
         let module_head = module_head.trim_end().trim_end_matches("#[cfg(test)]").trim_end();
         assert!(!module_head.ends_with("#[cfg(unix)]"), "the module of `{name}` is for Unix only");
     }
-    // The module `handed_in` holds the fourteen tests (a test added to it that is not counted by name is seen).
+    // The module `handed_in` holds the twenty tests (a test added to it that is not counted by name is seen).
     let text = fs::read_to_string(root().join(body)).unwrap();
     let module = &text[text.find("mod handed_in {").unwrap()..];
-    assert_eq!(module.matches("#[tokio::test").count() + module.matches("#[test]").count(), 14);
+    assert_eq!(module.matches("#[tokio::test").count() + module.matches("#[test]").count(), 20);
     // The modules of the command line hold four, two and one tests (the last is the stdio server's), which the job names (a test added to one of them that
     // is not counted by name is seen).
     for (file, module, tests) in
@@ -3061,6 +3087,16 @@ fn every_fact_name_is_in_the_counting_table() {
         "a fact is asked under a name that is not written out"
     );
     said.extend(asked);
+    // Four names are said elsewhere: the port test of the real service, each once, and the counting step takes their
+    // lines from the log of the tests.
+    let serve = fs::read_to_string(root().join("crates/tenawa/tests/windows_serve.rs")).unwrap();
+    for name in
+        ["PORT-WILDCARD", "PORT-WILDCARD-LOOPBACK", "PORT-WILDCARD-PLAIN", "PORT-WILDCARD-PLAIN-LOOPBACK"]
+    {
+        let line = format!("\"WINFACT-{name}={{");
+        assert_eq!(serve.matches(&line).count(), 1, "the port test does not say {name} once");
+        said.push(name);
+    }
     names.sort_unstable();
     said.sort_unstable();
     assert_eq!(said, names, "the names the tests say are not the table");
@@ -3070,6 +3106,7 @@ fn every_fact_name_is_in_the_counting_table() {
         "Get-Content -LiteralPath 'crates/tenawa-engine/tests/windows_facts.rs' -Raw",
         r"'(?s)const FACTS: \[&str; (\d+)\] = \[(.*?)\];'",
         "-cmatch ('^WINFACT-' + [regex]::Escape($name) + '=') }).Count -eq 1",
+        "$factLines += @($log | Where-Object { $_ -cmatch '^WINFACT-PORT-WILDCARD(-PLAIN)?(-LOOPBACK)?=' })",
         "'{0} of {1} fact names seen once' -f $factOnce.Count, $factExpected",
         "if (($factNames.Count -ne $factExpected) -or ($factOnce.Count -ne $factExpected) -or ($factLines.Count -ne $factExpected)) { throw",
     ] {
@@ -3473,8 +3510,8 @@ fn the_windows_job_counts_the_eight_tests_of_the_start_of_the_engine_and_demands
     );
 }
 
-/// The real `tenawa.exe serve`, through the rig, at the ordinary level: the thirty-nine tests of `windows_serve.rs`
-/// (twenty-four of the service, two of the command line at the ordinary level and three building blocks that they stand on) and the
+/// The real `tenawa.exe serve`, through the rig, at the ordinary level: the forty-five tests of `windows_serve.rs`
+/// (twenty-four of the service, five of the outside entrance and the alerts, one fact about a port of loopback, two of the command line at the ordinary level and three building blocks that they stand on) and the
 /// tests of the client and of the pipe that came before them are counted by name, and each of them says its fixed
 /// lines, which the counting step DEMANDS (a test that ran to `ok` without one of them fails the step). The lines that
 /// may say `unknown` are five, and no other test of the file says it. The commands that run the three files are the
@@ -3584,6 +3621,31 @@ fn the_windows_job_runs_the_real_service_and_demands_the_lines_of_its_tests() {
                     "args_with_a_character_of_the_command_prompt_are_refused_for_a_program_and_others_arrive_exact",
                     &["EXE-ARGS="],
                 ),
+                (
+                    "whether_a_second_process_can_listen_on_the_port_of_a_listener_on_loopback",
+                    &[
+                        "WINFACT-PORT-SHARED=",
+                        "WINFACT-PORT-SHARED-EXCLUSIVE=",
+                        "WINFACT-PORT-WILDCARD=",
+                        "WINFACT-PORT-WILDCARD-LOOPBACK=",
+                        "WINFACT-PORT-WILDCARD-PLAIN=",
+                        "WINFACT-PORT-WILDCARD-PLAIN-LOOPBACK=",
+                    ],
+                ),
+                (
+                    "the_entrance_opens_only_for_something_to_serve_on_one_port_of_loopback_that_no_second_process_takes",
+                    &["ENTRANCE-PORT=", "ENTRANCE-WILDCARD="],
+                ),
+                ("the_entrance_stays_closed_with_a_key_when_the_settings_switch_it_off", &["ENTRANCE-OFF="]),
+                (
+                    "an_app_logs_in_is_approved_and_is_held_to_its_level_through_the_entrance",
+                    &["ENTRANCE-LOGIN=", "NO-JOIN="],
+                ),
+                (
+                    "a_hidden_session_is_not_there_for_an_outside_caller_and_no_alert_names_it",
+                    &["OUTSIDE-HIDDEN=", "ALERT-WEBHOOK="],
+                ),
+                ("a_session_that_directs_gets_the_alert_typed_into_it", &["ALERT-TERMINAL="]),
             ],
         ),
         (
@@ -3799,7 +3861,7 @@ fn the_windows_job_runs_the_real_service_and_demands_the_lines_of_its_tests() {
     // the `fn`), so a test of the other kind is seen too.
     let text = fs::read_to_string(root().join("crates/tenawa/tests/windows_serve.rs")).unwrap();
     let in_file = test_functions(&text);
-    assert_eq!(in_file.len(), 39, "{:?}", in_file.iter().map(|(name, _)| name).collect::<Vec<_>>());
+    assert_eq!(in_file.len(), 45, "{:?}", in_file.iter().map(|(name, _)| name).collect::<Vec<_>>());
     for (name, _) in &in_file {
         assert!(demanded.contains(&format!("'{name}' = @(")), "`{name}` has no demanded line");
     }
@@ -3877,13 +3939,13 @@ fn the_windows_job_runs_the_real_service_and_demands_the_lines_of_its_tests() {
     );
     // The job has the time for the serial tests of the real service when each of them runs into the limits of 90 s
     // twice (the service is not ready, then a command does not answer), which is 3.5 minutes apiece. The file has
-    // thirty-nine tests (the stdio MCP test and the doctor test among them wait at most 90 s for each answer, so they
+    // forty-five tests (the stdio MCP test and the doctor test among them wait at most 90 s for each answer, so they
     // too are two limits of 90 s at the worst). The eight tests of the start of the engine
     // (`crates/tenawa-engine/tests/windows_start.rs`) and the seventeen fact tests (`windows_facts.rs` beside it, run
     // one after the other, 150 s for the facts of each) are weighed the same although their longest waits are shorter:
-    // 64 x 3.5 = 224 minutes. A cold build and the steps before the tests take up to 30 more, and the step that runs
-    // the suites of the six crates is budgeted 20 (the whole job took 8 and 7 minutes on 2026-12-22): 274. The floor is
-    // 277 (three minutes of what the sum does not know), and the limit of the job is 287, ten more than the floor, so
+    // 70 x 3.5 = 245 minutes. A cold build and the steps before the tests take up to 30 more, and the step that runs
+    // the suites of the six crates is budgeted 20 (the whole job took 8 and 7 minutes on 2026-12-22): 295. The floor is
+    // 298 (three minutes of what the sum does not know), and the limit of the job is 308, ten more than the floor, so
     // that a run that is red from end to end still ends with a summary instead of being cut off.
     const FACT_TESTS: u32 = 17;
     const SUITE_MINUTES: u32 = 20;
@@ -3898,9 +3960,9 @@ fn the_windows_job_runs_the_real_service_and_demands_the_lines_of_its_tests() {
         .and_then(|seconds| seconds.parse().ok())
         .expect("the limit of the facts of one test");
     assert!(shared + 60 <= 210, "a fact test may take {shared} s and its engine, more than 3.5 minutes");
-    const PLANNED_TESTS: u32 = 39 + 8 + FACT_TESTS;
+    const PLANNED_TESTS: u32 = 45 + 8 + FACT_TESTS;
     let worst_minutes = (PLANNED_TESTS * 7).div_ceil(2) + 30 + SUITE_MINUTES;
-    assert_eq!(worst_minutes, 274, "the arithmetic of the time of the Windows job changed");
+    assert_eq!(worst_minutes, 295, "the arithmetic of the time of the Windows job changed");
     let limit: u32 = windows
         .lines()
         .find_map(|line| line.trim().strip_prefix("timeout-minutes:"))
@@ -4399,8 +4461,8 @@ fn every_wait_of_the_tests_of_the_real_service_says_its_tries_and_its_last_answe
         }
     }
     assert_eq!(
-        waiting, 9,
-        "the waits of the file are the service, the screen (three), the program in front, the overview, the pipe, the answer of the stdio server and the file of a stand-in"
+        waiting, 13,
+        "the waits of the file are the service, the screen (three), the program in front, the overview, the pipe, the answer of the stdio server, the file of a stand-in, the port of a listening process, the port the service listens on, an alert that is posted and a process that claims the port of every address"
     );
     // Every scene of a test is given the word of the line of that test.
     let workflow = fs::read_to_string(root().join(".github/workflows/check.yml")).unwrap();
@@ -4527,7 +4589,7 @@ fn the_tests_of_the_command_line_at_high_and_of_the_changing_tools_ask_what_they
 fn the_summary_of_the_windows_job_copies_the_rig_lines_and_the_retry_line() {
     let (_, windows) = check_jobs();
     for needed in [
-        "if (($line -match '^(RIG|RETRY|INHERITED|JOB|GRANDCHILD|PIPE-AT-MEDIUM|ENGINE-AT-MEDIUM|SHUTDOWN)=') -or ($line -match '^RIG-TOKENS ') -or ($line -match '^(SERVE-STATUS|OVERVIEW-LOOK|CHANGING-TOOLS|SAY-CMD|SAY-POWERSHELL|PRESS-KEYS|STOP-TURN|END-SESSION|KEEP-ALIVE|SAY-HIDDEN|HIDE|CLI-AT-HIGH|SERVICE-PIPE|NAME-TAKEN|SECOND-SERVE|NO-SERVICE|REMOTE|SERVE-SHUTDOWN|ENGINE-START-SELF|ENGINE-AFTER-SERVE|ENGINE-START-NONE|ENGINE-NO-PROGRAM|NO-LISTENER|SERVE-AT-HIGH|STORE-AT-MEDIUM|VALUE-AT-HIGH|SETTINGS-AT-MEDIUM|BATCH-PROMPT|BATCH-FOLDER|BATCH-ENDED|NEW-PROJECT|SCRIPT-ROW|OPEN-TERMINAL|HOME-FOLDER|NEW-BRANCH|EXE-PROMPT|EXE-ARGS|STDIO-MCP|DOCTOR-AT-MEDIUM|SERVE-REFUSAL|MASKS|WEDGE|RESTART-WITH-CLIENT|LARGE-ANSWER|LARGE-ANSWER-WAITS|LARGE-ANSWER-UNREAD-AT-RETURN|SETTLE-SENDS-NOTHING|CARRIES|BUSY|PIPE-LOST|STOP-REQUEST)=') -or ($line -match 'failed: (SETTLE-SENDS-NOTHING|CARRIES|LARGE-ANSWER|LARGE-ANSWER-WAITS|BUSY|PIPE-LOST|STOP-REQUEST)=') -or ($line -match '^(CLIENT-TALKS|CLIENT-REFUSES|NO-VALUE|NO-PIPE|BUSY-FREED|BUSY-STAYS|CASE-NOT-BUILT) ') -or ($line -match '^(ENGINE-STARTED|ENGINE-OUTLIVES-STARTER|ENGINE-SURVIVES-CTRL-BREAK|ALREADY-RUNNING|SECOND-SERVER-START|NO-PROGRAM|START-NAME-TAKEN|ENGINE-ENVIRONMENT)=')) {",
+        "if (($line -match '^(RIG|RETRY|INHERITED|JOB|GRANDCHILD|PIPE-AT-MEDIUM|ENGINE-AT-MEDIUM|SHUTDOWN)=') -or ($line -match '^RIG-TOKENS ') -or ($line -match '^(SERVE-STATUS|OVERVIEW-LOOK|CHANGING-TOOLS|SAY-CMD|SAY-POWERSHELL|PRESS-KEYS|STOP-TURN|END-SESSION|KEEP-ALIVE|SAY-HIDDEN|HIDE|CLI-AT-HIGH|SERVICE-PIPE|NAME-TAKEN|SECOND-SERVE|NO-SERVICE|REMOTE|SERVE-SHUTDOWN|ENGINE-START-SELF|ENGINE-AFTER-SERVE|ENGINE-START-NONE|ENGINE-NO-PROGRAM|NO-LISTENER|SERVE-AT-HIGH|STORE-AT-MEDIUM|VALUE-AT-HIGH|SETTINGS-AT-MEDIUM|BATCH-PROMPT|BATCH-FOLDER|BATCH-ENDED|NEW-PROJECT|SCRIPT-ROW|OPEN-TERMINAL|HOME-FOLDER|NEW-BRANCH|EXE-PROMPT|EXE-ARGS|STDIO-MCP|WINFACT-PORT-SHARED|WINFACT-PORT-SHARED-DETAIL|WINFACT-PORT-SHARED-EXCLUSIVE|WINFACT-PORT-WILDCARD|WINFACT-PORT-WILDCARD-LOOPBACK|WINFACT-PORT-WILDCARD-PLAIN|WINFACT-PORT-WILDCARD-PLAIN-LOOPBACK|ENTRANCE-WILDCARD|ENTRANCE-PORT|ENTRANCE-OFF|ENTRANCE-LOGIN|NO-JOIN|OUTSIDE-HIDDEN|ALERT-WEBHOOK|ALERT-TERMINAL|DOCTOR-AT-MEDIUM|SERVE-REFUSAL|MASKS|WEDGE|RESTART-WITH-CLIENT|LARGE-ANSWER|LARGE-ANSWER-WAITS|LARGE-ANSWER-UNREAD-AT-RETURN|SETTLE-SENDS-NOTHING|CARRIES|BUSY|PIPE-LOST|STOP-REQUEST)=') -or ($line -match 'failed: (SETTLE-SENDS-NOTHING|CARRIES|LARGE-ANSWER|LARGE-ANSWER-WAITS|BUSY|PIPE-LOST|STOP-REQUEST)=') -or ($line -match '^(CLIENT-TALKS|CLIENT-REFUSES|NO-VALUE|NO-PIPE|BUSY-FREED|BUSY-STAYS|CASE-NOT-BUILT) ') -or ($line -match '^(ENGINE-STARTED|ENGINE-OUTLIVES-STARTER|ENGINE-SURVIVES-CTRL-BREAK|ALREADY-RUNNING|SECOND-SERVER-START|NO-PROGRAM|START-NAME-TAKEN|ENGINE-ENVIRONMENT)=')) {",
         "$retryNames = @('a_file_held_open_is_replaced_after_a_retry')",
         "$lineNames = @($rigNames) + @($retryNames) + @($serviceNames) + @($serveNames) + @($startNames)",
         "$infoNames = @('an_administrators_owned_file_with_the_exact_list_is_taken_back')",

@@ -49,11 +49,13 @@ fn main() -> ExitCode {
 #[cfg(windows)]
 mod windows {
     use std::io::Write;
+    use std::os::windows::io::AsRawSocket;
     use std::path::PathBuf;
     use std::process::{Command, ExitCode, Stdio};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, Instant};
     use tenawa_testkit::rig::{self, STAND_IN_EXIT, STAND_IN_LATE};
+    use windows_sys::Win32::Networking::WinSock::{SO_EXCLUSIVEADDRUSE, SOCKET, SOL_SOCKET, setsockopt};
     use windows_sys::Win32::System::Console::{
         AttachConsole, CTRL_BREAK_EVENT, ENABLE_PROCESSED_OUTPUT, ENABLE_VIRTUAL_TERMINAL_PROCESSING,
         FreeConsole, GenerateConsoleCtrlEvent, GetConsoleMode, GetStdHandle, STD_OUTPUT_HANDLE,
@@ -104,6 +106,10 @@ mod windows {
             Some("args") => write_words(args.get(1), args.get(2..).unwrap_or_default()),
             Some("ask") => ask(args.get(1), args.get(2..).unwrap_or_default()),
             Some("osc-status") => osc_status(args.get(1)),
+            Some("agent") => reporting_agent(args.get(1), args.get(2), args.get(3)),
+            Some("hold") => hold(args.get(1), args.get(2)),
+            Some("claim") => claim(args.get(1), args.get(2)),
+            Some("bind") => try_to_bind(args.get(1), args.get(2)),
             Some("spawn") => spawn_and_linger(args.get(1)),
             Some("linger") => args.get(1).map_or(ExitCode::from(2), |stop| linger(stop)),
             Some(script) if script.ends_with(".js") => linger(&format!("{script}.stop")),
@@ -202,11 +208,134 @@ mod windows {
         linger(&stop)
     }
 
+    /// `hold <file> plain|exclusive`: listen on a port of `127.0.0.1` that the system chooses, write the port into
+    /// `file` and wait for `<file>.stop`. `plain` binds as the standard library (and tokio) binds; `exclusive` asks
+    /// for the port for itself alone first (`SO_EXCLUSIVEADDRUSE`).
+    fn hold(file: Option<&String>, how: Option<&String>) -> ExitCode {
+        let (Some(file), Some(how)) = (file, how) else {
+            return ExitCode::from(2);
+        };
+        let address = std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 0));
+        let listener = match how.as_str() {
+            "plain" => std::net::TcpListener::bind(address),
+            "exclusive" => listen_alone(address),
+            _ => return ExitCode::from(2),
+        };
+        let Ok(listener) = listener else {
+            return ExitCode::from(3);
+        };
+        let Ok(bound) = listener.local_addr() else {
+            return ExitCode::from(4);
+        };
+        answer_with(listener, "first");
+        if put_whole(file, &bound.port().to_string()).is_err() {
+            return ExitCode::from(5);
+        }
+        linger(&format!("{file}.stop"))
+    }
+
+    /// Say `word` to whoever connects to `listener`, for as long as this process lives.
+    fn answer_with(listener: std::net::TcpListener, word: &'static str) {
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let _ = writeln!(stream, "{word}");
+            }
+        });
+    }
+
+    /// `claim <file> <port>`: listen on `<port>` of EVERY address beside whoever holds it on `127.0.0.1` (plainly,
+    /// and if that is refused asking to share), write `plain`, `reuse` or `refused` into `file`, say `second` to
+    /// whoever reaches it and wait for `<file>.stop`.
+    fn claim(file: Option<&String>, port: Option<&String>) -> ExitCode {
+        let (Some(file), Some(port)) = (file, port.and_then(|port| port.parse::<u16>().ok())) else {
+            return ExitCode::from(2);
+        };
+        let address = std::net::SocketAddr::from((std::net::Ipv4Addr::UNSPECIFIED, port));
+        let taken = ["plain", "reuse"].into_iter().find_map(|how| {
+            let socket = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).ok()?;
+            if how == "reuse" {
+                socket.set_reuse_address(true).ok()?;
+            }
+            socket.bind(&address.into()).ok()?;
+            socket.listen(16).ok()?;
+            Some((how, std::net::TcpListener::from(socket)))
+        });
+        let how = match taken {
+            Some((how, listener)) => {
+                answer_with(listener, "second");
+                how
+            }
+            None => "refused",
+        };
+        if put_whole(file, how).is_err() {
+            return ExitCode::from(5);
+        }
+        linger(&format!("{file}.stop"))
+    }
+
+    fn listen_alone(address: std::net::SocketAddr) -> std::io::Result<std::net::TcpListener> {
+        let socket = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None)?;
+        let on: i32 = 1;
+        // SAFETY: the socket is open; the value is one `i32` that lives across the call, and its length is given.
+        #[allow(unsafe_code)]
+        let set = unsafe {
+            setsockopt(
+                socket.as_raw_socket() as SOCKET,
+                SOL_SOCKET,
+                SO_EXCLUSIVEADDRUSE,
+                std::ptr::from_ref(&on).cast(),
+                4,
+            )
+        };
+        if set != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        socket.bind(&address.into())?;
+        socket.listen(16)?;
+        Ok(socket.into())
+    }
+
+    /// `bind <port> plain|reuse|wildcard|wildcard-reuse`: whether this process can listen on `<port>` too (on
+    /// `127.0.0.1`, or for the `wildcard` words on every address), asking to share (`SO_REUSEADDR`) or not. Says `BIND=bound` or `BIND=refused <code>`.
+    fn try_to_bind(port: Option<&String>, how: Option<&String>) -> ExitCode {
+        let (Some(port), Some(how)) = (port.and_then(|port| port.parse::<u16>().ok()), how) else {
+            return ExitCode::from(2);
+        };
+        // `wildcard` and `wildcard-reuse` ask for every address of the computer, the others for loopback alone.
+        let host = if how.starts_with("wildcard") {
+            std::net::Ipv4Addr::UNSPECIFIED
+        } else {
+            std::net::Ipv4Addr::LOCALHOST
+        };
+        let address = std::net::SocketAddr::from((host, port));
+        let bound =
+            socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).and_then(|socket| {
+                if how.ends_with("reuse") {
+                    socket.set_reuse_address(true)?;
+                }
+                socket.bind(&address.into())?;
+                socket.listen(16)?;
+                Ok(socket)
+            });
+        match bound {
+            Ok(_) => say("BIND=bound"),
+            Err(error) => say(&format!("BIND=refused {}", error.raw_os_error().unwrap_or_default())),
+        }
+        ExitCode::SUCCESS
+    }
+
     /// `osc-status`: the status signal a coding agent writes, as a program with escape sequences turned on writes it.
     fn osc_status(stop: Option<&String>) -> ExitCode {
         let Some(stop) = stop else {
             return ExitCode::from(2);
         };
+        say_status("working");
+        say("TNWSENT");
+        linger(stop)
+    }
+
+    /// Write the status signal that says `state`, with the escape sequences of the console turned on.
+    fn say_status(state: &str) {
         // SAFETY: no pointers; it gives a handle that is not closed by this program.
         #[allow(unsafe_code)]
         let output = unsafe { GetStdHandle(STD_OUTPUT_HANDLE) };
@@ -221,8 +350,30 @@ mod windows {
             let _ = unsafe { SetConsoleMode(output, wanted) };
         }
         let mut out = std::io::stdout();
-        let _ = write!(out, "\x1b]7501;state=working\x1b\\");
+        let _ = write!(out, "\x1b]7501;state={state}\x1b\\");
         let _ = out.flush();
+    }
+
+    /// `agent <state> <go> <stop>`: an agent that reports nothing until the file `go` is there, then reports
+    /// `state` once, and reads the lines that are typed (the console shows what is typed while somebody reads)
+    /// until its stop file is there.
+    fn reporting_agent(state: Option<&String>, go: Option<&String>, stop: Option<&String>) -> ExitCode {
+        let (Some(state), Some(go), Some(stop)) = (state, go, stop) else {
+            return ExitCode::from(2);
+        };
+        say("TNWREADY");
+        std::thread::spawn(|| {
+            let mut line = String::new();
+            while std::io::stdin().read_line(&mut line).is_ok_and(|read| read > 0) {
+                say("TNWGOT");
+                line.clear();
+            }
+        });
+        let began = Instant::now();
+        while began.elapsed() < LINGER && !std::path::Path::new(go).exists() {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        say_status(state);
         say("TNWSENT");
         linger(stop)
     }

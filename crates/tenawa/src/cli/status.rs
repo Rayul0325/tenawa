@@ -20,6 +20,7 @@ use crate::lang::{Lang, Words, display_width, padded};
 use crate::ops::OP_STATUS;
 use crate::process::{IntegrityReading, LocalZone};
 use crate::remote::address::outside_parts;
+use crate::remote::manage::OP_REMOTE;
 use crate::upkeep::UPGRADE_HINT;
 use clap::{Arg, ArgAction, ArgMatches};
 use serde_json::{Value, json};
@@ -129,6 +130,10 @@ pub struct Status {
     /// setup command that asks): `Some` only there. It decides which sentences say what to do about an
     /// engine that is down ([`super::doctor::engine_down_advice`]); `status --json` does not carry it.
     pub choice_file: Option<String>,
+    /// Whether the outside entrance listens, asked of the running service on Windows only (where no
+    /// outside address can be turned on yet, so the report says where the entrance stands): `None`
+    /// elsewhere, and when no service said.
+    pub entrance: Option<bool>,
 }
 
 async fn gather(app: &App<'_>) -> Status {
@@ -148,6 +153,9 @@ async fn gather(app: &App<'_>) -> Status {
         }
         Err(error) if error.code == ErrorCode::ServerUnreachable => {}
         Err(error) => status.last_error = Some(error.message),
+    }
+    if status.choice_file.is_some() && status.service.is_some() {
+        status.entrance = entrance_of(app.client().request(OP_REMOTE, json!({})).await.ok());
     }
     // Nothing is created for a look: a data folder that is not there yet
     // holds no connections and no targets.
@@ -172,6 +180,13 @@ async fn gather(app: &App<'_>) -> Status {
         }
     }
     status
+}
+
+/// What the answer of the service about its entrance says: whether it listens. `None` when it did not say.
+fn entrance_of(answer: Option<Value>) -> Option<bool> {
+    let answer = answer?;
+    let listening = answer.get("listening")?;
+    Some(listening.is_string())
 }
 
 /// What the engine looks like from here right now: the engine is asked
@@ -343,7 +358,7 @@ impl Status {
                 "version": service["version"], "host": service["host"]}),
             None => json!({"running": false}),
         };
-        json!({
+        let mut object = json!({
             "version": env!("CARGO_PKG_VERSION"),
             "engine": {
                 "state": state,
@@ -370,7 +385,12 @@ impl Status {
                 OutsideRequest::None | OutsideRequest::Unknown => Value::Null,
             },
             "last_error": self.last_error,
-        })
+        });
+        // Only where it was asked (Windows).
+        if let Some(listens) = self.entrance {
+            object["entrance"] = json!({"listening": listens});
+        }
+        object
     }
 
     /// What to do about an engine that is too old, where this runs: `hc update` where there is such a
@@ -480,6 +500,10 @@ impl Status {
                 .collect();
             lines.push((lang.pick("Joined computers", "합류한 컴퓨터"), shown.join(", ")));
         }
+        if let Some(listens) = self.entrance {
+            lines
+                .push((lang.pick("Outside entrance", "바깥 입구"), entrance_text(listens, lang).to_string()));
+        }
         lines.extend([
             (lang.pick("Outside address", "바깥 주소"), self.outside_address_text(lang)),
             (lang.pick("Capture", "붙잡기"), capture),
@@ -578,6 +602,16 @@ fn failure_said(
     format!("{failed}, {before}")
 }
 
+/// Where the entrance stands, as `status` and `doctor` say it on Windows. It listens on this computer
+/// only, always; no address is said.
+pub(crate) fn entrance_text(listens: bool, lang: Lang) -> &'static str {
+    if listens {
+        lang.pick("listening, on this computer only", "열려 있음, 이 컴퓨터에서만")
+    } else {
+        lang.pick("closed", "닫혀 있음")
+    }
+}
+
 /// How a service that is not running is started: now, and for good. The
 /// words `tenawa status` puts in brackets behind "not running", and the
 /// ones `tenawa doctor` gives as the way to fix it.
@@ -585,8 +619,8 @@ fn failure_said(
 /// `on_windows` is where there is no `tenawa setup` (it is refused there) and nothing that starts the
 /// service by itself: the service runs while `tenawa serve` runs in an ordinary window that stays
 /// open, so nothing is said of registering. (`status` and `doctor` know it from
-/// [`Status::choice_file`], which is `Some` only on Windows; `tenawa connect` is refused on Windows, so
-/// it names the other way.) The sentence of the other computers is not changed.
+/// [`Status::choice_file`], which is `Some` only on Windows; `tenawa connect` asks for the system it
+/// runs on.) The sentence of the other computers is not changed.
 pub(crate) fn service_start_hint(lang: Lang, on_windows: bool) -> &'static str {
     if on_windows {
         return lang.pick(
@@ -1154,5 +1188,30 @@ mod tests {
         assert_eq!(json["service"], json!({"running": false}));
         assert_eq!(json["connections"], 0);
         assert!(!root.exists(), "a look must not create tenawa's folders");
+    }
+
+    #[test]
+    fn the_entrance_is_said_only_where_the_service_was_asked() {
+        assert_eq!(entrance_of(None), None);
+        assert_eq!(entrance_of(Some(json!({}))), None);
+        assert_eq!(entrance_of(Some(json!({"listening": null}))), Some(false));
+        assert_eq!(entrance_of(Some(json!({"listening": "127.0.0.1:8362"}))), Some(true));
+        let silent = Status::default();
+        assert!(!silent.as_text(Lang::En, UTC).contains("Outside entrance"));
+        assert!(silent.as_json().get("entrance").is_none(), "a key that no other system had");
+        for (listens, en, ko) in [
+            (true, "listening, on this computer only", "열려 있음, 이 컴퓨터에서만"),
+            (false, "closed", "닫혀 있음"),
+        ] {
+            let asked = Status { entrance: Some(listens), ..Status::default() };
+            let line = |lang: Lang, label: &str| {
+                let text = asked.as_text(lang, UTC);
+                let line = text.lines().find(|line| line.starts_with(label)).map(str::to_string);
+                line.unwrap_or_else(|| panic!("no `{label}` in {text}"))
+            };
+            assert!(line(Lang::En, "Outside entrance:").ends_with(en));
+            assert!(line(Lang::Ko, "바깥 입구:").ends_with(ko));
+            assert_eq!(asked.as_json()["entrance"], json!({"listening": listens}));
+        }
     }
 }

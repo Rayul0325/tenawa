@@ -119,19 +119,18 @@ mod tests {
     use crate::assemble::{tool_infos, tool_set};
 
     /// The list of the server is cut by the operating system this program runs on and by nothing else: the whole
-    /// list where it runs on Unix (this test runs on both, and says which list it expects).
+    /// list where it runs on Unix. Both lists and both their lengths are asked here side by side on every system, so
+    /// that a change of the table of Windows without a change of its number is seen wherever the tests run.
     #[test]
     fn the_server_lists_what_the_operating_system_it_runs_on_allows() {
+        use crate::assemble::tool_infos_for;
         let tools = tool_set().unwrap();
-        let listed = listed_here(&tools);
-        if cfg!(windows) {
-            assert_eq!(listed.len(), 16);
-            assert!(
-                listed.iter().all(|info| tenawa_core::tools::tool(info.name).unwrap().listed_on_windows())
-            );
-        } else {
-            assert_eq!(listed, tool_infos(&tools));
-            assert_eq!(listed.len(), 21);
-        }
+        let whole = tool_infos(&tools);
+        let windows = tool_infos_for(&tools, "windows");
+        assert_eq!(whole.len(), 21);
+        // The 21, without `accounts`, `engine_call` and `file_link`.
+        assert_eq!(windows.len(), 18);
+        assert!(windows.iter().all(|info| tenawa_core::tools::tool(info.name).unwrap().listed_on_windows()));
+        assert_eq!(listed_here(&tools), if cfg!(windows) { windows } else { whole });
     }
 }

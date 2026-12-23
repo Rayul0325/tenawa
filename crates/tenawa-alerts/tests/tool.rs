@@ -869,3 +869,35 @@ async fn a_test_message_to_a_channel_target_is_handed_to_its_name_and_says_how_i
     assert_eq!(desk.bench.channels.handed().len(), 2);
     assert!(desk.bench.ledger().is_empty());
 }
+
+/// Where only the table of Windows passes (`Dispatcher::new_local`), an alert target of kind `channel` cannot
+/// be added: there is no meeting for a bridge to wait at, it is refused in words that say so, and nothing is
+/// kept. A webhook and a session of this computer can be added, sent a test message and removed, by a `full`
+/// caller and not by a `view` one.
+#[tokio::test]
+async fn under_the_windows_table_a_channel_target_is_refused_and_the_other_kinds_are_not() {
+    let bench = Bench::new();
+    let tools = builtin_tools(tenawa_alerts::tools(bench.senders.clone())).unwrap();
+    let dispatcher = Dispatcher::new_local(bench.context.clone(), tools);
+    let call = async |caller: Caller, input: Value| dispatcher.call(&caller, "alert_targets", input).await;
+    let id = bench.agent("director", Some("idle"));
+    let channel = json!({"action": "add", "kind": "channel", "value": "work"});
+    for caller in [cli(), app()] {
+        let error = call(caller, channel.clone()).await.unwrap_err();
+        assert_eq!(error.code, ErrorCode::Unsupported, "{}", error.message);
+        assert!(error.message.contains("Windows") && error.message.contains("meeting"), "{}", error.message);
+    }
+    assert!(bench.store.alert_targets().unwrap().is_empty(), "something was kept");
+    for (kind, value) in [("webhook", ADDRESS), ("terminal", id.as_str())] {
+        let add = json!({"action": "add", "kind": kind, "value": value});
+        let error = call(viewer(), add.clone()).await.unwrap_err();
+        assert_eq!(error.code, ErrorCode::ForbiddenLevel, "{kind}");
+        let added = call(app(), add).await.unwrap();
+        assert_eq!(added["created"], true, "{kind}: {added}");
+        let target = added["target"]["target_id"].as_str().unwrap().to_string();
+        let tried = call(app(), json!({"action": "test", "target_id": target})).await.unwrap();
+        assert_eq!(tried["ok"], true, "{kind}: {tried}");
+        let removed = call(app(), json!({"action": "remove", "target_id": target})).await.unwrap();
+        assert_eq!(removed["removed"], true, "{kind}");
+    }
+}

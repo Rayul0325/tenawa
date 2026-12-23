@@ -30,7 +30,8 @@ use std::sync::Arc;
 use std::time::Duration;
 use tenawa_agents::LiveAgentSet;
 use tenawa_alerts::{
-    Journal, NoBridge, Senders, TerminalSender, Watcher, WatcherOptions, WebhookRequest, WebhookSender,
+    EngineTerminalSender, Journal, NoBridge, Senders, TerminalSender, Watcher, WatcherOptions,
+    WebhookRequest, WebhookSender,
 };
 use tenawa_core::System;
 use tenawa_engine::{Engine, EngineConfig, LocalEngine};
@@ -63,6 +64,11 @@ pub enum Link {
     Main(Hub),
     /// A computer joined to a main one: it dials and keeps the line.
     Member(MemberLink),
+    /// A computer that serves only itself (the service of Windows): there is no
+    /// line. The hub is empty and opens, starts and writes nothing; it is here for
+    /// what asks a hub about the computers it knows. The outside entrance takes no
+    /// request to join on this value ([`crate::remote::attach`]).
+    Alone(Hub),
 }
 
 /// A computer that is joined to a main one: how its messages get there,
@@ -78,8 +84,9 @@ pub struct JoinedTo {
 ///
 /// - `alerts`: on the main computer the alert watcher, which also takes in
 ///   what joined computers say; on a joined computer the same watcher
-///   without its deciding side, handing every look to the line.
-/// - `link`: the line itself.
+///   without its deciding side, handing every look to the line; on a computer
+///   that serves only itself the watcher, with nothing to take in.
+/// - `link`: the line itself (not on a computer that serves only itself).
 pub fn extra_jobs(
     dispatcher: &Dispatcher,
     shutdown: &Shutdown,
@@ -95,6 +102,10 @@ pub fn extra_jobs(
     let mut stop = shutdown.clone();
     let also_raised = async move { stop.raised().await };
     match link {
+        Link::Alone(_) => {
+            let watcher = Watcher::new(context, senders.clone(), journal);
+            vec![Job::new("alerts", watcher.run(WatcherOptions::default(), raised))]
+        }
         Link::Main(hub) => {
             // It must get the context the dispatcher uses: the "since"
             // times live there.
@@ -184,8 +195,7 @@ pub fn tool_set() -> Result<ToolSet, ToolSetError> {
     tool_set_for(&Programs::unix(), None, silent_senders(), FileLinks::new())
 }
 
-/// Senders that send nothing: for a tool set that is only read, and for the service of this
-/// computer only ([`assemble_local`]).
+/// Senders that send nothing: for a tool set that is only read.
 pub fn silent_senders() -> Senders {
     Senders { webhook: Arc::new(NoSender), terminal: Arc::new(NoSender), channel: Arc::new(NoBridge) }
 }
@@ -371,7 +381,7 @@ pub fn assemble(inputs: Inputs, shutdown: &Shutdown) -> Result<Assembly, ToolSet
         Dispatcher::new(context, tool_set_for(&programs, home.as_deref(), senders.clone(), files.clone())?);
     // Calls that arrive over the line run through this one dispatcher.
     match &link {
-        Link::Main(hub) => hub.attach(dispatcher.clone()),
+        Link::Main(hub) | Link::Alone(hub) => hub.attach(dispatcher.clone()),
         Link::Member(member) => member.attach(dispatcher.clone()),
     }
 
@@ -398,7 +408,9 @@ pub fn assemble(inputs: Inputs, shutdown: &Shutdown) -> Result<Assembly, ToolSet
 }
 
 /// What the service of this computer only ([`Profile::Local`]) is built from: [`Inputs`]
-/// without what it does not bring up (the senders, the meeting, the joined line, the hub).
+/// without what it does not bring up (the meeting, the joined line, the hub). Of the senders
+/// only the webhook one is handed in: the terminal sender is made in here, over the engine
+/// with the fence around it, and there is no channel sender.
 pub struct LocalInputs {
     /// This computer's engine: [`assemble_local`] puts the fence around it.
     pub engine: Arc<dyn Engine>,
@@ -407,31 +419,39 @@ pub struct LocalInputs {
     pub agents: LiveAgentSet,
     pub host: String,
     pub home: Option<PathBuf>,
+    /// How a webhook alert leaves: `tenawa_alerts::HttpWebhookSender` outside tests.
+    pub webhook: Arc<dyn WebhookSender>,
     pub clock: Arc<dyn Clock>,
     pub pid: u32,
     pub log: Log,
 }
 
-/// Put together the service that serves only this computer (decisions 0102 and 0116):
-/// the dispatcher of the Windows table, the three jobs of the upkeep, the
-/// four operations `call`, `hide`, `unhide` and `status`, and an empty main computer for the
-/// line (a hub knows no computer and opens, starts and writes nothing: it is memory only).
-/// No alerts are sent, no meeting is kept, no joined line is made, nothing is attached for
-/// the outside entrance, and `leave` is not an operation.
+/// Put together the service that serves only this computer (decisions 0102, 0116 and 0118):
+/// the dispatcher of the Windows table, the three jobs of the upkeep and the alert watcher,
+/// the four operations `call`, `hide`, `unhide` and `status`, and [`Link::Alone`] for the line.
+/// Alerts go to webhooks and to sessions of this computer; no meeting is kept (a `channel`
+/// target reaches nothing), no joined line is made and `leave` is not an operation. The
+/// outside entrance is attached by the caller ([`crate::remote::attach`]).
 pub fn assemble_local(inputs: LocalInputs, shutdown: &Shutdown) -> Result<Assembly, ToolSetError> {
-    let LocalInputs { engine, engine_config, store, agents, host, home, clock, pid, log } = inputs;
+    let LocalInputs { engine, engine_config, store, agents, host, home, webhook, clock, pid, log } = inputs;
     // The one engine handle of this service: the tools, the upkeep and everything else share this,
     // so that nothing else than the methods of the fence can be sent.
     let engine: Arc<dyn Engine> = Arc::new(LocalEngine::new(engine));
     let health = Arc::new(Health::new(clock.clone()));
     // The default of a tool context is "this computer only": any other host is `host_unknown`.
     let context = ToolContext::new(engine.clone(), store.clone(), agents, host.clone(), clock.clone());
-    let link = Link::Main(Hub::new(context.this_computer().clone(), Timing::default()));
+    let link = Link::Alone(Hub::new(context.this_computer().clone(), Timing::default()));
     let files = FileLinks::new();
+    // Behind the fence, like everything else of this service.
+    let senders = Senders {
+        webhook,
+        terminal: Arc::new(EngineTerminalSender::new(engine.clone(), host.clone())),
+        channel: Arc::new(NoBridge),
+    };
     // Programs are found by the rules of the system, in the search path the engine would be
     // started with (which is the service's own).
     let programs = Programs::of(System::THIS, &engine_config.env);
-    let tools = tool_set_for(&programs, home.as_deref(), silent_senders(), files.clone())?;
+    let tools = tool_set_for(&programs, home.as_deref(), senders.clone(), files.clone())?;
     let dispatcher = Dispatcher::new_local(context, tools);
     let upkeep = Upkeep {
         engine,
@@ -446,7 +466,8 @@ pub fn assemble_local(inputs: LocalInputs, shutdown: &Shutdown) -> Result<Assemb
         session_failures: FoundBefore::default(),
         profile: Profile::Local,
     };
-    let jobs = upkeep.jobs(shutdown);
+    let mut jobs = upkeep.jobs(shutdown);
+    jobs.extend(extra_jobs(&dispatcher, shutdown, &senders, &upkeep.log, &health, &link));
     let ops = local_ops(&dispatcher, &health, pid, &link, &upkeep.log);
     Ok(Assembly { dispatcher, ops, jobs, health, upkeep, link, files })
 }
@@ -491,17 +512,17 @@ mod tests {
         let tools = tool_set().unwrap();
         let listed = tool_infos_for(&tools, "windows");
         let names: Vec<&str> = listed.iter().map(|info| info.name).collect();
-        // The names of the whole-tool entries of the table of what Windows can do, in the order of the tool table: no
-        // second list (the two tools whose entry is for one action only, `alert_targets` and `file_link`, are not
-        // listed: alerts and file transfer are not offered there).
+        // The tools that the table of what Windows can do allows whole (by one entry, or by one for every action), in
+        // the order of the tool table: no second list (`file_link`, allowed for one action only, is not listed).
+        let table = tenawa_core::tools::WINDOWS_TOOLS;
         let wanted: Vec<&str> = tenawa_core::TOOLS
             .iter()
-            .map(|spec| spec.name)
-            .filter(|name| {
-                tenawa_core::tools::WINDOWS_TOOLS
-                    .iter()
-                    .any(|(read, action)| read == name && action.is_none())
+            .filter(|spec| {
+                table.contains(&(spec.name, None))
+                    || (!spec.actions.is_empty()
+                        && spec.actions.iter().all(|row| table.contains(&(spec.name, Some(row.action)))))
             })
+            .map(|spec| spec.name)
             .collect();
         assert_eq!(names, wanted);
         assert_eq!(
@@ -514,9 +535,11 @@ mod tests {
                 "history",
                 "find_conversations",
                 "engine_functions",
+                "alert_targets",
                 "say",
                 "press",
                 "stop_turn",
+                "mute",
                 "keep_alive",
                 "start_session",
                 "open_terminal",

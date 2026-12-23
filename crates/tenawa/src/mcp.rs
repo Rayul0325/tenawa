@@ -321,9 +321,11 @@ mod tests {
                 "history",
                 "find_conversations",
                 "engine_functions",
+                "alert_targets",
                 "say",
                 "press",
                 "stop_turn",
+                "mute",
                 "keep_alive",
                 "start_session",
                 "open_terminal",
@@ -352,13 +354,13 @@ mod tests {
                         params["tool"].as_str().unwrap_or_default().to_string(),
                     );
                     seen.lock().unwrap().push((caller, tool));
-                    Err(ToolError::unsupported_on_windows("`mute`"))
+                    Err(ToolError::unsupported_on_windows("`engine_call`"))
                 }
             })
         };
         stand_in_service(&folder.socket(), Ops::new([call]));
         let infos = tool_infos_for(&tool_set().unwrap(), "windows");
-        assert!(infos.iter().all(|info| info.name != "mute"));
+        assert!(infos.iter().all(|info| info.name != "engine_call"));
         let server = StdioServer::new(&infos, Client::at(folder.socket()));
         let (mut agent, pipe) = Agent::pipe();
         let (read, write) = tokio::io::split(pipe);
@@ -371,11 +373,11 @@ mod tests {
             .iter()
             .filter_map(|tool| tool["name"].as_str())
             .collect();
-        assert!(!listed.contains(&"mute") && listed.contains(&"look"), "{listed:?}");
-        let answer = agent.request("tools/call", json!({"name": "mute", "arguments": {}})).await;
+        assert!(!listed.contains(&"engine_call") && listed.contains(&"look"), "{listed:?}");
+        let answer = agent.request("tools/call", json!({"name": "engine_call", "arguments": {}})).await;
         assert_eq!(answer["result"]["isError"], json!(true), "{answer}");
         assert_eq!(answer["result"]["structuredContent"]["error"], json!("unsupported"), "{answer}");
-        assert_eq!(*seen.lock().unwrap(), [("stdio".to_string(), "mute".to_string())]);
+        assert_eq!(*seen.lock().unwrap(), [("stdio".to_string(), "engine_call".to_string())]);
         serving.abort();
     }
 

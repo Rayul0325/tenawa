@@ -37,7 +37,7 @@ use tenawa_testkit::rig::{self, lowered};
 use tenawa_testkit::scrub::hide_panics_from_the_public_log;
 
 /// Every fact these tests ask about: one line of the log each.
-const FACTS: [&str; 24] = [
+const FACTS: [&str; 28] = [
     "METHODS",
     "SEND-CMD",
     "SEND-PS51",
@@ -62,6 +62,11 @@ const FACTS: [&str; 24] = [
     "EXEC-CWD",
     "TERMINAL-ENV",
     "STATUS",
+    // Not asked here and not of the engine: the port test of `tenawa/tests/windows_serve.rs` says these four.
+    "PORT-WILDCARD",
+    "PORT-WILDCARD-LOOPBACK",
+    "PORT-WILDCARD-PLAIN",
+    "PORT-WILDCARD-PLAIN-LOOPBACK",
 ];
 
 /// How long a program has to show what it shows, or to write its file.

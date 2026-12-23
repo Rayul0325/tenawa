@@ -90,7 +90,7 @@ fn operations(
     let status = {
         let (dispatcher, health, link) = (dispatcher.clone(), health.clone(), link.clone());
         Op::new(OP_STATUS, move |_params| {
-            let result = status(&dispatcher, &health, pid, &link, alone);
+            let result = status(&dispatcher, &health, pid, &link);
             async move { Ok(result) }
         })
     };
@@ -148,7 +148,7 @@ pub async fn set_hidden(context: &ToolContext, link: &Link, id: &str, hidden: bo
     };
     let address = local_address(&row.host, &row.id);
     let mut answer = match link {
-        Link::Main(hub) => hub.mark_on(&row.host, address, hidden).await?,
+        Link::Main(hub) | Link::Alone(hub) => hub.mark_on(&row.host, address, hidden).await?,
         Link::Member(member) => member.mark_elsewhere(&row.host, address, hidden).await?,
     };
     // As this computer names that session.
@@ -183,10 +183,10 @@ fn mark_line(done: &Value, caller: &str) -> String {
 /// computers), on a joined one `{role: "member", reached, refused,
 /// main_host, problem}`, and on a computer that serves only itself (the
 /// service of this computer only) `{role: "alone"}`.
-fn status(dispatcher: &Dispatcher, health: &Health, pid: u32, link: &Link, alone: bool) -> Value {
+fn status(dispatcher: &Dispatcher, health: &Health, pid: u32, link: &Link) -> Value {
     let link = match link {
         // A computer that serves only itself is alone, not a main computer without computers.
-        Link::Main(_) if alone => json!({"role": "alone"}),
+        Link::Alone(_) => json!({"role": "alone"}),
         Link::Main(hub) => {
             let computers: Vec<Value> = hub
                 .status()

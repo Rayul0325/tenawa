@@ -23,6 +23,7 @@ tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring
 # Windows only: the rig that runs a child at the Medium integrity level (`src/rig/lowered.rs`). The
 # version tenawa-engine uses; only more of its features are switched on.
 [target.'cfg(windows)'.dependencies]
+socket2 = "0.6.5"
 windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_NetworkManagement_IpHelper", "Win32_Networking_WinSock", "Win32_Security", "Win32_Security_Authorization", "Win32_System_Console", "Win32_System_JobObjects", "Win32_System_Pipes", "Win32_System_Threading"] }
 
 # The guard of the Windows engine space (decision 0100). It is built for every platform, so that its

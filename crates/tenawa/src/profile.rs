@@ -6,14 +6,14 @@
 //! is the service of a computer that serves only itself (decisions 0102 and 0116):
 //!
 //! - it brings up the store, the lock, the signals, the three jobs of the upkeep (`sessions`,
-//!   `retention`, `engine`) and the four operations `call`, `hide`, `unhide` and `status`;
-//! - the dispatcher lets through only the calls of the Windows table of `tenawa-core`: the
-//!   reading tools, and `say`, `press`, `stop_turn`, `keep_alive` and `end_session`;
-//! - it does not bring up real senders (alerts), the meeting and its operations, the line to
-//!   other computers (the hub is empty: it opens, starts and writes nothing), the outside
-//!   entrance and its operations, `leave`;
-//! - the one engine handle sits behind a fence of eleven methods ([`tenawa_engine::LocalEngine`],
-//!   put on by [`crate::assemble::assemble_local`]);
+//!   `retention`, `engine`), the alert watcher, the four operations `call`, `hide`, `unhide` and
+//!   `status`, and the outside entrance with its operations (decision 0118);
+//! - the dispatcher lets through only the calls of the Windows table of `tenawa-core`;
+//! - alerts go to webhooks and to sessions of this computer; it does not bring up the meeting and
+//!   its operations (no `channel` alerts), the line to other computers (the hub is empty: it
+//!   opens, starts and writes nothing, and the entrance takes no request to join), `leave`;
+//! - the one engine handle sits behind a fence ([`tenawa_engine::LocalEngine`], put on by
+//!   [`crate::assemble::assemble_local`]): the listed methods and the change subscription;
 //! - no holder of a captured window is ever judged gone, so no round ends a session on that
 //!   account. The fence lets `terminal.kill` through (for `end_session`), so this is what
 //!   keeps the rounds from ending sessions.

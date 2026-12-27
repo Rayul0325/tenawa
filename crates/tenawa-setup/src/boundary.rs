@@ -38,6 +38,9 @@ use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
+use tenawa_engine::{find_on_path_by, is_windows_absolute};
+
+use crate::place::Os;
 
 /// One run of another program.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -133,26 +136,82 @@ pub trait Boundary {
     /// Called after a start-up file was read and just before it is looked
     /// at again and replaced: the moment in which another program may
     /// change it. Nothing happens here in real use; a test changes the
-    /// file, to see that such a change is not written over.
+    /// file, to see that such a change is not written over. Also called
+    /// just before a file of the engine is given its name on Windows.
     fn before_replace(&self, _file: &Path) {}
+
+    /// Windows: whether another account than this one (SYSTEM, Windows'
+    /// installer service and the Administrators group do not count) may write the file or folder at
+    /// `path`. Read only; `Err` when it cannot be told. The answer of the
+    /// computer itself unless a test gives its own; on a computer that is
+    /// not Windows there is none.
+    fn writable_by_others(&self, path: &Path) -> std::io::Result<bool> {
+        #[cfg(windows)]
+        {
+            tenawa_store::others_can_write(path)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = path;
+            Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "this is asked of a Windows computer only",
+            ))
+        }
+    }
 }
 
 /// The full path of the program `name`, looked for in the folders of
-/// `path_var` (a `PATH` value) and nowhere else. A folder that is not
-/// given by its full path is skipped: what it means depends on the current
-/// folder.
+/// `path_var` (a `PATH` value) and nowhere else, by the rules of the computer
+/// this is built for. A folder that is not given by its full path is skipped:
+/// what it means depends on the current folder.
 pub fn find_program(path_var: &str, name: &str) -> Option<PathBuf> {
+    find_program_on(if cfg!(windows) { Os::Windows } else { Os::Linux }, path_var, name)
+}
+
+/// [`find_program`] by the rules of `os` (macOS and Linux read a `PATH` the
+/// same way).
+///
+/// On Windows the rules are those of the engine's program
+/// ([`tenawa_engine::find_on_path`], decision 0106): entries are split at `;`
+/// outside quotes, only full paths count, an entry in quotes is skipped and
+/// the current folder is never looked at. The file looked for is
+/// `<name>.exe` (a name that ends in `.exe` is taken as it is); no other
+/// ending is tried. On a computer that is not Windows the full paths of that
+/// computer count too, so that the tests can put stand-ins into real folders.
+pub(crate) fn find_program_on(os: Os, path_var: &str, name: &str) -> Option<PathBuf> {
     if name.is_empty() || name.contains('/') {
         return None;
     }
-    // PLACEHOLDER on Windows (decision 0097): `:` is no separator there, so no Windows path ever
-    // matches (it fails closed). Replace it with the platform's own splitting before setup runs there.
-    path_var
-        .split(':')
-        .map(Path::new)
-        .filter(|folder| folder.is_absolute())
-        .map(|folder| folder.join(name))
-        .find(|candidate| is_program(candidate))
+    match os {
+        Os::MacOs | Os::Linux => path_var
+            .split(':')
+            .map(Path::new)
+            .filter(|folder| folder.is_absolute())
+            .map(|folder| folder.join(name))
+            .find(|candidate| is_program(candidate)),
+        Os::Windows => {
+            let file = windows_file_name(name)?;
+            let env = BTreeMap::from([("PATH".to_string(), path_var.to_string())]);
+            find_on_path_by(&env, &file, is_full_windows_entry, is_program)
+        }
+    }
+}
+
+/// The file a program of Windows is in: `<name>.exe`. `None` for a name that
+/// says a place (`\`, `:`): only a bare name is looked for.
+fn windows_file_name(name: &str) -> Option<String> {
+    if name.contains(['\\', ':']) {
+        return None;
+    }
+    let ends_in_exe = name.len() > 4 && name.as_bytes()[name.len() - 4..].eq_ignore_ascii_case(b".exe");
+    Some(if ends_in_exe { name.to_string() } else { format!("{name}.exe") })
+}
+
+/// Whether an entry of a Windows `PATH` names a place by itself (see
+/// [`find_program_on`]).
+pub(crate) fn is_full_windows_entry(entry: &str) -> bool {
+    is_windows_absolute(entry) || (cfg!(not(windows)) && entry.starts_with('/'))
 }
 
 /// Whether `path` is a file that may be run.
@@ -161,9 +220,9 @@ pub fn is_program(path: &Path) -> bool {
     std::fs::metadata(path).is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
 }
 
-/// Whether `path` is a file that may be run. On Windows no file name is
-/// looked at (`PATHEXT` is not decided): a file is taken for a program.
-// PLACEHOLDER, not a check (decision 0097): it accepts any file. Replace it before setup runs there.
+/// Whether `path` is a file that may be run. Windows has no bit for that:
+/// what may be run is told by the name, and a search only ever asks for a
+/// name that ends in `.exe` ([`find_program`]).
 #[cfg(windows)]
 pub fn is_program(path: &Path) -> bool {
     std::fs::metadata(path).is_ok_and(|meta| meta.is_file())
@@ -428,4 +487,24 @@ async fn get(url: &str, max_bytes: usize) -> Result<Vec<u8>, FetchError> {
         body.extend_from_slice(&piece);
     }
     Ok(body)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn name_of(name: &str) -> Option<String> {
+        windows_file_name(name)
+    }
+
+    #[test]
+    fn a_windows_program_is_a_bare_name_that_ends_in_exe() {
+        assert_eq!(name_of("reg").as_deref(), Some("reg.exe"));
+        assert_eq!(name_of("herdr-core.exe").as_deref(), Some("herdr-core.exe"));
+        assert_eq!(name_of("TAR.EXE").as_deref(), Some("TAR.EXE"));
+        assert_eq!(name_of("tailscale.cmd").as_deref(), Some("tailscale.cmd.exe"));
+        for place in [r"bin\reg", "C:reg"] {
+            assert_eq!(name_of(place), None, "{place}");
+        }
+    }
 }

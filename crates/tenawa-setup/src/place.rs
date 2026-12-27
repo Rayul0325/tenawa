@@ -5,7 +5,7 @@
 //! Nothing in this crate looks at the process environment, the real home
 //! folder or the kind of computer by itself.
 
-use crate::boundary::{Boundary, Call, Ran, RunError, find_program};
+use crate::boundary::{Boundary, Call, Ran, RunError, find_program_on};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -90,6 +90,26 @@ pub const CHILD_ENV_KEYS: [&str; 14] = [
     "XDG_CACHE_HOME",
 ];
 
+/// The variables a program of Windows needs besides those above: without
+/// `SystemRoot` it cannot open a socket or find the system's own files, and
+/// the rest say where the person's folders are.
+const CHILD_ENV_KEYS_WINDOWS: [&str; 14] = [
+    "SystemRoot",
+    "SystemDrive",
+    "windir",
+    "TEMP",
+    "TMP",
+    "USERPROFILE",
+    "HOMEDRIVE",
+    "HOMEPATH",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "ProgramData",
+    "ProgramFiles",
+    "USERNAME",
+    "USERDOMAIN",
+];
+
 /// Everything setup works with. See the module documentation.
 pub struct Place<'a> {
     /// The person's home folder. Every file setup writes outside tenawa's
@@ -119,7 +139,25 @@ impl Place<'_> {
     /// The full path of the program `name`, found through the `PATH` of
     /// this place's environment and nowhere else.
     pub fn find(&self, name: &str) -> Option<PathBuf> {
-        find_program(&self.var("PATH").unwrap_or_default(), name)
+        find_program_on(self.platform.os, &self.path_value().unwrap_or_default(), name)
+    }
+
+    /// The `PATH` of this place. On Windows the name of the variable has no
+    /// case (an ordinary computer calls it `Path`): every spelling is asked
+    /// for, in the order the engine's finder goes through two that are both
+    /// there (upper case first), and the first that is set counts.
+    pub(crate) fn path_value(&self) -> Option<String> {
+        if self.platform.os != Os::Windows {
+            return self.var("PATH");
+        }
+        (0..16u8).find_map(|lower| {
+            let spelling: String = ['P', 'A', 'T', 'H']
+                .into_iter()
+                .enumerate()
+                .map(|(at, letter)| if lower & (8 >> at) == 0 { letter } else { letter.to_ascii_lowercase() })
+                .collect();
+            self.var(&spelling)
+        })
     }
 
     /// The environment of a program setup starts.
@@ -127,6 +165,16 @@ impl Place<'_> {
         let mut env: BTreeMap<String, String> =
             CHILD_ENV_KEYS.iter().filter_map(|key| Some(((*key).to_string(), self.var(key)?))).collect();
         env.insert("HOME".to_string(), self.home.display().to_string());
+        if self.platform.os == Os::Windows {
+            if let Some(path) = self.path_value() {
+                env.insert("PATH".to_string(), path);
+            }
+            for key in CHILD_ENV_KEYS_WINDOWS {
+                if let Some(value) = self.var(key).or_else(|| self.var(&key.to_ascii_uppercase())) {
+                    env.insert(key.to_string(), value);
+                }
+            }
+        }
         env
     }
 

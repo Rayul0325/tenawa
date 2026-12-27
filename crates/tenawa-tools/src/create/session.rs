@@ -113,7 +113,7 @@ pub(crate) fn planned(
     programs: &Programs,
 ) -> ToolResult<Planned> {
     let settings = call.settings();
-    // Windows has no `tenawa setup`: only the settings file is named there.
+    // On Windows only the settings file is named.
     let system = programs.system();
     let mode = match (input.flag("bypass"), settings.start_mode) {
         (Some(bypass), _) => StartMode::from_bypass(bypass),

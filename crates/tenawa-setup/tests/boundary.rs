@@ -9,7 +9,7 @@ use rustix::process::{Pid, Signal, kill_process, test_kill_process};
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::net::TcpListener;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
@@ -276,11 +276,88 @@ fn a_redirect_to_an_address_that_would_not_be_fetched_is_not_followed() {
     assert_eq!(elsewhere_hits.load(Ordering::SeqCst), 0, "the other address was asked");
 }
 
-/// The code of a source file that ships: no comment lines, no test module.
+/// The code of a source text that ships: no comment lines, no test module.
+///
+/// A test module is a `#[cfg(test)]` at the start of a line, any further
+/// attribute lines, and `mod <name>`: it is left out alone, up to the end of
+/// its line when it ends there, or to the `}` at the start of a line that ends its body, and what follows it
+/// is looked at. Any other `#[cfg(test)]` item is kept like the rest.
+fn shipped_lines(text: &str) -> Vec<String> {
+    let lines: Vec<&str> = text.lines().filter(|line| !line.trim_start().starts_with("//")).collect();
+    let mut shipped = Vec::new();
+    let mut at = 0;
+    while at < lines.len() {
+        if lines[at].starts_with("#[cfg(test)]") {
+            let mut item = at + 1;
+            while lines.get(item).is_some_and(|line| line.starts_with("#[")) {
+                item += 1;
+            }
+            if let Some(module) = lines.get(item).filter(|line| line.starts_with("mod ")) {
+                at = item + 1;
+                if !module.trim_end().ends_with([';', '}']) {
+                    while at < lines.len() && lines[at] != "}" {
+                        at += 1;
+                    }
+                    at += 1;
+                }
+                continue;
+            }
+        }
+        shipped.push(lines[at].to_string());
+        at += 1;
+    }
+    shipped
+}
+
+/// The code of a source file that ships.
 fn shipped_code(file: &Path) -> Vec<String> {
-    let text = std::fs::read_to_string(file).unwrap();
-    let shipped = text.split("#[cfg(test)]").next().unwrap();
-    shipped.lines().filter(|line| !line.trim_start().starts_with("//")).map(str::to_string).collect()
+    shipped_lines(&std::fs::read_to_string(file).unwrap())
+}
+
+/// Every source file under `folder`, but for those that hold only tests
+/// (`tests.rs`, and what is in a folder `tests`).
+fn source_files(folder: &Path, files: &mut Vec<PathBuf>) {
+    for entry in std::fs::read_dir(folder).unwrap() {
+        let path = entry.unwrap().path();
+        let name = path.file_name().unwrap();
+        if path.is_dir() {
+            if name != "tests" {
+                source_files(&path, files);
+            }
+        } else if name != "tests.rs" && path.extension().is_some_and(|extension| extension == "rs") {
+            files.push(path);
+        }
+    }
+}
+
+#[test]
+fn the_look_leaves_out_the_test_module_and_nothing_that_ships() {
+    let text = "\
+fn before() {}
+#[cfg(test)]
+impl Before {}
+fn after_a_test_item() {}
+#[cfg(test)]
+mod support;
+fn after_a_declared_test_module() {}
+#[cfg(test)]
+#[cfg(unix)]
+mod tests {
+    fn only_a_test() {}
+}
+fn after_a_test_module() {}
+";
+    assert_eq!(
+        shipped_lines(text),
+        [
+            "fn before() {}",
+            "#[cfg(test)]",
+            "impl Before {}",
+            "fn after_a_test_item() {}",
+            "fn after_a_declared_test_module() {}",
+            "fn after_a_test_module() {}",
+        ]
+    );
 }
 
 #[test]
@@ -288,12 +365,17 @@ fn no_program_is_named_by_a_path_written_into_the_code() {
     // Everything that prepares or removes: this crate, and the commands that call it.
     let here = Path::new(env!("CARGO_MANIFEST_DIR"));
     let commands = here.parent().unwrap().join("tenawa").join("src").join("cli");
-    let mut files: Vec<_> =
-        std::fs::read_dir(here.join("src")).unwrap().map(|entry| entry.unwrap().path()).collect();
-    files.extend(
-        ["setup.rs", "uninstall.rs", "address.rs", "capture.rs", "here.rs"].map(|name| commands.join(name)),
-    );
-    assert!(files.len() >= 13, "{files:?}");
+    let mut files = Vec::new();
+    source_files(&here.join("src"), &mut files);
+    for name in ["setup", "uninstall", "address", "capture", "here"] {
+        files.push(commands.join(format!("{name}.rs")));
+        // Its child modules, if it has any.
+        let folder = commands.join(name);
+        if folder.is_dir() {
+            source_files(&folder, &mut files);
+        }
+    }
+    assert!(files.len() >= 21, "{files:?}");
     let mut starts = Vec::new();
     for file in &files {
         for line in shipped_code(file) {

@@ -11,7 +11,11 @@
 //!   holds anything of the engine (its program, its socket, its own
 //!   folders). A folder is looked at by its plain path: `link/`, `link//`
 //!   and `link/.` are the link `link`, and are refused as that. (Only the
-//!   last part counts: a folder below a linked folder is a folder.)
+//!   last part counts: a folder below a linked folder is a folder.) A
+//!   junction of Windows is a link here.
+//! - On Windows nothing is deleted either when one of the folders lies, by
+//!   the way it really takes, inside a folder of the engine: a junction
+//!   above it could lead there.
 //! - **Nothing at all is deleted** either when the setup record cannot be
 //!   read ([`PurgeError::RecordUnreadable`]): it says which folders above
 //!   tenawa's setup created, and it is what a later run needs to finish.
@@ -22,19 +26,23 @@
 //!   finishes, and still knows what setup created.
 //! - A folder above them that is empty afterwards is removed only when
 //!   setup created it (see [`crate::made`]): a `~/.config` or a
-//!   `~/.local/share` that was there before stays.
+//!   `~/.local/share` that was there before stays. Neither does one that is
+//!   a link by now: Windows would remove a junction with something behind it.
 
 use crate::address::{TUNNEL_DIR, TUNNEL_FILES};
 use crate::autostart::SERVICE_LOG;
-use crate::engine::{STAGE_DIR, STAGE_FILES, STAGE_FOLDERS, install_dir};
+use crate::engine::{STAGE_DIR, STAGE_FILES, STAGE_FOLDERS, engine_there, install_dir};
 use crate::made::{self, RECORD_FILE, RECORD_LOCK, Unreadable};
-use crate::place::Place;
+use crate::place::{Os, Place};
 use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
-use tenawa_core::engine::PROGRAM as ENGINE_PROGRAM;
+use tenawa_core::engine::{PROGRAM as ENGINE_PROGRAM, windows_install_dir};
 use tenawa_core::names::Dirs;
 use tenawa_store::{Others, OwnFolder, Purged, Store, StoreError};
+
+/// What a link is called: on Windows it may be a junction, which is not told apart from a symbolic link.
+const LINK: &str = if cfg!(windows) { "a link to another folder" } else { "a symbolic link" };
 
 /// The engine's folder name under the config, state, data and cache roots.
 const ENGINE_DIR: &str = "herdr-core";
@@ -52,10 +60,16 @@ pub enum PurgeError {
     #[error("{} is `/`, so it is not deleted. Nothing was deleted.", .0.display())]
     IsRoot(PathBuf),
     #[error(
-        "{} is a symbolic link: what it leads to is not tenawa's to delete. Nothing was deleted.",
+        "{} is {LINK}: what it leads to is not tenawa's to delete. Nothing was deleted.",
         .0.display()
     )]
     IsLink(PathBuf),
+    /// Windows: the folder lies, by the way it really takes, inside a folder of the engine.
+    #[error(
+        "{} lies inside the engine's folder ({}), where tenawa deletes nothing. Nothing was deleted.",
+        .folder.display(), .engines.display()
+    )]
+    InsideEngine { folder: PathBuf, engines: PathBuf },
     #[error(
         "{} is named with `..`: tenawa does not delete a folder named that way. Nothing was deleted.",
         .0.display()
@@ -94,6 +108,27 @@ fn plain(folder: &Path) -> Result<PathBuf, PurgeError> {
     Ok(if plain.as_os_str().is_empty() { PathBuf::from(".") } else { plain })
 }
 
+/// The folders of the engine of a computer of Windows: the one its installer
+/// puts the program into, and the ones it keeps its files in. tenawa deletes
+/// neither a folder that holds one of them nor a folder that lies in one.
+/// None on the other systems, where the engine's folders are among
+/// [`engine_paths`].
+fn windows_engine_folders(place: &Place<'_>) -> Vec<PathBuf> {
+    if place.platform.os != Os::Windows {
+        return Vec::new();
+    }
+    let mut folders = Vec::new();
+    if let Some(local) = place.var("LOCALAPPDATA") {
+        let local = PathBuf::from(local);
+        folders.push(windows_install_dir(&local));
+        folders.push(local.join(ENGINE_DIR));
+    }
+    if let Some(roaming) = place.var("APPDATA") {
+        folders.push(PathBuf::from(roaming).join(ENGINE_DIR));
+    }
+    folders
+}
+
 /// Where the engine has its program and keeps its files, as far as the
 /// environment tells: nothing here is ever deleted.
 pub fn engine_paths(place: &Place<'_>) -> Vec<PathBuf> {
@@ -112,6 +147,11 @@ pub fn engine_paths(place: &Place<'_>) -> Vec<PathBuf> {
         root("XDG_CACHE_HOME", &[".cache"]).join(ENGINE_DIR),
     ];
     paths.extend(place.find(ENGINE_PROGRAM));
+    if place.platform.os == Os::Windows {
+        // (The program of `PATH` or of the installer's folder: the search of the service.)
+        paths.extend(engine_there(place));
+        paths.extend(windows_engine_folders(place));
+    }
     paths.extend(tenawa_engine::socket_path_from(|key| place.var(key)));
     // Also where a link really leads.
     let real: Vec<PathBuf> = paths.iter().filter_map(|path| fs::canonicalize(path).ok()).collect();
@@ -125,6 +165,7 @@ pub fn engine_paths(place: &Place<'_>) -> Vec<PathBuf> {
 pub fn purge(place: &Place<'_>, others: &Others<'_>) -> Result<Purged, PurgeError> {
     let home = fs::canonicalize(&place.home).unwrap_or_else(|_| place.home.clone());
     let engine = engine_paths(place);
+    let engine_folders = windows_engine_folders(place);
     // Everything is checked before anything is deleted, each folder by its
     // plain path. (A folder that is not there has nothing to delete.)
     let dirs = Dirs { data: plain(&place.dirs.data)?, config: plain(&place.dirs.config)? };
@@ -149,6 +190,12 @@ pub fn purge(place: &Place<'_>, others: &Others<'_>) -> Result<Purged, PurgeErro
         }
         if let Some(held) = engine.iter().find(|path| path.starts_with(&real) || path.starts_with(folder)) {
             return Err(PurgeError::HoldsEngine { folder: named.clone(), engine: held.clone() });
+        }
+        // (Compared by where each really is; the engine's folder is told as the variables name it.)
+        let holds_it =
+            |engines: &&PathBuf| fs::canonicalize(engines).is_ok_and(|engines| real.starts_with(engines));
+        if let Some(engines) = engine_folders.iter().find(holds_it) {
+            return Err(PurgeError::InsideEngine { folder: named.clone(), engines: engines.clone() });
         }
     }
 
@@ -182,7 +229,8 @@ pub fn purge(place: &Place<'_>, others: &Others<'_>) -> Result<Purged, PurgeErro
         while let Some(parent) =
             above.filter(|parent| *parent != place.home && made_by_setup.iter().any(|made| made == parent))
         {
-            if fs::remove_dir(parent).is_err() {
+            let is_link = fs::symlink_metadata(parent).is_ok_and(|meta| meta.file_type().is_symlink());
+            if is_link || fs::remove_dir(parent).is_err() {
                 break;
             }
             purged.removed.push(parent.to_path_buf());

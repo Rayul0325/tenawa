@@ -53,7 +53,6 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock};
 use std::time::Duration;
 use tenawa_alerts::{Outlet, SessionFacts, Standing, TerminalSender};
 use tenawa_core::{ErrorCode, ToolError, ToolResult};
-use tenawa_session::SessionState;
 use tenawa_store::Secret;
 use tenawa_tools::{Dispatcher, ThisComputer};
 use tokio::sync::{Notify, Semaphore};
@@ -123,18 +122,6 @@ impl std::fmt::Debug for MemberLink {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.debug_struct("MemberLink").field("host", &self.inner.this.host()).finish_non_exhaustive()
     }
-}
-
-/// Whether the session was busy: working, or waiting for an answer that the
-/// agent itself reported. A wait that only the screen told is not busy: the
-/// agent reported nothing, so its going silent again is no exit.
-fn was_busy(facts: &SessionFacts) -> bool {
-    facts.standing == Standing::Watched
-        && match facts.state {
-            SessionState::Working => true,
-            SessionState::Blocked => !facts.told_by_screen,
-            _ => false,
-        }
 }
 
 impl MemberLink {
@@ -651,7 +638,7 @@ impl Outlet for MemberLink {
                     }
                     // Bounded: beyond this many, an exit nobody could be
                     // told about is not remembered.
-                    if was_busy(&was) && silent && reporter.was.len() < MAX_REMEMBERED {
+                    if was.was_busy() && silent && reporter.was.len() < MAX_REMEMBERED {
                         reporter.was.insert(id, was);
                     }
                 }

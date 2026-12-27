@@ -23,7 +23,7 @@ const crypto = require("node:crypto");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
-const { PLATFORMS, PROGRAM_PATH } = require("./tenawa/lib/platforms.js");
+const { PLATFORMS, programPath } = require("./tenawa/lib/platforms.js");
 
 const USAGE = "usage: node dist/npm/assemble.js --version <version> --archives <folder> --out <folder>";
 const TEMPLATE = path.join(__dirname, "tenawa");
@@ -118,15 +118,17 @@ function assemble(words) {
       fs.mkdirSync(unpacked);
       execFileSync("tar", ["-xzf", path.join(archives, `tenawa-${row.target}.tar.gz`), "-C", unpacked]);
       const from = path.join(unpacked, `tenawa-${row.target}`);
-      if (!fs.existsSync(path.join(from, "tenawa"))) {
+      // The archive holds the program under the name it has in its package.
+      const inside = path.basename(programPath(row));
+      if (!fs.existsSync(path.join(from, inside))) {
         throw new Refusal(`tenawa-${row.target}.tar.gz does not hold the program where it should.`);
       }
       notices = notices || from;
 
       const folder = path.join(out, row.package);
-      const program = path.join(folder, PROGRAM_PATH);
+      const program = path.join(folder, programPath(row));
       fs.mkdirSync(path.dirname(program), { recursive: true });
-      fs.copyFileSync(path.join(from, "tenawa"), program);
+      fs.copyFileSync(path.join(from, inside), program);
       fs.chmodSync(program, 0o755);
       for (const notice of NOTICES) {
         fs.copyFileSync(path.join(from, notice), path.join(folder, notice));

@@ -20,6 +20,9 @@ jobs:
   build:
     runs-on: windows-latest
     timeout-minutes: 30
+    env:
+      # The program carries the Visual C++ runtime inside itself.
+      CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: "-C target-feature=+crt-static"
     steps:
       - uses: actions/checkout@v4
       - name: Rust toolchain (pinned in rust-toolchain.toml)
@@ -27,6 +30,20 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Build
         run: cargo build --release --locked -p tenawa
+      - name: The built program imports no Visual C++ runtime
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $dumpbin = & $vswhere -latest -products * -find 'VC\Tools\MSVC\**\bin\Hostx64\x64\dumpbin.exe' | Select-Object -First 1
+          if (-not $dumpbin) { Write-Output "::error::dumpbin was not found"; exit 1 }
+          $said = & $dumpbin /nologo /dependents "target\release\tenawa.exe"
+          if ($LASTEXITCODE -ne 0) { Write-Output "::error::dumpbin ended with $LASTEXITCODE"; exit 1 }
+          $names = @($said | ForEach-Object { $_.Trim() } | Where-Object { $_ -match '^\S+\.dll$' })
+          $names | ForEach-Object { Write-Output "imports: $_" }
+          # A list that was not read must not pass as a list without the runtime.
+          if ($names -notcontains 'KERNEL32.dll') { Write-Output "::error::the import list was not read"; exit 1 }
+          $runtime = @($names | Where-Object { $_ -match '^(VCRUNTIME|MSVCP)' })
+          if ($runtime.Count -gt 0) { Write-Output "::error::the program imports $($runtime -join ', ')"; exit 1 }
       - name: The built program reports the workspace version
         shell: pwsh
         run: |

@@ -52,6 +52,8 @@ thread_local! {
         static MADE: AtomicU64 = AtomicU64::new(0);
         let made = MADE.fetch_add(1, Ordering::Relaxed);
         let folder = PathBuf::from("/tmp").join(format!("tenawa-service-{}-{made}", std::process::id()));
+        // An earlier run with this process number may have left the folder, its socket in it.
+        let _ = std::fs::remove_dir_all(&folder);
         serve_at(&folder.join(SERVICE_SOCKET));
         ServiceStandIn { folder }
     };

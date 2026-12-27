@@ -34,6 +34,41 @@ async fn joined() -> World {
     world
 }
 
+// ---- the line of the tests -------------------------------------------------------
+
+/// A jump of the stopped clock ends the hub's hold and the line's limit in one step. The line of these tests
+/// takes the answer then; one that picks one of the two at random gives a message up somewhere in forty jumps.
+#[tokio::test(start_paused = true)]
+async fn the_line_of_the_tests_is_not_lost_when_the_clock_jumps() {
+    let world = joined().await;
+    for _ in 0..40 {
+        tokio::time::advance(Duration::from_secs(30)).await;
+        breathe().await;
+    }
+    assert_eq!(world.member(MEMBER).line.gave_up.load(std::sync::atomic::Ordering::SeqCst), 0);
+}
+
+/// The other order. The real client looks at its limit before the answer, so there an answer that is due
+/// together with the limit is a lost one (that takes an answer 10 s later than the hub's hold). An order that
+/// was handed out in it never ran, and does not run later. The main computer cannot tell that from a call that is
+/// still running: the caller waits out the tool's own time limit and gets `timeout`.
+#[tokio::test(start_paused = true)]
+async fn a_call_handed_out_in_an_answer_that_the_line_gave_up_is_a_timeout_and_the_line_comes_back() {
+    let world = joined().await;
+    let member = world.member(MEMBER);
+    let there = member.agent("web", Some("idle"));
+    // The question that waits now brings what is asked before the call; the one after it brings the call.
+    *member.line.lose_next.lock().unwrap() = Some("wait".to_string());
+    let say = json!({"id": "mb/t1", "text": "go on"});
+    let error = world.main.call(&cli(), "say", say.clone()).await.unwrap_err();
+    assert_eq!(error.code, ErrorCode::Timeout, "{}", error.message);
+    assert!(error.message.contains("may still have run"), "{}", error.message);
+    assert!(member.typed(&there).is_empty(), "the order was in the answer that was lost");
+    // The line is back by itself, and the next call runs, once.
+    world.main.call(&cli(), "say", say).await.unwrap();
+    assert_eq!(member.typed(&there), ["go on"]);
+}
+
 // ---- one list, and calls to the right computer ---------------------------------
 
 #[tokio::test(start_paused = true)]

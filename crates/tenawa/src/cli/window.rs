@@ -473,6 +473,8 @@ async fn end_unless_kept<E: Engine + ?Sized>(engine: &E, address: &str) {
 
 #[cfg(test)]
 mod tests {
+    // (Only the Unix tests run a command line.)
+    #[cfg(unix)]
     use super::super::testing::{process, run_line};
     use super::*;
     use serde_json::json;
@@ -588,6 +590,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn run_refuses_a_name_the_launcher_would_misread_before_it_asks_the_engine() {
         // The scratch home has no engine socket: were the engine asked first,
         // the answer would be that it is not running.
@@ -645,6 +648,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn with_the_engine_down_both_commands_say_so_and_leave() {
         // The scratch home has no engine socket: nothing can answer, and
         // nothing may be started.

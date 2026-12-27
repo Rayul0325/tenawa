@@ -7,6 +7,10 @@ use tenawa::Process;
 use tenawa::process::{IntegrityReading, LocalZone};
 
 fn main() -> ExitCode {
+    // Before anything is started: a service this process starts must not hold the pipes of the one
+    // who called (decision 0119).
+    #[cfg(windows)]
+    tenawa_win::keep_the_standard_handles_from_children();
     // The one place that reads the process: everything below gets these
     // values handed down.
     let text = |value: std::ffi::OsString| value.to_string_lossy().into_owned();
@@ -21,6 +25,7 @@ fn main() -> ExitCode {
         runtime_dir: tenawa_engine::assumed_runtime_dir(Path::new("/")),
         program: std::env::current_exe().ok(),
         uid: user_id(),
+        computer: None,
         integrity: process_integrity(),
         display_language: display_language(),
         stdin_terminal: std::io::stdin().is_terminal(),

@@ -46,7 +46,7 @@
 //! words in it are in the language of the settings, and a time in a
 //! sentence is in UTC (RFC 3339), as every time in JSON is.
 
-use super::here::Here;
+use super::here::{Here, command_off_path_words};
 use super::local_time::local_time;
 use super::setup::how_to;
 use super::status::{self, EngineState, OutsideRequest, Status, collect, service_start_hint};
@@ -60,6 +60,7 @@ use std::path::Path;
 use tenawa_core::ErrorCode;
 use tenawa_engine::EngineStart;
 use tenawa_setup::autostart::registered_service_program;
+use tenawa_setup::{CommandFolder, command_folder, npm_folder_off_path};
 use tenawa_store::chrono::{DateTime, SecondsFormat, Utc};
 use tenawa_store::{Connection, ConnectionKind, HistoryEntry, HistoryQuery, Settings, Store};
 use tenawa_tools::HiddenSessions;
@@ -85,7 +86,12 @@ pub fn command() -> CommandSpec {
 }
 
 fn run(app: &App<'_>, matches: &ArgMatches, out: &mut Out<'_>) -> u8 {
-    let facts = Facts { status: collect(app), start: last_start(app), registration: registration_of(app) };
+    let facts = Facts {
+        status: collect(app),
+        start: last_start(app),
+        registration: registration_of(app),
+        command_off_path: command_off_path_of(app),
+    };
     let port = app
         .settings
         .as_ref()
@@ -136,6 +142,18 @@ pub struct Facts {
     pub status: Status,
     pub start: Start,
     pub registration: Registration,
+    /// Windows, installed with npm: the folder of the command, when a new window will not find `tenawa`.
+    pub command_off_path: Option<CommandFolder>,
+}
+
+/// Windows: the folder npm put the command in, when a new window will not find it
+/// (`tenawa_setup::npm_folder_off_path`, which reads and changes nothing).
+fn command_off_path_of(app: &App<'_>) -> Option<CommandFolder> {
+    let here = Here::of(app).ok()?;
+    let variable = |name: &str| app.process.var_of_any_case(name);
+    here.with(app, |place| {
+        npm_folder_off_path(place, &variable).map(|folder| command_folder(place, &variable, &folder))
+    })
 }
 
 /// Read the registration of the service (never written): the program its file names, when the
@@ -429,6 +447,10 @@ pub fn report(facts: &Facts, remote_port: u16, lang: Lang, zone: Option<LocalZon
     if let Registration::PointsNowhere(program) = &facts.registration {
         checks.push(registration_check(program, lang));
     }
+    if let Some(folder) = &facts.command_off_path {
+        let (what, how) = command_off_path_words(lang, folder);
+        checks.push(Check::unknown("command", lang.pick("Command", "명령 찾기"), what).noted(how));
+    }
     if let Some(listens) = status.entrance {
         checks.push(entrance_check(status, listens, lang));
     }
@@ -500,8 +522,8 @@ pub(crate) fn engine_denied_fix(at_medium: bool, lang: Lang) -> &'static str {
     }
 }
 
-/// How to fix an engine that does not answer, on the computer this runs on: where the person chooses by
-/// a line in the settings file ([`Status::choice_file`]: Windows, which has no setup command for it) the
+/// How to fix an engine that does not answer, on the computer this runs on: on Windows, where a line in
+/// the settings file chooses as well as `setup` does ([`Status::choice_file`]), the
 /// sentences of [`engine_down_fix_by_a_line`], elsewhere those of [`engine_down_fix`].
 pub(super) fn engine_down_advice(status: &Status, lang: Lang) -> String {
     match &status.choice_file {
@@ -510,25 +532,26 @@ pub(super) fn engine_down_advice(status: &Status, lang: Lang) -> String {
     }
 }
 
-/// [`engine_down_fix`] where the choice is a line in the settings file `file`: the engine program is
-/// found in the folders of the `PATH` that `tenawa serve` was started with (not by a login shell), and
-/// `tenawa setup` is not there to choose with. Only what the code knows is said: who starts the
+/// [`engine_down_fix`] on Windows, where the settings file `file` is named: the engine program is
+/// found in the folders of the `PATH` that `tenawa serve` was started with (not by a login shell), and when
+/// none holds it in the folder of its own installer (decision 0121).
+/// Only what the code knows is said: who starts the
 /// engine, whether the service runs, where the program is looked for, and that the service's own
 /// words about a start that failed are in `Last error` of `tenawa status`.
 fn engine_down_fix_by_a_line(status: &Status, file: &str, lang: Lang) -> String {
     match (status.engine_start, status.service.is_some()) {
         (Some(EngineStart::Own), true) => lang.pick(
-            "`engine_start` is `self`: the service starts the engine, and tries again after a wait that doubles from 5 seconds up to 5 minutes. It looks for `herdr-core.exe` in the folders of the PATH that `tenawa serve` was started with (only folders written with their full path; the current folder is not looked in). If it stays down, `Last error` of `tenawa status` may say why, for example that the program was not found.",
-            "`engine_start` 가 `self` 라서 서비스가 엔진을 켭니다. 켜지 못하면 5 초부터 두 배씩, 최대 5 분까지 기다렸다가 다시 켭니다. `herdr-core.exe` 는 `tenawa serve` 를 켤 때의 PATH 에 있는 폴더에서 찾습니다(전체 경로로 적힌 폴더만 보고, 현재 폴더는 보지 않습니다). 계속 꺼져 있으면 `tenawa status` 의 `마지막 오류` 가 이유를 말해 줄 수 있습니다. 예를 들면 프로그램을 찾지 못했다는 말입니다.",
+            "`engine_start` is `self`: the service starts the engine, and tries again after a wait that doubles from 5 seconds up to 5 minutes. It looks for `herdr-core.exe` in the folders of the PATH that `tenawa serve` was started with (only folders written with their full path; the current folder is not looked in) and, when none holds it, in `%LOCALAPPDATA%\\Programs\\herdr-core`. If it stays down, `Last error` of `tenawa status` may say why, for example that the program was not found.",
+            "`engine_start` 가 `self` 라서 서비스가 엔진을 켭니다. 켜지 못하면 5 초부터 두 배씩, 최대 5 분까지 기다렸다가 다시 켭니다. `herdr-core.exe` 는 `tenawa serve` 를 켤 때의 PATH 에 있는 폴더에서 찾고(전체 경로로 적힌 폴더만 보고, 현재 폴더는 보지 않습니다), 거기 없으면 `%LOCALAPPDATA%\\Programs\\herdr-core` 에서 찾습니다. 계속 꺼져 있으면 `tenawa status` 의 `마지막 오류` 가 이유를 말해 줄 수 있습니다. 예를 들면 프로그램을 찾지 못했다는 말입니다.",
         )
         .to_string(),
         (Some(EngineStart::Own), false) => engine_down_fix(status, lang).to_string(),
         (Some(EngineStart::External) | None, _) => match lang {
             Lang::En => format!(
-                "tenawa does not start the engine here (`engine_start` is `external` or not chosen): start it yourself from an ordinary window (not \"Run as administrator\"), or set `engine_start` to `\"self\"` in the settings file `{file}` (add the line `engine_start = \"self\"` if there is none; the line stands at the top of the file, before any `[section]`) so that the service (`tenawa serve`) starts it. `tenawa setup --engine-start self` is not available on Windows."
+                "tenawa does not start the engine here (`engine_start` is `external` or not chosen): start it yourself from an ordinary window (not \"Run as administrator\"), or set `engine_start` to `\"self\"` in the settings file `{file}` (add the line `engine_start = \"self\"` if there is none; the line stands at the top of the file, before any `[section]`) so that the service (`tenawa serve`) starts it. `tenawa setup --engine-start self` sets it too."
             ),
             Lang::Ko => format!(
-                "여기서는 tenawa 가 엔진을 켜지 않습니다(`engine_start` 가 `external` 이거나 정하지 않음). 직접 보통 창(「관리자 권한으로 실행」이 아닌 창)에서 켜거나, 설정 파일 `{file}` 에서 `engine_start` 를 `\"self\"` 로 정하세요(그 줄이 없으면 `engine_start = \"self\"` 한 줄을 더하세요. 그 줄은 파일의 맨 위, `[section]` 같은 구역 줄보다 앞에 둡니다). 그러면 서비스(`tenawa serve`)가 켭니다. `tenawa setup --engine-start self` 는 윈도우에서 쓸 수 없습니다."
+                "여기서는 tenawa 가 엔진을 켜지 않습니다(`engine_start` 가 `external` 이거나 정하지 않음). 직접 보통 창(「관리자 권한으로 실행」이 아닌 창)에서 켜거나, 설정 파일 `{file}` 에서 `engine_start` 를 `\"self\"` 로 정하세요(그 줄이 없으면 `engine_start = \"self\"` 한 줄을 더하세요. 그 줄은 파일의 맨 위, `[section]` 같은 구역 줄보다 앞에 둡니다). 그러면 서비스(`tenawa serve`)가 켭니다. `tenawa setup --engine-start self` 로 정해도 됩니다."
             ),
         },
     }
@@ -587,8 +610,8 @@ fn service_check(status: &Status, lang: Lang) -> Check {
     }
 }
 
-/// The entrance line, on Windows only ([`Status::entrance`]): where it stands, and that tenawa cannot
-/// turn an outside address on there yet.
+/// The entrance line, on Windows only ([`Status::entrance`]): where it stands, and, with no
+/// outside address, that a chat app outside the computer cannot reach it.
 fn entrance_check(status: &Status, listens: bool, lang: Lang) -> Check {
     let label = lang.pick("Outside entrance", "바깥 입구");
     let text = status::entrance_text(listens, lang);
@@ -600,17 +623,12 @@ fn entrance_check(status: &Status, listens: bool, lang: Lang) -> Check {
             "설정에서 켜거나(`[remote]` 아래의 `enabled = true`), 열쇠나 승인한 로그인이 있으면 열립니다. `enabled = false` 면 닫혀 있습니다.",
         ))
     };
-    let cannot = lang.pick(
-        "tenawa on Windows cannot turn an outside address on yet.",
-        "윈도우의 tenawa 는 아직 바깥 주소를 켤 수 없습니다.",
-    );
-    let check = check.also_noted(cannot);
     if status.outside_address.is_some() {
         return check;
     }
     check.also_noted(lang.pick(
-        "So a chat app outside this computer cannot reach it.",
-        "그래서 이 컴퓨터 밖의 채팅 앱은 닿을 수 없습니다.",
+        "With no outside address, a chat app outside this computer cannot reach it.",
+        "바깥 주소가 없으면 이 컴퓨터 밖의 채팅 앱은 닿을 수 없습니다.",
     ))
 }
 
@@ -652,7 +670,7 @@ fn address_state(status: &Status, lang: Lang) -> Check {
     // a fragment may carry a secret, and the entrance does not use it.
     let Some((authority, _)) = outside_parts(address) else {
         return Check::unknown("outside_address", label, status::not_usable_address(lang))
-            .noted(not_usable_note_here(status, lang));
+            .noted(not_usable_note(lang));
     };
     match port_of(&authority) {
         Some(443) => {
@@ -679,19 +697,6 @@ pub(super) fn not_usable_note(lang: Lang) -> &'static str {
         "It has to be a plain `https://host[:port][/path]` address; `tenawa address set https://<its address>` writes one.",
         "`https://호스트[:포트][/경로]` 꼴의 평범한 주소여야 합니다. `tenawa address set https://<그 주소>` 로 적습니다.",
     )
-}
-
-/// [`not_usable_note`] for the computer this runs on: where there is no `tenawa address` (Windows, known from
-/// [`Status::choice_file`]) no command is offered, because there is none.
-fn not_usable_note_here(status: &Status, lang: Lang) -> &'static str {
-    if status.choice_file.is_some() {
-        lang.pick(
-            "It has to be a plain `https://host[:port][/path]` address; tenawa on Windows has no command that writes one yet.",
-            "`https://호스트[:포트][/경로]` 꼴의 평범한 주소여야 합니다. 윈도우의 tenawa 에는 아직 그것을 적는 명령이 없습니다.",
-        )
-    } else {
-        not_usable_note(lang)
-    }
 }
 
 /// What to know about an outside address that is not on port 443.
@@ -877,7 +882,7 @@ fn start_mode_check(status: &Status, lang: Lang) -> Check {
     let label = lang.pick("Start mode", "시작 모드");
     match &status.start_mode {
         Some(mode) => Check::ok("start_mode", label, mode.clone()),
-        // Where there is no `tenawa setup` (Windows, known from `choice_file`) the settings file is named.
+        // On Windows (known from `choice_file`) the settings file is named.
         None => {
             let note = match (&status.choice_file, lang) {
                 (Some(file), Lang::En) => format!(
@@ -927,13 +932,8 @@ fn next_step(facts: &Facts, to_fix: usize, remote_port: u16, lang: Lang) -> Stri
                 "the outside address in the settings is not one tenawa can use.",
                 "설정에 적힌 바깥 주소는 tenawa 가 쓸 수 없는 주소입니다."
             ),
-            not_usable_note_here(status, lang)
+            not_usable_note(lang)
         );
-    }
-    // Windows (known from `choice_file`): tenawa cannot turn an outside address on there, so none is
-    // offered; what works there is said instead.
-    if status.choice_file.is_some() {
-        return format!("{} {}", nothing_to_fix(lang), what_works_on_windows(lang));
     }
     if status.outside_address.is_none() {
         return format!(
@@ -942,7 +942,8 @@ fn next_step(facts: &Facts, to_fix: usize, remote_port: u16, lang: Lang) -> Stri
                 "this computer has no outside address yet.",
                 "이 컴퓨터에는 아직 바깥 주소가 없습니다."
             ),
-            how_to(lang, remote_port)
+            // (Windows is known from `choice_file`, as everywhere in this report.)
+            how_to(lang, status.choice_file.is_none(), remote_port)
         );
     }
     if !status.connection_list.iter().any(|connection| connection.kind == ConnectionKind::Login) {
@@ -953,14 +954,6 @@ fn next_step(facts: &Facts, to_fix: usize, remote_port: u16, lang: Lang) -> Stri
 
 fn nothing_to_fix(lang: Lang) -> String {
     lang.pick("nothing is left to fix.", "고칠 것이 더는 없습니다.").to_string()
-}
-
-/// What there is to do on Windows when nothing is left to fix: only commands that Windows does not refuse.
-fn what_works_on_windows(lang: Lang) -> &'static str {
-    lang.pick(
-        "On Windows tenawa cannot turn an outside address on yet; the commands that read a session or write to one, such as `tenawa ls`, `tenawa look` and `tenawa say`, work on this computer, and so does `tenawa start_session`, which starts an agent.",
-        "윈도우의 tenawa 는 아직 바깥 주소를 켤 수 없습니다. `tenawa ls`, `tenawa look`, `tenawa say` 처럼 세션을 읽거나 세션에 글을 넣는 명령은 이 컴퓨터에서 됩니다. 에이전트를 띄우는 `tenawa start_session` 도 됩니다.",
-    )
 }
 
 /// How a chat app is connected: the command that does it. The one place
@@ -980,7 +973,17 @@ mod tests {
     /// The last line of a computer with nothing to fix, as `tenawa doctor`
     /// gives it (`to_fix` is a number the checks make; here it is 0).
     fn next(status: Status, lang: Lang) -> String {
-        next_step(&Facts { status, start: Start::Never, registration: Registration::Silent }, 0, 8362, lang)
+        next_step(
+            &Facts {
+                status,
+                start: Start::Never,
+                registration: Registration::Silent,
+                command_off_path: None,
+            },
+            0,
+            8362,
+            lang,
+        )
     }
 
     fn connection(kind: ConnectionKind) -> Connection {
@@ -1024,17 +1027,17 @@ mod tests {
     }
 
     #[test]
-    fn a_service_that_is_down_where_nothing_registers_it_is_not_sent_to_setup() {
+    fn a_service_that_is_down_on_windows_is_said_the_ways_of_windows() {
         let windows = Status { choice_file: Some("a-folder/settings.toml".to_string()), ..Status::default() };
         let en = service_check(&windows, Lang::En).fix.unwrap_or_default();
         assert_eq!(
             en,
-            "on Windows there is no `tenawa setup` and nothing that starts the service by itself: it runs while `tenawa serve` runs in an ordinary window (not \"Run as administrator\") that stays open"
+            "in an ordinary window (not \"Run as administrator\"), `tenawa serve --detach` starts it without a window of its own, and `tenawa serve` runs it for as long as that window stays open; `tenawa setup` sets it to start when you sign in"
         );
         let ko = service_check(&windows, Lang::Ko).fix.unwrap_or_default();
         assert_eq!(
             ko,
-            "윈도우에는 `tenawa setup` 도, 서비스를 스스로 켜 주는 것도 없습니다. 서비스는 보통 창(「관리자 권한으로 실행」이 아닌 창)에서 `tenawa serve` 를 켜 두고 그 창을 열어 둔 동안 돕니다"
+            "보통 창(「관리자 권한으로 실행」이 아닌 창)에서 `tenawa serve --detach` 를 치면 서비스가 창 없이 켜지고, `tenawa serve` 는 그 창을 열어 둔 동안 돕니다. `tenawa setup` 은 로그인하면 켜지도록 정합니다"
         );
         // The other computers: the sentence is the one that has always been said.
         let elsewhere = Status::default();
@@ -1059,8 +1062,8 @@ mod tests {
         };
         let advice = |status: &Status, lang: Lang| engine_down_advice(status, lang);
         // The service starts it: where the program is looked for, and where the reason is read.
-        let en = "`engine_start` is `self`: the service starts the engine, and tries again after a wait that doubles from 5 seconds up to 5 minutes. It looks for `herdr-core.exe` in the folders of the PATH that `tenawa serve` was started with (only folders written with their full path; the current folder is not looked in). If it stays down, `Last error` of `tenawa status` may say why, for example that the program was not found.";
-        let ko = "`engine_start` 가 `self` 라서 서비스가 엔진을 켭니다. 켜지 못하면 5 초부터 두 배씩, 최대 5 분까지 기다렸다가 다시 켭니다. `herdr-core.exe` 는 `tenawa serve` 를 켤 때의 PATH 에 있는 폴더에서 찾습니다(전체 경로로 적힌 폴더만 보고, 현재 폴더는 보지 않습니다). 계속 꺼져 있으면 `tenawa status` 의 `마지막 오류` 가 이유를 말해 줄 수 있습니다. 예를 들면 프로그램을 찾지 못했다는 말입니다.";
+        let en = "`engine_start` is `self`: the service starts the engine, and tries again after a wait that doubles from 5 seconds up to 5 minutes. It looks for `herdr-core.exe` in the folders of the PATH that `tenawa serve` was started with (only folders written with their full path; the current folder is not looked in) and, when none holds it, in `%LOCALAPPDATA%\\Programs\\herdr-core`. If it stays down, `Last error` of `tenawa status` may say why, for example that the program was not found.";
+        let ko = "`engine_start` 가 `self` 라서 서비스가 엔진을 켭니다. 켜지 못하면 5 초부터 두 배씩, 최대 5 분까지 기다렸다가 다시 켭니다. `herdr-core.exe` 는 `tenawa serve` 를 켤 때의 PATH 에 있는 폴더에서 찾고(전체 경로로 적힌 폴더만 보고, 현재 폴더는 보지 않습니다), 거기 없으면 `%LOCALAPPDATA%\\Programs\\herdr-core` 에서 찾습니다. 계속 꺼져 있으면 `tenawa status` 의 `마지막 오류` 가 이유를 말해 줄 수 있습니다. 예를 들면 프로그램을 찾지 못했다는 말입니다.";
         let status = down(Some(EngineStart::Own), true, Some(file));
         assert_eq!(advice(&status, Lang::En), en);
         assert_eq!(advice(&status, Lang::Ko), ko);
@@ -1076,10 +1079,10 @@ mod tests {
         let status = down(Some(EngineStart::Own), false, Some(file));
         assert_eq!(advice(&status, Lang::En), engine_down_fix(&status, Lang::En));
         assert_eq!(advice(&status, Lang::Ko), engine_down_fix(&status, Lang::Ko));
-        // Not chosen, or `external`, with or without a service: start it by hand or write the one line; the
-        // setup command is not named as the way (it is not there).
-        let en = "tenawa does not start the engine here (`engine_start` is `external` or not chosen): start it yourself from an ordinary window (not \"Run as administrator\"), or set `engine_start` to `\"self\"` in the settings file `a-folder/settings.toml` (add the line `engine_start = \"self\"` if there is none; the line stands at the top of the file, before any `[section]`) so that the service (`tenawa serve`) starts it. `tenawa setup --engine-start self` is not available on Windows.";
-        let ko = "여기서는 tenawa 가 엔진을 켜지 않습니다(`engine_start` 가 `external` 이거나 정하지 않음). 직접 보통 창(「관리자 권한으로 실행」이 아닌 창)에서 켜거나, 설정 파일 `a-folder/settings.toml` 에서 `engine_start` 를 `\"self\"` 로 정하세요(그 줄이 없으면 `engine_start = \"self\"` 한 줄을 더하세요. 그 줄은 파일의 맨 위, `[section]` 같은 구역 줄보다 앞에 둡니다). 그러면 서비스(`tenawa serve`)가 켭니다. `tenawa setup --engine-start self` 는 윈도우에서 쓸 수 없습니다.";
+        // Not chosen, or `external`, with or without a service: start it by hand, write the one line, or
+        // let setup write it.
+        let en = "tenawa does not start the engine here (`engine_start` is `external` or not chosen): start it yourself from an ordinary window (not \"Run as administrator\"), or set `engine_start` to `\"self\"` in the settings file `a-folder/settings.toml` (add the line `engine_start = \"self\"` if there is none; the line stands at the top of the file, before any `[section]`) so that the service (`tenawa serve`) starts it. `tenawa setup --engine-start self` sets it too.";
+        let ko = "여기서는 tenawa 가 엔진을 켜지 않습니다(`engine_start` 가 `external` 이거나 정하지 않음). 직접 보통 창(「관리자 권한으로 실행」이 아닌 창)에서 켜거나, 설정 파일 `a-folder/settings.toml` 에서 `engine_start` 를 `\"self\"` 로 정하세요(그 줄이 없으면 `engine_start = \"self\"` 한 줄을 더하세요. 그 줄은 파일의 맨 위, `[section]` 같은 구역 줄보다 앞에 둡니다). 그러면 서비스(`tenawa serve`)가 켭니다. `tenawa setup --engine-start self` 로 정해도 됩니다.";
         for start in [None, Some(EngineStart::External)] {
             for service in [false, true] {
                 let status = down(start, service, Some(file));
@@ -1102,7 +1105,12 @@ mod tests {
             (Lang::Ko, "`engine_start` 를 `\"self\"` 로 정하세요"),
         ] {
             let text = report(
-                &Facts { status: status.clone(), start: Start::Never, registration: Registration::Silent },
+                &Facts {
+                    status: status.clone(),
+                    start: Start::Never,
+                    registration: Registration::Silent,
+                    command_off_path: None,
+                },
                 8362,
                 lang,
                 None,
@@ -1117,7 +1125,12 @@ mod tests {
         let said = |at_medium: bool, lang: Lang| {
             let status = Status { engine: EngineState::Denied { at_medium }, ..Status::default() };
             report(
-                &Facts { status, start: Start::Never, registration: Registration::Silent },
+                &Facts {
+                    status,
+                    start: Start::Never,
+                    registration: Registration::Silent,
+                    command_off_path: None,
+                },
                 8362,
                 lang,
                 None,
@@ -1153,7 +1166,12 @@ mod tests {
             assert!(at_medium.contains(DOCTOR_WAY_OUT), "{at_medium}");
             let running = Status { engine: EngineState::Running("0.1.21".to_string()), ..Status::default() };
             let at_high = report(
-                &Facts { status: running, start: Start::Never, registration: Registration::Silent },
+                &Facts {
+                    status: running,
+                    start: Start::Never,
+                    registration: Registration::Silent,
+                    command_off_path: None,
+                },
                 8362,
                 Lang::En,
                 None,
@@ -1199,7 +1217,12 @@ mod tests {
             ..main_with(Some("https://h.example"), Vec::new())
         };
         let report = report(
-            &Facts { status, start: Start::Never, registration: Registration::Silent },
+            &Facts {
+                status,
+                start: Start::Never,
+                registration: Registration::Silent,
+                command_off_path: None,
+            },
             8362,
             Lang::En,
             None,
@@ -1245,7 +1268,12 @@ mod tests {
     #[test]
     fn an_engine_that_is_too_old_is_fixed_with_hc_update_where_there_is_one_and_by_hand_on_windows() {
         let fix_of = |status: Status, lang: Lang| {
-            let facts = Facts { status, start: Start::Never, registration: Registration::Silent };
+            let facts = Facts {
+                status,
+                start: Start::Never,
+                registration: Registration::Silent,
+                command_off_path: None,
+            };
             let report = report(&facts, 8362, lang, None);
             let engine = report.checks.iter().find(|check| check.id == "engine").unwrap().clone();
             assert_eq!(engine.state, State::Fix);
@@ -1265,9 +1293,43 @@ mod tests {
     }
 
     #[test]
+    fn a_folder_of_npm_that_no_path_holds_is_a_question_mark_line_and_nothing_to_fix() {
+        let said = |lang: Lang, folder: Option<&str>| {
+            let facts = Facts {
+                status: Status::default(),
+                start: Start::Never,
+                registration: Registration::Silent,
+                command_off_path: folder
+                    .map(|folder| CommandFolder { named: folder.to_string(), typed: folder.to_string() }),
+            };
+            report(&facts, 8362, lang, None)
+        };
+        for (lang, words) in [
+            (Lang::En, "a new window will not find `tenawa`"),
+            (Lang::Ko, "새 창에서는 `tenawa` 를 찾지 못합니다"),
+        ] {
+            let without = said(lang, None);
+            assert!(without.checks.iter().all(|check| check.id != "command"));
+            let with = said(lang, Some(r"C:\npm"));
+            let check = with.checks.iter().find(|check| check.id == "command").unwrap();
+            assert!(
+                check.state == State::Unknown && check.fix.is_none() && check.text.contains(words),
+                "{check:?}"
+            );
+            assert!(with.as_json().to_string().contains("setx"), "{check:?}");
+            assert_eq!((with.to_fix, with.exit_code()), (without.to_fix, without.exit_code()));
+        }
+    }
+
+    #[test]
     fn a_registration_that_names_a_program_that_is_not_there_is_a_fix_in_both_languages_and_in_json() {
         let said = |lang: Lang, registration: Registration| {
-            let facts = Facts { status: Status::default(), start: Start::Never, registration };
+            let facts = Facts {
+                status: Status::default(),
+                start: Start::Never,
+                registration,
+                command_off_path: None,
+            };
             report(&facts, 8362, lang, None)
         };
         let silent = said(Lang::En, Registration::Silent);
@@ -1368,18 +1430,20 @@ mod tests {
     }
 
     #[test]
-    fn on_windows_with_nothing_to_fix_the_next_step_says_what_works_and_offers_no_address_or_chat_app() {
-        let en = "nothing is left to fix. On Windows tenawa cannot turn an outside address on yet; the commands that read a session or write to one, such as `tenawa ls`, `tenawa look` and `tenawa say`, work on this computer, and so does `tenawa start_session`, which starts an agent.";
-        let ko = "고칠 것이 더는 없습니다. 윈도우의 tenawa 는 아직 바깥 주소를 켤 수 없습니다. `tenawa ls`, `tenawa look`, `tenawa say` 처럼 세션을 읽거나 세션에 글을 넣는 명령은 이 컴퓨터에서 됩니다. 에이전트를 띄우는 `tenawa start_session` 도 됩니다.";
+    fn on_windows_the_next_step_is_the_one_of_other_systems_and_offers_no_cloudflare_tunnel() {
         let login = vec![connection(ConnectionKind::Login)];
-        for status in [
-            main_with(None, Vec::new()),
-            main_with(Some("https://h.example"), Vec::new()),
-            main_with(Some("https://h.example"), login),
-            Status::default(),
-        ] {
-            assert_eq!(next(on_windows(status.clone()), Lang::En), en, "{status:?}");
-            assert_eq!(next(on_windows(status), Lang::Ko), ko);
+        for lang in [Lang::En, Lang::Ko] {
+            // No address: how to get one, without the tunnel Windows does not set up.
+            let said = next(on_windows(main_with(None, Vec::new())), lang);
+            assert!(said.contains("setup --address tailscale") && said.contains("address set"), "{said}");
+            assert!(!said.contains("cloudflare"), "{said}");
+            let elsewhere = next(main_with(None, Vec::new()), lang);
+            assert!(elsewhere.contains("cloudflare"), "{elsewhere}");
+            // An address and no login, then both: as on the other systems.
+            for connections in [Vec::new(), login.clone()] {
+                let status = main_with(Some("https://h.example"), connections);
+                assert_eq!(next(on_windows(status.clone()), lang), next(status, lang));
+            }
         }
         // A joined computer says what it always said.
         let member = Status { role: Some("member".to_string()), ..Status::default() };
@@ -1387,46 +1451,37 @@ mod tests {
         // The count of what is to fix is said as it always was.
         let windows = on_windows(Status::default());
         let said = next_step(
-            &Facts { status: windows, start: Start::Never, registration: Registration::Silent },
+            &Facts {
+                status: windows,
+                start: Start::Never,
+                registration: Registration::Silent,
+                command_off_path: None,
+            },
             2,
             8362,
             Lang::En,
         );
         assert_eq!(said, "2 things to fix (the lines marked ✘).");
-        // Every command the sentence names is one that Windows does not refuse, and exists.
-        for name in ["ls", "look"] {
+        // Every command the sentences name is one that Windows does not refuse.
+        for name in ["setup", "address", "connect"] {
             assert_eq!(super::super::refusal_on("windows", name, &[]), None, "{name}");
         }
-        assert!(super::super::commands().iter().any(|spec| spec.name == "ls"));
-        assert!(crate::assemble::tool_set().unwrap().get("look").is_some());
     }
 
     #[test]
-    fn on_windows_an_outside_address_tenawa_cannot_use_is_not_sent_to_the_address_command() {
-        let en = "It has to be a plain `https://host[:port][/path]` address; tenawa on Windows has no command that writes one yet.";
-        let ko = "`https://호스트[:포트][/경로]` 꼴의 평범한 주소여야 합니다. 윈도우의 tenawa 에는 아직 그것을 적는 명령이 없습니다.";
+    fn on_windows_an_outside_address_tenawa_cannot_use_is_sent_to_the_address_command() {
+        let en = "It has to be a plain `https://host[:port][/path]` address; `tenawa address set https://<its address>` writes one.";
         let hand_written = "https://user:pw@h.example/x";
         let status = on_windows(main_with(Some(hand_written), Vec::new()));
         // The address line carries it as its note ...
         let check = address_check(&status, Lang::En, None);
         assert_eq!(check.note.as_deref(), Some(en));
-        assert_eq!(address_check(&status, Lang::Ko, None).note.as_deref(), Some(ko));
         // ... and the last line says it after what it always says first.
         assert_eq!(
-            next(status.clone(), Lang::En),
+            next(status, Lang::En),
             format!("the outside address in the settings is not one tenawa can use. {en}")
         );
-        assert_eq!(
-            next(status, Lang::Ko),
-            format!("설정에 적힌 바깥 주소는 tenawa 가 쓸 수 없는 주소입니다. {ko}")
-        );
-        // The other computers: the sentence that has always been said, in the line and in the last line.
-        let elsewhere = main_with(Some(hand_written), Vec::new());
-        assert_eq!(
-            address_check(&elsewhere, Lang::En, None).note.as_deref(),
-            Some(not_usable_note(Lang::En))
-        );
-        assert!(next(elsewhere, Lang::En).ends_with(not_usable_note(Lang::En)));
+        assert_eq!(super::super::refusal_on("windows", "address", &[]), None);
     }
 
     /// Every string of a JSON value.
@@ -1464,20 +1519,6 @@ mod tests {
         ];
         let starts = [None, Some(EngineStart::External), Some(EngineStart::Own)];
         let addresses = [None, Some("https://h.example"), Some("https://user:pw@h.example/x")];
-        // The two sentences that say, correctly, that `tenawa setup` is not there: the way a service that is down is
-        // said to be started, and the last sentence of the way an engine that is down is said to be started. Both are
-        // pinned word for word by their own tests; nothing else is taken out.
-        let said_not_there: Vec<String> = [Lang::En, Lang::Ko]
-            .into_iter()
-            .flat_map(|lang| {
-                let last = match lang {
-                    Lang::En => "`tenawa setup --engine-start self` is not available on Windows.",
-                    Lang::Ko => "`tenawa setup --engine-start self` 는 윈도우에서 쓸 수 없습니다.",
-                };
-                [service_start_hint(lang, true).to_string(), last.to_string()]
-            })
-            .collect();
-        let (mut saw_service_sentence, mut saw_engine_sentence) = (false, false);
         let (mut states, mut named) = (0, std::collections::BTreeSet::new());
         for engine in &engines {
             for start in starts {
@@ -1495,23 +1536,22 @@ mod tests {
                                 connection_list,
                                 ..Status::default()
                             });
-                            let facts =
-                                Facts { status, start: Start::Never, registration: Registration::Silent };
+                            let facts = Facts {
+                                status,
+                                start: Start::Never,
+                                registration: Registration::Silent,
+                                command_off_path: None,
+                            };
                             for lang in [Lang::En, Lang::Ko] {
                                 let report = report(&facts, 8362, lang, None);
                                 let mut shown = vec![report.as_text(lang)];
                                 strings_of(&report.as_json(), &mut shown);
                                 for text in shown {
                                     states += 1;
-                                    saw_service_sentence |=
-                                        text.contains(&said_not_there[if lang == Lang::En { 0 } else { 2 }]);
-                                    saw_engine_sentence |=
-                                        text.contains(&said_not_there[if lang == Lang::En { 1 } else { 3 }]);
-                                    let mut text = text;
-                                    for sentence in &said_not_there {
-                                        text = text.replace(sentence.as_str(), "");
-                                    }
-                                    assert!(!text.contains("127.0.0.1"), "{text}");
+                                    // (The one place the local address belongs: where a tunnel of
+                                    // one's own has to forward to, in how to get an address.)
+                                    let but = text.replace(&how_to(lang, false, 8362), "");
+                                    assert!(!but.contains("127.0.0.1"), "{text}");
                                     for name in commands_named(&text) {
                                         assert_eq!(
                                             super::super::refusal_on("windows", &name, &[]),
@@ -1527,17 +1567,16 @@ mod tests {
                 }
             }
         }
-        // The matrix is not empty, and it really holds the states that show the two sentences taken out.
+        // The matrix is not empty.
         assert!(states > 1000, "{states}");
-        assert!(saw_service_sentence && saw_engine_sentence, "{saw_service_sentence} {saw_engine_sentence}");
         // And the commands it does name are the ones it should (a sweep that finds none finds nothing).
-        for name in ["serve", "status", "ls", "look"] {
+        for name in ["serve", "status", "setup", "address", "connect"] {
             assert!(named.contains(name), "{named:?}");
         }
     }
 
     #[test]
-    fn on_windows_the_entrance_line_says_where_it_stands_and_that_no_outside_address_can_be_turned_on() {
+    fn on_windows_the_entrance_line_says_where_it_stands_and_who_can_reach_it() {
         let line = |entrance: Option<bool>, address: Option<&str>, lang: Lang| {
             let status = on_windows(Status {
                 role: Some("main".to_string()),
@@ -1545,26 +1584,25 @@ mod tests {
                 entrance,
                 ..Status::default()
             });
-            let facts = Facts { status, start: Start::Never, registration: Registration::Silent };
+            let facts = Facts {
+                status,
+                start: Start::Never,
+                registration: Registration::Silent,
+                command_off_path: None,
+            };
             let report = report(&facts, 8362, lang, None);
             let check = report.checks.into_iter().find(|check| check.id == "outside_entrance");
             check.map(|check| (check.state, check.text, check.note.unwrap_or_default()))
         };
         let (state, text, note) = line(Some(true), None, Lang::En).unwrap();
         assert_eq!((state, text.as_str()), (State::Ok, "listening, on this computer only"));
-        assert_eq!(
-            note,
-            "tenawa on Windows cannot turn an outside address on yet. So a chat app outside this computer cannot reach it."
-        );
+        assert_eq!(note, "With no outside address, a chat app outside this computer cannot reach it.");
         let (_, text, note) = line(Some(true), None, Lang::Ko).unwrap();
         assert_eq!(text, "열려 있음, 이 컴퓨터에서만");
-        assert_eq!(
-            note,
-            "윈도우의 tenawa 는 아직 바깥 주소를 켤 수 없습니다. 그래서 이 컴퓨터 밖의 채팅 앱은 닿을 수 없습니다."
-        );
-        // An address that a person wrote into the settings by hand: nothing is claimed about what reaches it.
+        assert_eq!(note, "바깥 주소가 없으면 이 컴퓨터 밖의 채팅 앱은 닿을 수 없습니다.");
+        // With an address, nothing is claimed about what reaches it.
         let (_, _, note) = line(Some(true), Some("https://h.example"), Lang::En).unwrap();
-        assert_eq!(note, "tenawa on Windows cannot turn an outside address on yet.");
+        assert_eq!(note, "");
         let (state, text, note) = line(Some(false), None, Lang::En).unwrap();
         assert_eq!((state, text.as_str()), (State::Unknown, "closed"));
         assert!(note.starts_with("It opens when the settings turn it on"), "{note}");

@@ -74,7 +74,7 @@ detect_target() {
         Darwin) os_part=apple-darwin ;;
         Linux) os_part=unknown-linux-musl ;;
         MINGW* | MSYS* | CYGWIN* | Windows_NT)
-            fail "tenawa does not run on Windows yet; it supports macOS and Linux. Nothing was installed. (Inside WSL this script installs the Linux build.)"
+            fail "This script is for macOS and Linux. How tenawa gets onto Windows, if it does yet, is in the README: https://github.com/Rayul0325/tenawa. Nothing was installed. (Inside WSL this script installs the Linux build.)"
             ;;
         *)
             fail "tenawa has no build for the operating system '$os'; it supports macOS and Linux. Nothing was installed."

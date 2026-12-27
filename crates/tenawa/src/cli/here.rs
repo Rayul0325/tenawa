@@ -1,17 +1,20 @@
 //! This computer, as the setup commands (`setup`, `capture on|off`,
 //! `address set`, `uninstall`) hand it to `tenawa-setup`: the home folder,
-//! the program file, the kind of computer, and the real boundary.
+//! the program file, the kind of computer, and the boundary (the real one, except for a computer that a
+//! test made up).
 //!
 //! Also the few things those commands say in the same words.
 
 use super::{App, said};
 use crate::lang::Lang;
-use crate::process::Process;
+use crate::process::{IntegrityRefusal, Process, ServiceMay, may_serve};
 use std::path::{Path, PathBuf};
 use tenawa_core::names::PROGRAM;
+use tenawa_setup::CommandFolder;
 use tenawa_setup::made::RECORD_FILE;
 use tenawa_setup::{
-    Change, FileChange, Forwards, LeftOn, Place, Platform, System, TurnedOff, Unreadable, find_program,
+    Boundary, Change, FileChange, Forwards, LeftOn, OffFailure, Place, Platform, TurnedOff, Unreadable,
+    UnreadableWhy, find_program,
 };
 use tenawa_store::{AddressSource, Settings, Store, StoreError};
 
@@ -49,7 +52,7 @@ impl Here {
             )
             .to_string()
         })?;
-        let platform = Platform::of(std::env::consts::OS, std::env::consts::ARCH).ok_or_else(|| {
+        let platform = Platform::of(app.process.os(), app.process.arch()).ok_or_else(|| {
             lang.pick(
                 "this kind of computer is not supported: tenawa runs on macOS and Linux",
                 "지원하지 않는 컴퓨터입니다: tenawa 는 macOS 와 Linux 에서 동작합니다",
@@ -70,9 +73,55 @@ impl Here {
             platform: self.platform,
             uid: app.process.uid,
             apps_root: PathBuf::from("/"),
-            boundary: &System,
+            boundary: boundary_of(app.process),
         };
         work(&place)
+    }
+}
+
+/// What the commands that change this computer run programs and fetch through: the one place that says it.
+/// A process that a test made a computer for gets that computer's stand-in and nothing else.
+fn boundary_of(process: &Process) -> &dyn Boundary {
+    match &process.computer {
+        Some(computer) => computer.boundary.as_ref(),
+        None => this_computer(),
+    }
+}
+
+/// The computer the program runs on.
+#[cfg(not(all(test, windows)))]
+fn this_computer() -> &'static dyn Boundary {
+    &tenawa_setup::System
+}
+
+/// The tests of this crate on a Windows computer: a test that made up no computer gets nothing that can run a
+/// program or fetch an address (the registry and the engine's download are a person's).
+#[cfg(all(test, windows))]
+fn this_computer() -> &'static dyn Boundary {
+    &closed::Closed
+}
+
+#[cfg(all(test, windows))]
+mod closed {
+    use std::path::Path;
+    use tenawa_setup::{Boundary, Call, FetchError, Ran, RunError};
+
+    pub(super) struct Closed;
+
+    const WHY: &str = "a test that made up no computer runs and fetches nothing";
+
+    impl Boundary for Closed {
+        fn run(&self, call: &Call) -> Result<Ran, RunError> {
+            Err(RunError::Start { program: call.program.clone(), problem: WHY.to_string() })
+        }
+
+        fn fetch(&self, _url: &str, _max_bytes: usize) -> Result<Vec<u8>, FetchError> {
+            Err(FetchError::Failed(WHY.to_string()))
+        }
+
+        fn writable_by_others(&self, _path: &Path) -> std::io::Result<bool> {
+            Err(std::io::Error::other(WHY))
+        }
     }
 }
 
@@ -90,6 +139,31 @@ pub(crate) fn program_path(process: &Process) -> Option<PathBuf> {
     Some(on_path.filter(|found| same_file(found)).unwrap_or(running))
 }
 
+/// What is said when a new window will not find `tenawa` (Windows, installed with npm): what the code
+/// knows, and the way to add the folder (how the folder is written: `tenawa_setup::command_folder`).
+/// Nothing is changed by tenawa.
+pub(crate) fn command_off_path_words(lang: Lang, folder: &CommandFolder) -> (String, String) {
+    let CommandFolder { named, typed } = folder;
+    match lang {
+        Lang::En => (
+            format!(
+                "a new window will not find `tenawa`: npm put the command in {named}, and that folder is in neither the PATH of your account nor that of the machine."
+            ),
+            format!(
+                "In a Command Prompt window, for that window only: `set \"PATH=%PATH%;{typed}\"`. For good: add {typed} to `Path` of your account (Control Panel, System, Advanced system settings, Environment Variables), not with `setx`."
+            ),
+        ),
+        Lang::Ko => (
+            format!(
+                "새 창에서는 `tenawa` 를 찾지 못합니다: npm 이 명령을 {named} 에 두었는데, 이 폴더가 내 계정의 PATH 에도 컴퓨터의 PATH 에도 없습니다."
+            ),
+            format!(
+                "명령 프롬프트 창 하나에서만 쓰려면 그 창에서 `set \"PATH=%PATH%;{typed}\"`. 계속 되게 하려면 내 계정의 `Path` 에 {typed} 를 더하세요(제어판, 시스템, 고급 시스템 설정, 환경 변수). `setx` 는 쓰지 마세요."
+            ),
+        ),
+    }
+}
+
 /// Whether a program file lies inside a `node_modules` folder: a path component that is exactly
 /// that name (not a name that merely contains it). It is where a package manager (npm, but also
 /// bun, pnpm and yarn) puts a package it installed globally, the launcher and the platform
@@ -97,6 +171,36 @@ pub(crate) fn program_path(process: &Process) -> Option<PathBuf> {
 /// one. The one place that decides this: `setup` and `uninstall` both ask it.
 pub(crate) fn in_a_package_folder(program: &Path) -> bool {
     program.components().any(|part| part.as_os_str() == "node_modules")
+}
+
+/// Why `tenawa <command>` (`setup`, `uninstall`) does not run at the integrity level of this
+/// process, if it does not (Windows; on the other systems there is no such level): the rule of
+/// `serve` (decision 0102). It is asked before anything is changed and before any program is run:
+/// an elevated run would run programs found in folders that any ordinary process can write.
+pub(crate) fn level_refusal(process: &Process, command: &str, lang: Lang) -> Option<String> {
+    let ServiceMay::NotRun(refusal) = may_serve(&process.integrity) else { return None };
+    let (en, ko) = match refusal {
+        IntegrityRefusal::TooHigh => (
+            "does not run with administrator rights: this process runs at a high integrity level, as a process does that was started from an administrator window or from an elevated SSH session",
+            "관리자 권한으로는 돌지 않습니다. 이 프로세스는 높은 무결성 수준으로 돌고 있습니다(관리자 창이나 높은 권한으로 연 SSH 세션에서 시작한 프로세스가 그렇습니다)",
+        ),
+        IntegrityRefusal::TooLow => (
+            "does not run at a lower integrity level than an ordinary window has: this process runs at a low one, as a process does that runs in a sandbox",
+            "보통 창보다 낮은 무결성 수준으로는 돌지 않습니다. 이 프로세스는 낮은 수준으로 돌고 있습니다(샌드박스 안의 프로세스가 그렇습니다)",
+        ),
+        IntegrityRefusal::Unreadable => (
+            "does not run when it cannot tell at which integrity level this process runs, and that could not be read",
+            "이 프로세스가 어느 무결성 수준으로 도는지 읽지 못하면 돌지 않습니다",
+        ),
+    };
+    Some(match lang {
+        Lang::En => {
+            format!("`{PROGRAM} {command}` {en}. Run it again from an ordinary window. Nothing was changed.")
+        }
+        Lang::Ko => {
+            format!("`{PROGRAM} {command}` 은 {ko}. 보통 창에서 다시 실행하세요. 아무것도 바꾸지 않았습니다.")
+        }
+    })
 }
 
 /// Whether tenawa has kept anything on this computer yet: its data folder
@@ -188,6 +292,17 @@ pub(crate) fn address_not_taken_out(lang: Lang, error: &dyn std::fmt::Display) -
 pub(crate) fn record_unreadable_sentence(lang: Lang, place: &Place<'_>, record: &Unreadable) -> String {
     let why = said::unreadable(lang, record);
     let file = place.shown(&place.dirs.data.join(RECORD_FILE));
+    // One line that cannot be understood is put right; the file is not given up for it.
+    if let UnreadableWhy::Line(number) = record.why() {
+        return match lang {
+            Lang::En => format!(
+                "{why}. So whether setup turned something on is not known, and nothing was turned off, forgotten or changed. The record is the file {file}. Put line {number} right, or delete that line if what it stands for is known to be off or gone. tenawa switches nothing off on account of a line that begins with `engine-start`, `address`, `linger` or `engine-placed`, so such a line may simply be deleted; without the `linger` line, `uninstall` no longer reminds you that lingering stays on; without the `engine-placed` line, `uninstall` no longer says that setup put the engine there. A line holds a word and its values with a tab between them; a right one, where <TAB> stands for the Tab key: `funnel<TAB>443<TAB>/`. Then run this again."
+            ),
+            Lang::Ko => format!(
+                "{why}. 그래서 준비 명령이 켠 것이 있는지 알 수 없고, 아무것도 끄거나 잊거나 바꾸지 않았습니다. 준비 기록은 {file} 파일입니다. {number}번째 줄을 바로잡거나, 그 줄이 가리키는 것이 꺼졌거나 없어진 것을 확인했다면 그 줄을 지우세요. `engine-start`, `address`, `linger`, `engine-placed` 로 시작하는 줄 때문에 tenawa 가 끄는 것은 없으니 그냥 지워도 됩니다. 다만 `linger` 줄을 지우면 `uninstall` 이 lingering 이 켜진 채 남는다고 더는 알려 주지 않습니다. `engine-placed` 줄을 지우면 `uninstall` 이 준비 명령이 엔진을 놓았다고 더는 알려 주지 않습니다. 한 줄은 낱말과 값이고 그 사이는 탭입니다. 바른 줄의 예(<탭> 자리에서 Tab 키를 누릅니다): `funnel<탭>443<탭>/`. 그런 다음 다시 실행하세요."
+            ),
+        };
+    }
     match lang {
         Lang::En => format!(
             "{why}. So whether setup turned something on is not known, and nothing was turned off, forgotten or changed. The record is the file {file}. Repair that file, or remove it by hand: removing it means that tenawa no longer knows what setup made, so what setup turned on (a Tailscale funnel, a tunnel and its auto-start entry, the capture line in your start-up files, the auto-start entry of the service) then has to be taken away by hand. Then run this again."
@@ -316,13 +431,18 @@ pub(crate) fn turned_off_sentence(lang: Lang, turned: &TurnedOff) -> Option<Stri
         }
         TurnedOff::NotSetups { how } => Some(match lang {
             Lang::En => format!(
-                "The tunnel was there before setup, so it is yours and was left on; to turn it off yourself: `{how}`."
+                "Setup has no record of turning this tunnel on, so it was left as it is; to turn it off yourself: `{how}`."
             ),
             Lang::Ko => {
-                format!("그 터널은 준비 명령 전부터 있던 것이라 그대로 켜 두었습니다. 직접 끄려면: `{how}`.")
+                format!("그 터널은 준비 명령이 켠 것으로 기록돼 있지 않아 그대로 두었습니다. 직접 끄려면: `{how}`.")
             }
         }),
         TurnedOff::LeftOnUnknown(left) => Some(left_on_sentence(lang, left)),
+        TurnedOff::Failed(OffFailure::NotConfirmed(seen)) => Some(format!(
+            "{} ({}).",
+            lang.pick("Whether the tunnel is off could not be seen", "터널이 꺼졌는지 확인하지 못했습니다"),
+            tenawa_setup::address::ended(seen)
+        )),
         TurnedOff::Failed(why) => Some(format!(
             "{} ({}).",
             lang.pick("The tunnel could not be turned off", "터널을 끄지 못했습니다"),
@@ -360,7 +480,7 @@ mod tests {
     }
 
     #[test]
-    fn an_address_that_was_there_before_setup_names_one_command_or_all_three_of_a_set() {
+    fn an_address_setup_has_no_record_of_names_one_command_or_all_three_of_a_set() {
         let one = TurnedOff::NotSetups { how: "tailscale funnel off".to_string() };
         let three =
             TurnedOff::NotSetups { how: "tailscale a off\ntailscale b off\ntailscale c off".to_string() };
@@ -370,6 +490,34 @@ mod tests {
             let said = turned_off_sentence(lang, &three).unwrap();
             assert!(said.contains("\n  tailscale a off\n  tailscale b off\n  tailscale c off"), "{said}");
             assert!(!said.contains('`'), "no command is run together in one quote: {said}");
+        }
+    }
+
+    /// Setup knows only that its record does not name the tunnel: not that
+    /// it was there before, not whose it is, and not that it is on.
+    #[test]
+    fn an_address_setup_has_no_record_of_is_said_as_that_and_no_more() {
+        let one = TurnedOff::NotSetups { how: "tailscale funnel off".to_string() };
+        assert_eq!(
+            turned_off_sentence(Lang::En, &one).unwrap(),
+            "Setup has no record of turning this tunnel on, so it was left as it is; to turn it off yourself: \
+             `tailscale funnel off`."
+        );
+        assert_eq!(
+            turned_off_sentence(Lang::Ko, &one).unwrap(),
+            "그 터널은 준비 명령이 켠 것으로 기록돼 있지 않아 그대로 두었습니다. 직접 끄려면: `tailscale funnel off`."
+        );
+    }
+
+    #[test]
+    fn a_funnel_that_was_told_to_turn_off_and_not_seen_is_not_said_to_have_stayed_on() {
+        let unseen = TurnedOff::Failed(OffFailure::NotConfirmed("Tailscale is stopped.".to_string()));
+        for (lang, known, claim) in [
+            (Lang::En, "could not be seen (Tailscale is stopped).", "could not be turned off"),
+            (Lang::Ko, "확인하지 못했습니다 (Tailscale is stopped).", "끄지 못했습니다"),
+        ] {
+            let said = turned_off_sentence(lang, &unseen).unwrap();
+            assert!(said.contains(known) && !said.contains(claim), "{said}");
         }
     }
 

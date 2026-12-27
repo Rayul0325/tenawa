@@ -55,6 +55,15 @@ mod winfs;
 #[cfg(windows)]
 pub use winfs::with_the_accounts_alone_attributes;
 
+/// Windows: whether an account other than this one, the system (SYSTEM and the installer service
+/// `TrustedInstaller`) and the Administrators group may write, replace or take over the file or
+/// folder at `path` (a link and what it leads to are both looked
+/// at). Nothing is changed. `Err` when that cannot be told.
+#[cfg(windows)]
+pub fn others_can_write(path: &Path) -> io::Result<bool> {
+    winfs::others_can_write(path)
+}
+
 /// The time types of the store's API (`chrono::DateTime<chrono::Utc>`).
 pub use chrono;
 
@@ -80,6 +89,32 @@ pub use targets::{AlertTarget, DeliveryError, NewTarget, TargetKind};
 /// the account, made with the file). The caller takes the lock on it.
 pub fn open_private_lock_file(path: &Path) -> io::Result<fs::File> {
     fsio::open_lock_file(path)
+}
+
+/// Replace a whole file so that only this account can use it (mode 0600 on Unix; on Windows an
+/// owner and a protected list of SYSTEM and the account), the way the store writes its own files:
+/// a crash leaves the old content or the new. The folder must be there. For the files in tenawa's
+/// folders that the store does not know.
+pub fn write_private_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    fsio::write_atomic(path, bytes).map_err(io::Error::other)
+}
+
+/// Make sure the folder at `path` is this account's alone, the way the store makes its own two
+/// folders: made that way (with what is missing above it) when it is not there, looked at and
+/// narrowed, or refused, when it is.
+pub fn ensure_private_folder(path: &Path) -> io::Result<()> {
+    fsio::ensure_private_dir(path).map_err(io::Error::other)
+}
+
+/// Open the log file at `path` to add lines at its end, so that only this account (and SYSTEM) can use
+/// it (decision 0119): made with that owner and list when it is not there; one that is there is looked at
+/// and put right as every file of tenawa is, or refused. Windows only: on Unix the log of the service is
+/// made by what starts it.
+#[cfg(windows)]
+pub fn open_private_log(path: &Path) -> io::Result<fs::File> {
+    winfs::create_file_if_missing(path)?;
+    winfs::protect(path, false)?;
+    fs::OpenOptions::new().append(true).open(path)
 }
 
 use std::fs;
@@ -338,6 +373,12 @@ fn delete_entry(path: &Path) -> Result<()> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
         meta => meta.map_err(failed)?,
     };
+    // Windows removes a junction, or a link to a folder, as a folder: `remove_dir` takes the link alone,
+    // and `remove_file` is refused.
+    #[cfg(windows)]
+    if std::os::windows::fs::FileTypeExt::is_symlink_dir(&meta.file_type()) {
+        return fs::remove_dir(path).map_err(failed);
+    }
     if meta.is_dir() { fs::remove_dir_all(path) } else { fs::remove_file(path) }.map_err(failed)
 }
 
@@ -446,13 +487,27 @@ fn delete_looked(looked: Looked, known: &Known<'_>, purged: &mut Purged) -> Resu
     let is_late = |name: &str| name == fsio::LOCK_FILE || known.last == Some(name);
     let late = [Some(fsio::LOCK_FILE), known.last].into_iter().flatten();
     let in_order = names.iter().map(String::as_str).filter(|name| !is_late(name)).chain(late);
+    // What `last` holds, kept while its folder is still there.
+    let mut last_held = None;
     for name in in_order.filter(|name| names.iter().any(|there| there == name)) {
         let path = folder.join(name);
+        if known.last == Some(name) {
+            last_held = fs::read(&path).ok().map(|bytes| (path.clone(), bytes));
+        }
         delete_entry(&path)?;
         purged.deleted.push(path);
     }
     drop(lock);
-    fs::remove_dir(folder).map_err(|error| fsio::io_error(folder, error))?;
+    if let Err(error) = fs::remove_dir(folder) {
+        // `last` had to go before its folder could. The folder stays, so it goes back as it was: it is
+        // what lets the next run finish.
+        if let Some((path, bytes)) = last_held
+            && fsio::write_atomic(&path, &bytes).is_ok()
+        {
+            purged.deleted.retain(|gone| *gone != path);
+        }
+        return Err(fsio::io_error(folder, error));
+    }
     purged.removed.push(folder.to_path_buf());
     Ok(())
 }

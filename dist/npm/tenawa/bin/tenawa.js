@@ -17,10 +17,18 @@ if (!found.path) {
 
 const child = spawn(found.path, process.argv.slice(2), { stdio: "inherit" });
 
-// A signal sent to this launcher is meant for the program.
-const forwarded = ["SIGINT", "SIGTERM", "SIGHUP"];
+// A signal sent to this launcher is meant for the program. Windows has no
+// signals to hand on: Ctrl+C, Ctrl+Break and a closing console window reach
+// every program of the console, the program included, and `child.kill` there
+// ends the program outright. So on Windows the launcher only listens, which
+// keeps it waiting for the program's own exit.
+const onWindows = process.platform === "win32";
+const forwarded = onWindows ? ["SIGINT", "SIGBREAK", "SIGHUP"] : ["SIGINT", "SIGTERM", "SIGHUP"];
 for (const signal of forwarded) {
   process.on(signal, () => {
+    if (onWindows) {
+      return;
+    }
     try {
       child.kill(signal);
     } catch {

@@ -20,6 +20,16 @@ pub fn install_dir(home: &std::path::Path) -> std::path::PathBuf {
     home.join(".local").join("bin")
 }
 
+/// The folder the engine's installer of Windows installs into (`install.ps1`), below the folder of
+/// `%LOCALAPPDATA%`, and where `tenawa setup` puts the engine when there is none (decision 0121). The one
+/// definition: setup places and looks there, and the service looks there when `PATH` holds no engine.
+pub fn windows_install_dir(local_app_data: &std::path::Path) -> std::path::PathBuf {
+    local_app_data.join("Programs").join("herdr-core")
+}
+
+/// [`windows_install_dir`] as a person is told about it.
+pub const WINDOWS_INSTALL_DIR_SHOWN: &str = r"%LOCALAPPDATA%\Programs\herdr-core";
+
 /// [`install_dir`] as a person is told about it.
 pub const INSTALL_DIR_SHOWN: &str = "~/.local/bin";
 
@@ -44,6 +54,10 @@ pub const TESTED_VERSION: &str = "0.1.21";
 /// in the workflows and says when one differs. A new engine version changes
 /// this value together with [`TESTED_VERSION`].
 pub const TESTED_WINDOWS_SHA256: &str = "a8984634c35b58ba82d0aec078d5a5e6004da01d5a25b3daf822ab5e31c7312b";
+
+/// The size in bytes of that same file. It only tells a person how large the download is (the SHA-256 above
+/// is what decides); a new engine version changes it together with [`TESTED_VERSION`].
+pub const TESTED_WINDOWS_ZIP_BYTES: u64 = 3_862_941;
 
 /// How to upgrade an engine that is too old. tenawa says it, with every
 /// `engine_too_old`, and never does it.

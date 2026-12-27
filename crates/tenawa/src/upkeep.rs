@@ -38,7 +38,7 @@ use crate::job::{Job, Shutdown};
 use crate::profile::Profile;
 use std::collections::BTreeSet;
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 use tenawa_capture::{Holder, records_without_holder, sessions_without_holder};
@@ -215,17 +215,43 @@ pub(crate) fn started_line(found_in: Option<&Path>) -> String {
     }
 }
 
-/// The folder of `PATH` the engine program is found in with this configuration (the search the start
-/// itself makes), where the program is found on `PATH`.
+/// [`started_line`] for an engine that was found in the folder of the engine's installer and not on `PATH`
+/// (Windows, decision 0121).
+#[cfg(any(windows, test))]
+pub(crate) fn started_from_the_installers_folder_line(folder: &Path) -> String {
+    format!(
+        "started the engine (engine_start is `self`): `{}` was not on PATH and was found in {}, the folder the engine's installer installs into",
+        tenawa_engine::WINDOWS_PROGRAM,
+        folder.display()
+    )
+}
+
+/// The line about the start of an engine of Windows: where the program was found, by the search the start
+/// itself makes (`PATH`, else the folder of the engine's installer).
+#[cfg(any(windows, test))]
+fn windows_started_line(
+    env: &std::collections::BTreeMap<String, String>,
+    is_full_path: impl Fn(&str) -> bool,
+    is_file: impl Fn(&Path) -> bool,
+) -> String {
+    match tenawa_engine::find_on_path_by(env, tenawa_engine::WINDOWS_PROGRAM, &is_full_path, &is_file) {
+        Some(program) => started_line(program.parent()),
+        None => tenawa_engine::official_windows_engine(env, is_full_path, is_file)
+            .and_then(|program| program.parent().map(started_from_the_installers_folder_line))
+            .unwrap_or_else(|| started_line(None)),
+    }
+}
+
+/// The line about the start of an engine with this configuration: where the program is looked for
+/// (Windows), it says the folder it was found in.
 #[cfg(windows)]
-fn program_folder(config: &EngineConfig) -> Option<PathBuf> {
-    tenawa_engine::find_on_path(&config.env, tenawa_engine::WINDOWS_PROGRAM, |file| file.is_file())
-        .and_then(|program| program.parent().map(Path::to_path_buf))
+fn started_with(config: &EngineConfig) -> String {
+    windows_started_line(&config.env, tenawa_engine::is_windows_absolute, |file| file.is_file())
 }
 
 #[cfg(not(windows))]
-fn program_folder(_config: &EngineConfig) -> Option<PathBuf> {
-    None
+fn started_with(_config: &EngineConfig) -> String {
+    started_line(None)
 }
 
 /// What the jobs work with.
@@ -399,7 +425,7 @@ impl Upkeep {
                 Ok(started) => {
                     match started {
                         Some(StartOutcome::Started) => {
-                            self.log.line(&started_line(program_folder(&self.engine_config).as_deref()));
+                            self.log.line(&started_with(&self.engine_config));
                         }
                         Some(StartOutcome::StartedFrom(program)) => self.log.line(&format!(
                             "started the engine (engine_start is `self`) from {}: the login shell did not find `{}`",
@@ -811,6 +837,40 @@ pub async fn engine_round(
 /// What to say about an engine that is too old.
 pub fn too_old_sentence(version: &str) -> String {
     format!("The engine is version {version}; tenawa needs {MIN_VERSION} or newer. {UPGRADE_HINT}")
+}
+
+/// The line for an engine found in the installer's folder. (Above `tests`, whose number is pinned to the Windows
+/// job.)
+#[cfg(test)]
+mod installers_folder_line {
+    use super::*;
+    use std::path::PathBuf;
+
+    #[test]
+    fn an_engine_that_is_not_on_path_is_not_said_to_be_found_there() {
+        let line = started_from_the_installers_folder_line(Path::new("a-folder"));
+        assert_eq!(
+            line,
+            "started the engine (engine_start is `self`): `herdr-core.exe` was not on PATH and was found in a-folder, the folder the engine's installer installs into"
+        );
+        assert!(!line.ends_with("on PATH"));
+    }
+
+    #[test]
+    fn the_line_says_where_the_search_found_the_program() {
+        let env: std::collections::BTreeMap<String, String> =
+            [("PATH", "/tools/"), ("LOCALAPPDATA", "/local")]
+                .map(|(name, value)| (name.to_string(), value.to_string()))
+                .into();
+        let full = |entry: &str| entry.starts_with('/');
+        let official = tenawa_core::engine::windows_install_dir(Path::new("/local")).join("herdr-core.exe");
+        let on_path = PathBuf::from("/tools/herdr-core.exe");
+        let both = windows_started_line(&env, full, |file| file == on_path || file == official);
+        assert_eq!(both, started_line(Some(Path::new("/tools"))));
+        let installed = windows_started_line(&env, full, |file| file == official);
+        assert_eq!(installed, started_from_the_installers_folder_line(official.parent().unwrap()));
+        assert_eq!(windows_started_line(&env, full, |_| false), started_line(None));
+    }
 }
 
 #[cfg(test)]

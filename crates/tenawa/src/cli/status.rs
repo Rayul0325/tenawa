@@ -72,7 +72,7 @@ pub(super) fn collect(app: &App<'_>) -> Status {
 }
 
 /// The settings file where who starts the engine is chosen by a line in it (see [`Status::choice_file`]):
-/// `Some` only where there is no setup command that asks (`on_windows`).
+/// `Some` only on Windows (`on_windows`), where the sentences name the file too.
 fn choice_file_of(app: &App<'_>, on_windows: bool) -> Option<String> {
     on_windows.then(|| clean(&app.dirs.config.join(tenawa_store::SETTINGS_FILE).display().to_string()))
 }
@@ -126,8 +126,8 @@ pub struct Status {
     pub connection_list: Vec<Connection>,
     pub targets: Vec<AlertTarget>,
     pub last_error: Option<String>,
-    /// The settings file, where who starts the engine is chosen by a line in it (Windows, which has no
-    /// setup command that asks): `Some` only there. It decides which sentences say what to do about an
+    /// The settings file, named where who starts the engine can be chosen by a line in it (Windows):
+    /// `Some` only there. It decides which sentences say what to do about an
     /// engine that is down ([`super::doctor::engine_down_advice`]); `status --json` does not carry it.
     pub choice_file: Option<String>,
     /// Whether the outside entrance listens, asked of the running service on Windows only (where no
@@ -616,16 +616,16 @@ pub(crate) fn entrance_text(listens: bool, lang: Lang) -> &'static str {
 /// words `tenawa status` puts in brackets behind "not running", and the
 /// ones `tenawa doctor` gives as the way to fix it.
 ///
-/// `on_windows` is where there is no `tenawa setup` (it is refused there) and nothing that starts the
-/// service by itself: the service runs while `tenawa serve` runs in an ordinary window that stays
-/// open, so nothing is said of registering. (`status` and `doctor` know it from
+/// `on_windows`: there the service is started without a window (`tenawa serve --detach`) or runs while
+/// `tenawa serve` runs in an ordinary window that stays open, and `tenawa setup` sets it to start at
+/// sign-in. (`status` and `doctor` know it from
 /// [`Status::choice_file`], which is `Some` only on Windows; `tenawa connect` asks for the system it
 /// runs on.) The sentence of the other computers is not changed.
 pub(crate) fn service_start_hint(lang: Lang, on_windows: bool) -> &'static str {
     if on_windows {
         return lang.pick(
-            "on Windows there is no `tenawa setup` and nothing that starts the service by itself: it runs while `tenawa serve` runs in an ordinary window (not \"Run as administrator\") that stays open",
-            "윈도우에는 `tenawa setup` 도, 서비스를 스스로 켜 주는 것도 없습니다. 서비스는 보통 창(「관리자 권한으로 실행」이 아닌 창)에서 `tenawa serve` 를 켜 두고 그 창을 열어 둔 동안 돕니다",
+            "in an ordinary window (not \"Run as administrator\"), `tenawa serve --detach` starts it without a window of its own, and `tenawa serve` runs it for as long as that window stays open; `tenawa setup` sets it to start when you sign in",
+            "보통 창(「관리자 권한으로 실행」이 아닌 창)에서 `tenawa serve --detach` 를 치면 서비스가 창 없이 켜지고, `tenawa serve` 는 그 창을 열어 둔 동안 돕니다. `tenawa setup` 은 로그인하면 켜지도록 정합니다",
         );
     }
     lang.pick(
@@ -762,28 +762,25 @@ mod tests {
     }
 
     #[test]
-    fn where_nothing_registers_the_service_the_not_running_line_says_so_and_names_no_setup_as_the_way() {
+    fn on_windows_the_not_running_line_says_the_ways_of_windows() {
         // Windows (`choice_file` is `Some` only there): the sentence pinned in both languages. The other
         // computers' sentence is pinned in `what_is_not_chosen_yet_is_none`, letter for letter.
         let windows = Status { choice_file: Some("a-folder/settings.toml".to_string()), ..Status::default() };
         let en = windows.as_text(Lang::En, UTC);
         assert!(
             en.lines().any(|line| line
-                == "Service:          not running (on Windows there is no `tenawa setup` and nothing that starts the service by itself: it runs while `tenawa serve` runs in an ordinary window (not \"Run as administrator\") that stays open)"),
+                == "Service:          not running (in an ordinary window (not \"Run as administrator\"), `tenawa serve --detach` starts it without a window of its own, and `tenawa serve` runs it for as long as that window stays open; `tenawa setup` sets it to start when you sign in)"),
             "{en}"
         );
         let ko = windows.as_text(Lang::Ko, UTC);
         assert!(
             ko.lines().any(|line| line.ends_with(
-                "꺼져 있음 (윈도우에는 `tenawa setup` 도, 서비스를 스스로 켜 주는 것도 없습니다. 서비스는 보통 창(「관리자 권한으로 실행」이 아닌 창)에서 `tenawa serve` 를 켜 두고 그 창을 열어 둔 동안 돕니다)"
+                "꺼져 있음 (보통 창(「관리자 권한으로 실행」이 아닌 창)에서 `tenawa serve --detach` 를 치면 서비스가 창 없이 켜지고, `tenawa serve` 는 그 창을 열어 둔 동안 돕니다. `tenawa setup` 은 로그인하면 켜지도록 정합니다)"
             )),
             "{ko}"
         );
-        for said in [en.as_str(), ko.as_str()] {
-            assert!(!said.contains("registers it") && !said.contains("등록합니다"), "{said}");
-        }
         // Where the service runs, the Windows words are not said.
-        assert!(!Status::default().as_text(Lang::En, UTC).contains("on Windows there is no"));
+        assert!(!Status::default().as_text(Lang::En, UTC).contains("without a window of its own"));
     }
 
     #[test]
@@ -793,12 +790,12 @@ mod tests {
         let windows = gathered(failed(), Some("a-folder/settings.toml".to_string()));
         assert_eq!(windows.last_error.as_deref(), Some("the command could not set itself up: no runtime"));
         let text = windows.as_text(Lang::En, UTC);
-        assert!(text.contains("on Windows there is no `tenawa setup`"), "{text}");
+        assert!(text.contains("`tenawa serve --detach` starts it without a window of its own"), "{text}");
         assert!(!text.contains("registers it to start by itself"), "{text}");
         // Elsewhere: the sentence that has always been said.
         let elsewhere = gathered(failed(), None).as_text(Lang::En, UTC);
         assert!(elsewhere.contains("`tenawa setup` registers it to start by itself"), "{elsewhere}");
-        assert!(!elsewhere.contains("on Windows there is no"), "{elsewhere}");
+        assert!(!elsewhere.contains("without a window of its own"), "{elsewhere}");
         // A gathering that worked is returned as it is.
         let done = Status { connections: 3, ..Status::default() };
         assert_eq!(gathered(Ok(done.clone()), Some("x".to_string())), done);
@@ -1181,6 +1178,13 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         let mut alone = process(&["status", "--json"]);
         alone.env = vec![("HOME".to_string(), root.display().to_string())];
+        if cfg!(windows) {
+            // Windows names the folders by LOCALAPPDATA, not HOME, and the engine's pipe is one name for the
+            // whole computer: a name that nobody serves keeps this look off a real engine.
+            alone.env.push(("LOCALAPPDATA".to_string(), root.display().to_string()));
+            let nobody = format!(r"\\.\pipe\tnw-test-no-engine-status-{}", std::process::id());
+            alone.env.push(("HC_SOCKET".to_string(), nobody));
+        }
         let (code, out, err) = run_line(&alone);
         assert_eq!((code, err.as_str()), (EXIT_OK, ""));
         let json: Value = serde_json::from_str(&out).unwrap();

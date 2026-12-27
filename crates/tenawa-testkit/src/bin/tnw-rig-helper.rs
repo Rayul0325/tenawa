@@ -13,6 +13,10 @@
 //!   looks at what reaches the engine program: it writes the NAMES of its environment variables, never a
 //!   value, into the file that the variable [`rig::ENV_NAMES_FILE`] names, says nothing and ends with 0. It
 //!   starts no engine and nothing else, and does nothing at all when the variable is not set.
+//! - `start <program> [word...]`: run a program with a pipe on each of its outputs, as a shell does that pipes
+//!   them, and say its exit code, whether the pipes came to their end after it, what came through them, and
+//!   which processes are attached to the console: what a test of `tenawa serve --detach` needs to see that the
+//!   service it leaves behind holds no pipe of the caller and shares no console with it.
 //! - `break <pid>`: attach to the console of the process `pid`, ignore control events itself, and send a
 //!   console break to the process group `pid` (the one that process leads). It does nothing unless the rig of
 //!   a test in this very scratch folder started it (`tenawa_testkit::rig::require_parent`), because it sends a
@@ -25,6 +29,14 @@
 //! - `spawn <file>`: start a `linger` child, write this process id and the child's into `<file>`, and wait for
 //!   `<file>.stop` (two minutes at most).
 //! - `linger <stop-file>`: wait for the stop file (two minutes at most).
+//! - `vars <name>...`: say what the process got under each of these names (`VAR <name>=<value>`), so that a test
+//!   can see the environment its programs will have before it starts one.
+//! - **Named `reg.exe`** (a copy): a stand-in for Windows' `reg.exe` for the test of `tenawa setup`: it keeps
+//!   one value, `tenawa`, in a file beside itself (`value.txt`), answers `query`, `add` and `delete` the way the
+//!   real one was seen to answer (a search with `/t` fails here), lists a value of another program with
+//!   [`rig::OTHER_PROGRAMS_DATA`] as its data, and writes the verb of each call into `calls.txt`. It touches
+//!   no registry.
+//! - **Named `herdr-core.exe`** (a copy), with `--version`: say the line the engine says and end.
 //! - `<something>.js`: the stand-in for a script that an interpreter runs: wait for `<something>.js.stop` (two
 //!   minutes at most).
 //!
@@ -58,8 +70,8 @@ mod windows {
     use windows_sys::Win32::Networking::WinSock::{SO_EXCLUSIVEADDRUSE, SOCKET, SOL_SOCKET, setsockopt};
     use windows_sys::Win32::System::Console::{
         AttachConsole, CTRL_BREAK_EVENT, ENABLE_PROCESSED_OUTPUT, ENABLE_VIRTUAL_TERMINAL_PROCESSING,
-        FreeConsole, GenerateConsoleCtrlEvent, GetConsoleMode, GetStdHandle, STD_OUTPUT_HANDLE,
-        SetConsoleCtrlHandler, SetConsoleMode,
+        FreeConsole, GenerateConsoleCtrlEvent, GetConsoleMode, GetConsoleProcessList, GetStdHandle,
+        STD_OUTPUT_HANDLE, SetConsoleCtrlHandler, SetConsoleMode,
     };
 
     /// The name the rig writes in its marker for the `break` word.
@@ -87,11 +99,73 @@ mod windows {
         }
     }
 
+    /// What the file that this program is was called, in lower case, without its ending.
+    fn own_name() -> Option<String> {
+        Some(std::env::current_exe().ok()?.file_stem()?.to_string_lossy().to_lowercase())
+    }
+
+    /// The stand-in for `reg.exe`: see the head of this file.
+    fn reg(args: &[String]) -> ExitCode {
+        let folder = match std::env::current_exe().ok().and_then(|exe| exe.parent().map(PathBuf::from)) {
+            Some(folder) => folder,
+            None => return ExitCode::from(1),
+        };
+        let file = folder.join("value.txt");
+        let words: Vec<&str> = args.iter().map(String::as_str).collect();
+        let Some(verb) = words.first().copied() else { return ExitCode::from(1) };
+        if let Ok(mut calls) =
+            std::fs::OpenOptions::new().create(true).append(true).open(folder.join("calls.txt"))
+        {
+            let _ = writeln!(calls, "{}", words.join(" "));
+        }
+        let value = std::fs::read_to_string(&file).ok();
+        let line = |name: &str, data: &str| format!("    {name}    REG_SZ    {data}");
+        let done = |ok: bool| if ok { ExitCode::SUCCESS } else { ExitCode::from(1) };
+        match (verb, words.len()) {
+            ("query", 2) => {
+                say(&line("other", rig::OTHER_PROGRAMS_DATA));
+                if let Some(data) = &value {
+                    say(&line("tenawa", data));
+                }
+                done(true)
+            }
+            ("query", _) if words.contains(&"/t") => done(false),
+            ("query", 7) if words[2] == "/f" && words[4..] == ["/d", "/e", "/c"] => match &value {
+                Some(data) if data == words[3] => {
+                    say(&line("tenawa", data));
+                    done(true)
+                }
+                _ => done(false),
+            },
+            ("add", 7) if words[2..4] == ["/v", "tenawa"] && words[4] == "/d" && words[6] == "/f" => {
+                done(std::fs::write(&file, words[5]).is_ok())
+            }
+            ("delete", 5) if words[2..] == ["/v", "tenawa", "/f"] => {
+                done(std::fs::remove_file(&file).is_ok())
+            }
+            _ => done(false),
+        }
+    }
+
     pub fn main() -> ExitCode {
         let args: Vec<String> = std::env::args().skip(1).collect();
+        match own_name().as_deref() {
+            Some("reg") => return reg(&args),
+            Some("herdr-core") if args == ["--version"] => {
+                say("hc 0.1.21");
+                return ExitCode::SUCCESS;
+            }
+            _ => {}
+        }
         match args.first().map(String::as_str) {
             Some("facts") => {
                 rig::lowered::print_own_facts();
+                ExitCode::SUCCESS
+            }
+            Some("vars") => {
+                for name in args.get(1..).unwrap_or_default() {
+                    say(&format!("VAR {name}={}", std::env::var(name).unwrap_or_default()));
+                }
                 ExitCode::SUCCESS
             }
             Some("sleep") => {
@@ -102,6 +176,7 @@ mod windows {
             Some("tree-facts") => tree_facts(),
             Some("stand-in") => stand_in(),
             Some("break") => send_break(args.get(1)),
+            Some("start") => start_and_watch(args.get(1), args.get(2..).unwrap_or_default()),
             Some("server") if args.get(1).map(String::as_str) == Some("start") => write_environment_names(),
             Some("args") => write_words(args.get(1), args.get(2..).unwrap_or_default()),
             Some("ask") => ask(args.get(1), args.get(2..).unwrap_or_default()),
@@ -117,6 +192,83 @@ mod windows {
                 say(&format!("tnw-rig-helper: unknown word {other:?}"));
                 ExitCode::from(2)
             }
+        }
+    }
+
+    /// How long the program of `start` may run, and how long its two pipes may stay open after it ended.
+    const STARTED_LIMIT: Duration = Duration::from_secs(90);
+    const PIPE_END_LIMIT: Duration = Duration::from_secs(15);
+
+    /// `start <program> [word...]`: run the program as a shell that pipes its output does (nothing on its
+    /// standard input, a pipe on each of its outputs) and say what a shell would meet: its exit code
+    /// (`START-EXIT=`), whether each pipe came to its end once the program had ended (`START-OUT-END=`,
+    /// `START-ERR-END=`: `seen` or `not-seen`, which is what a pipe gives that something else still holds
+    /// open), what came through a pipe that ended (lines after `START-OUT| ` and `START-ERR| `), and the
+    /// processes that are attached to the console of this program (`START-CONSOLE=`, their numbers), which
+    /// the started program shares and which something it left behind is in only when it took no console of
+    /// its own.
+    fn start_and_watch(program: Option<&String>, words: &[String]) -> ExitCode {
+        let Some(program) = program else {
+            return ExitCode::from(2);
+        };
+        let child = Command::new(program)
+            .args(words)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn();
+        let Ok(mut child) = child else {
+            return ExitCode::from(3);
+        };
+        let out = child.stdout.take().map(read_to_the_end);
+        let err = child.stderr.take().map(read_to_the_end);
+        let began = Instant::now();
+        let ended = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break status.code(),
+                Ok(None) if began.elapsed() < STARTED_LIMIT => std::thread::sleep(Duration::from_millis(50)),
+                _ => break None,
+            }
+        };
+        say(&format!("START-EXIT={}", ended.map_or_else(|| "none".to_string(), |code| code.to_string())));
+        for (name, pipe) in [("OUT", out), ("ERR", err)] {
+            match pipe.and_then(|pipe| pipe.recv_timeout(PIPE_END_LIMIT).ok()) {
+                Some(text) => {
+                    say(&format!("START-{name}-END=seen"));
+                    for line in text.lines() {
+                        say(&format!("START-{name}| {line}"));
+                    }
+                }
+                None => say(&format!("START-{name}-END=not-seen")),
+            }
+        }
+        say(&format!("START-CONSOLE={}", console_processes()));
+        // (The threads that read a pipe that did not end are still reading: they go with the process.)
+        ExitCode::SUCCESS
+    }
+
+    /// Everything that comes through `pipe`, given once it has ended.
+    fn read_to_the_end(mut pipe: impl std::io::Read + Send + 'static) -> std::sync::mpsc::Receiver<String> {
+        let (send, receive) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            if pipe.read_to_end(&mut bytes).is_ok() {
+                let _ = send.send(String::from_utf8_lossy(&bytes).into_owned());
+            }
+        });
+        receive
+    }
+
+    /// The numbers of the processes attached to the console of this process, with commas between them, or
+    /// `unknown` when the system does not say.
+    fn console_processes() -> String {
+        let mut numbers = [0u32; 64];
+        // SAFETY: `numbers` has room for the 64 entries whose count is given.
+        #[allow(unsafe_code)]
+        let count = unsafe { GetConsoleProcessList(numbers.as_mut_ptr(), 64) };
+        match usize::try_from(count).ok().filter(|count| (1..=numbers.len()).contains(count)) {
+            Some(count) => numbers[..count].iter().map(u32::to_string).collect::<Vec<_>>().join(","),
+            None => "unknown".to_string(),
         }
     }
 

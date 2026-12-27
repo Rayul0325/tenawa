@@ -42,6 +42,7 @@ use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tenawa_core::names::Dirs;
 use tenawa_core::{CallerKind, ErrorCode, ToolError, ToolResult};
@@ -235,6 +236,23 @@ pub fn inside_caller(word: &str) -> ToolResult<Caller> {
     }
 }
 
+/// How far one request came, for a caller that puts a limit of its own around it
+/// ([`Client::request_telling`]).
+#[derive(Debug, Default)]
+pub struct Progress {
+    /// The connection was made: from then on the request may have reached a service.
+    pub sent: AtomicBool,
+    /// One whole answer was read: a line that ended and says what an answer says.
+    pub answered: AtomicBool,
+}
+
+impl Progress {
+    fn clear(&self) {
+        self.sent.store(false, Ordering::SeqCst);
+        self.answered.store(false, Ordering::SeqCst);
+    }
+}
+
 /// The client side of the inside channel.
 #[derive(Debug, Clone)]
 pub struct Client {
@@ -292,7 +310,14 @@ impl Client {
     /// Ask the service for one operation. `server_unreachable` when there is
     /// no service, or when it went away before it answered.
     pub async fn request(&self, op: &str, params: Value) -> ToolResult {
+        self.request_marking(op, params, &Progress::default()).await
+    }
+
+    /// [`Client::request`], which also marks in `progress` how far it came.
+    async fn request_marking(&self, op: &str, params: Value, progress: &Progress) -> ToolResult {
+        progress.clear();
         let stream = self.connect().await?;
+        progress.sent.store(true, Ordering::SeqCst);
         let (read, mut write) = halves(stream);
         let request = json!({"op": op, "params": params});
         write.write_all(format!("{request}\n").as_bytes()).await.map_err(|_| went_away())?;
@@ -301,6 +326,7 @@ impl Client {
         if !matches!(read, Ok(count) if count > 0) {
             return Err(went_away());
         }
+        progress.answered.store(is_a_whole_answer(&answer), Ordering::SeqCst);
         read_answer(&answer)
     }
 
@@ -309,10 +335,19 @@ impl Client {
     /// asked once more after a short wait: the service is back within about
     /// a second. The answer to the second ask is the answer, a refusal too.
     pub async fn request_through_restart(&self, op: &str, params: Value) -> ToolResult {
-        match self.request(op, params.clone()).await {
+        self.request_telling(op, params, &Progress::default()).await
+    }
+
+    /// [`Client::request_through_restart`] for a caller that puts a limit of its own around the call: when it
+    /// gives the call up, or gets an error, `progress` says whether the request may have reached a service and
+    /// whether an answer was read whole. A try that was refused because the service was starting over counts
+    /// as not sent: it was not run.
+    pub async fn request_telling(&self, op: &str, params: Value, progress: &Progress) -> ToolResult {
+        match self.request_marking(op, params.clone(), progress).await {
             Err(error) if ending(&error) == Some(Ending::StartingOver) => {
+                progress.clear();
                 tokio::time::sleep(self.restart_wait).await;
-                self.request(op, params).await
+                self.request_marking(op, params, progress).await
             }
             answered => answered,
         }
@@ -350,6 +385,18 @@ fn halves(
     tokio::io::split(stream)
 }
 
+/// Whether `line` is one whole answer: it ended with its line break, and it is an answer that
+/// [`read_answer`] takes as the service's own words.
+fn is_a_whole_answer(line: &str) -> bool {
+    let Ok(answer) = serde_json::from_str::<Value>(line) else { return false };
+    line.ends_with('\n')
+        && match answer.get("ok").and_then(Value::as_bool) {
+            Some(true) => answer.get("result").is_some(),
+            Some(false) => answer.get("error").and_then(ToolError::from_json).is_some(),
+            None => false,
+        }
+}
+
 /// What an answer line says.
 fn read_answer(line: &str) -> ToolResult {
     let unreadable =
@@ -377,6 +424,7 @@ fn invalid(message: impl Into<String>) -> ToolError {
 #[cfg(unix)]
 mod tests {
     use super::*;
+    use crate::cli::testing::Scratch;
 
     fn echo() -> Ops {
         Ops::new([
@@ -476,10 +524,12 @@ mod tests {
         crate::cli::testing::async_stand_in(socket, answers.into_iter().map(Some).collect(), true)
     }
 
-    fn scratch_socket(name: &str) -> (PathBuf, PathBuf) {
-        let folder = std::env::temp_dir().join(format!("tw-{}-{name}", std::process::id()));
-        std::fs::create_dir_all(&folder).unwrap();
-        (folder.join("s.sock"), folder)
+    /// A socket's path in a folder of its own. The folder is emptied when it is made and removed when it is
+    /// dropped, so hold it as long as the socket is used: a later run can have this one's process number, and
+    /// a socket file left behind would stand in the way of its stand-in.
+    fn scratch_socket(name: &str) -> (PathBuf, Scratch) {
+        let scratch = Scratch::new(name);
+        (scratch.0.join("s.sock"), scratch)
     }
 
     #[test]
@@ -503,7 +553,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_request_refused_because_the_service_starts_over_is_asked_once_more_after_the_wait() {
-        let (socket, folder) = scratch_socket("restart");
+        let (socket, _folder) = scratch_socket("restart");
         let ok = answer_line(Ok(json!({"left": true})));
         let seen = stand_in(&socket, vec![answer_line(Err(refusal(Ending::StartingOver))), ok]);
         let asked = tokio::time::Instant::now();
@@ -514,7 +564,7 @@ mod tests {
 
         // A service that is still starting over answers the second ask: that
         // is the answer, and there is no third.
-        let (socket, _) = scratch_socket("restart-twice");
+        let (socket, _twice) = scratch_socket("restart-twice");
         let seen = stand_in(&socket, vec![answer_line(Err(refusal(Ending::StartingOver)))]);
         let answer = Client::at(&socket)
             .waiting(Duration::from_millis(5))
@@ -522,17 +572,15 @@ mod tests {
             .await;
         assert_eq!(ending(&answer.unwrap_err()), Some(Ending::StartingOver));
         assert_eq!(seen.load(std::sync::atomic::Ordering::SeqCst), 2);
-        let _ = std::fs::remove_dir_all(&folder);
     }
 
     #[tokio::test(start_paused = true)]
     async fn a_request_refused_because_the_service_stops_is_not_asked_again() {
-        let (socket, folder) = scratch_socket("stop");
+        let (socket, _folder) = scratch_socket("stop");
         let seen = stand_in(&socket, vec![answer_line(Err(refusal(Ending::Stopping)))]);
         let answer = Client::at(&socket).request_through_restart("status", json!({})).await;
         assert_eq!(ending(&answer.unwrap_err()), Some(Ending::Stopping));
         assert_eq!(seen.load(std::sync::atomic::Ordering::SeqCst), 1);
-        let _ = std::fs::remove_dir_all(&folder);
     }
 
     #[tokio::test(start_paused = true)]
@@ -547,12 +595,11 @@ mod tests {
             ("unreadable", vec![Some("not an answer".to_string()), Some(ok.clone())], ErrorCode::Internal),
             ("stopping", vec![Some(stopping), Some(ok)], ErrorCode::ServerUnreachable),
         ] {
-            let (socket, folder) = scratch_socket(name);
+            let (socket, _folder) = scratch_socket(name);
             let seen = crate::cli::testing::async_stand_in(&socket, script, true);
             let answer = Client::at(&socket).request_through_restart("status", json!({})).await;
             assert_eq!(answer.unwrap_err().code, code, "{name}");
             assert_eq!(seen.load(std::sync::atomic::Ordering::SeqCst), 1, "{name}: asked again");
-            let _ = std::fs::remove_dir_all(&folder);
         }
     }
 }

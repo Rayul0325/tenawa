@@ -19,18 +19,20 @@
 //! failed). Both are turned off here.
 
 use super::here::{
-    Here, address_not_taken_out, address_not_written, by_hand_text, maker_word, record_unreadable_sentence,
-    settings_unusable, turned_off_sentence, update_settings,
+    Here, address_not_taken_out, address_not_written, by_hand_text, level_refusal, maker_word,
+    record_unreadable_sentence, settings_unusable, turned_off_sentence, update_settings,
 };
 use super::status::{shown_main_address, shown_outside_address};
 use super::{App, CommandSpec, EXIT_FAILED, EXIT_OK, Out, said};
 use crate::lang::{Lang, Words};
 use clap::{Arg, ArgMatches};
+use std::path::Path;
 use tenawa_setup::address::{
-    behind_hand_made_set, hand_made_off_by_hand, off_by_hand, recorded_checked, turn_off, turn_off_recorded,
+    behind_hand_made_set, cloudflare_offered, hand_made_off_by_hand, off_by_hand, recorded_checked, turn_off,
+    turn_off_recorded,
 };
-use tenawa_setup::made::forget_no_address;
-use tenawa_setup::{OffFailure, Place, TurnedOff, outside_address};
+use tenawa_setup::made::{RECORD_FILE, forget_no_address};
+use tenawa_setup::{OffFailure, Os, Place, TurnedOff, outside_address};
 use tenawa_store::{AddressSource, OutsideAddress, Role, Settings};
 
 pub fn command() -> CommandSpec {
@@ -84,6 +86,12 @@ pub(crate) fn refused_on_member(settings: &Settings, lang: Lang) -> Option<Strin
 }
 
 fn run(app: &App<'_>, matches: &ArgMatches, out: &mut Out<'_>) -> u8 {
+    // Windows: not in an elevated window, as `setup` and `uninstall` are not (decision 0102): it
+    // runs the tunnel program it finds on PATH.
+    if let Some(refusal) = level_refusal(app.process, "address", app.lang) {
+        out.complain(&refusal);
+        return EXIT_FAILED;
+    }
     let text = matches.get_one::<String>("address").cloned().unwrap_or_default();
     // Refused here, before anything is looked at or changed.
     let address = match outside_address(&text) {
@@ -176,7 +184,7 @@ pub(crate) fn turn_off_old(
     let mut off = OldOff { remarks: Vec::new(), gone: false };
     if let Some(old) = settings.outside.as_ref().filter(|old| Some(old.made_by) != keep) {
         let mut turned = turn_off(place, old, port);
-        // An address that was there before setup (and so is left on) may be
+        // An address setup has no record of (and so leaves as it is) may be
         // the person's hand-made set of three Tailscale lines: then all
         // three are named for turning off by hand, not only the one the
         // address says. (One read-only look at the status.)
@@ -185,11 +193,21 @@ pub(crate) fn turn_off_old(
         }
         if let TurnedOff::Failed(why) = &turned {
             let by_hand = by_hand_text(lang, &off_by_hand(place, old));
-            return Err(not_off_sentence(lang, &old.address, why, &by_hand));
+            return Err(not_off_sentence(
+                lang,
+                place.platform.os,
+                &old.address,
+                why,
+                &by_hand,
+                &place.dirs.data.join(RECORD_FILE),
+            ));
         }
         off.gone =
             matches!(turned, TurnedOff::Off { .. } | TurnedOff::LeftAlone | TurnedOff::LeftOnUnknown(_));
         off.remarks.extend(turned_off_sentence(lang, &turned));
+        // Windows: a tunnel behind a Cloudflare address (of settings copied from another
+        // computer) is not stopped by taking the address out, and that is said.
+        off.remarks.extend(tunnel_not_stopped(lang, place.platform.os, old).map(str::to_string));
     }
     // What only the setup record still names.
     let in_settings = settings.outside.as_ref().map(|outside| outside.made_by);
@@ -199,11 +217,32 @@ pub(crate) fn turn_off_old(
         }
         let turned = turn_off_recorded(place, kind, port);
         if let TurnedOff::Failed(why) = &turned {
-            return Err(left_on_sentence(lang, kind, why, &by_hand_text(lang, &by_hand)));
+            let record = place.dirs.data.join(RECORD_FILE);
+            return Err(left_on_sentence(
+                lang,
+                place.platform.os,
+                kind,
+                why,
+                &by_hand_text(lang, &by_hand),
+                &record,
+            ));
         }
         off.remarks.extend(turned_off_sentence(lang, &turned));
     }
     Ok(off)
+}
+
+/// What is added when the address a Cloudflare tunnel was made for is taken out of the settings,
+/// or another is put in its place, on a computer that sets none up (Windows): the tunnel is not
+/// stopped by it.
+fn tunnel_not_stopped(lang: Lang, os: Os, old: &OutsideAddress) -> Option<&'static str> {
+    if old.made_by != AddressSource::Cloudflare || cloudflare_offered(os) {
+        return None;
+    }
+    Some(lang.pick(
+        "tenawa on Windows does not stop a Cloudflare tunnel: one that may still run for the earlier Cloudflare address is not stopped by this.",
+        "윈도우의 tenawa 는 Cloudflare 터널을 끄지 않습니다. 이전 Cloudflare 주소의 터널이 아직 돌고 있다면 이것으로 멈추지 않습니다.",
+    ))
 }
 
 /// What is said when the tunnel setup turned on for the address in the
@@ -212,7 +251,14 @@ pub(crate) fn turn_off_old(
 /// is known ([`said::still_on`]); otherwise that it may be. Where its entry
 /// is unloaded and only the entry's file is left, it is off, and something
 /// was changed: that is said as it is.
-fn not_off_sentence(lang: Lang, address: &str, why: &OffFailure, by_hand: &str) -> String {
+fn not_off_sentence(
+    lang: Lang,
+    os: Os,
+    address: &str,
+    why: &OffFailure,
+    by_hand: &str,
+    record: &Path,
+) -> String {
     // (The address is the one of the settings: only a plain one is printed.)
     let address = &shown_outside_address(lang, address);
     let (reason, still_on) = (said::off_failure(lang, why), said::still_on(lang, why));
@@ -226,6 +272,27 @@ fn not_off_sentence(lang: Lang, address: &str, why: &OffFailure, by_hand: &str) 
             ),
         };
     }
+    if let Some(way) = way_out(lang, os, why, by_hand, record) {
+        return match lang {
+            Lang::En => format!(
+                "the tunnel setup turned on for {address} could not be turned off ({reason}). It may still be on, so it stays in the settings and nothing was changed. {way}"
+            ),
+            Lang::Ko => format!(
+                "준비 명령이 {address} 에 켠 터널을 끄지 못했습니다 ({reason}). 아직 켜져 있을 수 있어 설정에 그대로 두었고 아무것도 바꾸지 않았습니다. {way}"
+            ),
+        };
+    }
+    if let OffFailure::NotConfirmed(seen) = why {
+        let seen = tenawa_setup::address::ended(seen);
+        return match lang {
+            Lang::En => format!(
+                "the tunnel setup turned on for {address} was told to turn off, and whether it is off could not be seen ({seen}). It may still be on, so it stays in the settings: run this again when Tailscale answers, or turn it off by hand and run this again. By hand: {by_hand}"
+            ),
+            Lang::Ko => format!(
+                "준비 명령이 {address} 에 켠 터널을 끄라고 했지만 꺼졌는지 확인하지 못했습니다 ({seen}). 아직 켜져 있을 수 있으므로 설정에 그대로 두었습니다. Tailscale 이 답하게 된 뒤 다시 실행하거나, 직접 끄고 다시 실행하세요. 직접 끄려면: {by_hand}"
+            ),
+        };
+    }
     match lang {
         Lang::En => format!(
             "the tunnel setup turned on for {address} could not be turned off ({reason}). It {still_on}, so it stays in the settings and nothing was changed: run this again when that is fixed, or turn it off by hand and run this again. By hand: {by_hand}"
@@ -236,12 +303,50 @@ fn not_off_sentence(lang: Lang, address: &str, why: &OffFailure, by_hand: &str) 
     }
 }
 
+/// The way on where Tailscale is out of reach (not found, or signed out or switched off): first the way back to it, and for a person who is done
+/// with Tailscale here the two lines of the setup record to delete, with what is given up.
+fn way_out(lang: Lang, os: Os, why: &OffFailure, by_hand: &str, record: &Path) -> Option<String> {
+    let record = record.display();
+    // Windows: where the Tailscale app keeps its command, for a PATH that does not hold it.
+    let folder = match (os, lang) {
+        (Os::Windows, Lang::En) => {
+            " (it is usually in C:\\Program Files\\Tailscale: add that folder to PATH and open a new window)"
+        }
+        (Os::Windows, Lang::Ko) => {
+            "(보통 C:\\Program Files\\Tailscale 에 있습니다. 그 폴더를 PATH 에 더하고 새 창을 여세요)"
+        }
+        _ => "",
+    };
+    match (why, lang) {
+        (OffFailure::NotInstalled("tailscale"), Lang::En) => Some(format!(
+            "If Tailscale is still installed here, make the `tailscale` command findable again{folder}, then run the same tenawa command again. To turn it off yourself instead, by hand: {by_hand} If you removed Tailscale and will not install it again: open the file {record}, delete the lines that start with `funnel` and `funnel-to`, then run the same command again. tenawa then no longer knows of this address. If you install Tailscale again later, run `tailscale funnel status`: the address may be public again."
+        )),
+        (OffFailure::NotInstalled("tailscale"), Lang::Ko) => Some(format!(
+            "이 컴퓨터에 Tailscale 이 아직 있다면 `tailscale` 명령을 다시 찾을 수 있게{folder} 한 뒤 같은 tenawa 명령을 다시 실행하세요. 직접 끄려면: {by_hand} Tailscale 을 지웠고 다시 설치하지 않는다면 {record} 파일을 열어 `funnel` 과 `funnel-to` 로 시작하는 줄을 지우고 같은 명령을 다시 실행하세요. 그러면 tenawa 는 이 주소를 더는 알지 못합니다. 나중에 Tailscale 을 다시 설치하면 `tailscale funnel status` 를 확인하세요. 주소가 다시 인터넷에 열려 있을 수 있습니다."
+        )),
+        (OffFailure::TailscaleNotRunning(_), Lang::En) => Some(format!(
+            "First sign in to Tailscale and switch it on, then run the same tenawa command again. If you will never use Tailscale on this computer again: open the file {record}, delete the lines that start with `funnel` and `funnel-to`, then run the same command again. tenawa then no longer knows of this address, and it can be public again if Tailscale is signed in again."
+        )),
+        (OffFailure::TailscaleNotRunning(_), Lang::Ko) => Some(format!(
+            "먼저 Tailscale 에 로그인해 켠 뒤 같은 tenawa 명령을 다시 실행하세요. 이 컴퓨터에서 Tailscale 을 다시는 쓰지 않는다면 {record} 파일을 열어 `funnel` 과 `funnel-to` 로 시작하는 줄을 지우고 같은 명령을 다시 실행하세요. 그러면 tenawa 는 이 주소를 더는 알지 못하고, Tailscale 에 다시 로그인하면 주소가 다시 인터넷에 열릴 수 있습니다."
+        )),
+        _ => None,
+    }
+}
+
 /// What is said when something an earlier run turned on, which only the
 /// setup record names, could not be turned off (`why`). That it is still
 /// on is said only where that is known ([`said::still_on`]); otherwise
 /// that it may be. Where its entry is unloaded and only the entry's file
 /// is left, it is off, and something was changed: that is said as it is.
-fn left_on_sentence(lang: Lang, kind: AddressSource, why: &OffFailure, by_hand: &str) -> String {
+fn left_on_sentence(
+    lang: Lang,
+    os: Os,
+    kind: AddressSource,
+    why: &OffFailure,
+    by_hand: &str,
+    record: &Path,
+) -> String {
     let maker = maker_word(kind);
     let (reason, still_on) = (said::off_failure(lang, why), said::still_on(lang, why));
     if let OffFailure::EntryFileLeft(_) = why {
@@ -251,6 +356,27 @@ fn left_on_sentence(lang: Lang, kind: AddressSource, why: &OffFailure, by_hand: 
             ),
             Lang::Ko => format!(
                 "이전 준비 명령이 켠 {maker} (그 주소는 설정에 적히지 못했습니다) 은 지금 꺼져 있지만 끝까지 걷어 내지는 못했습니다. 자동 시작 등록의 파일을 지우지 못했습니다 ({reason}). 그래서 준비 기록에 그대로 두었습니다. 그 문제를 고친 뒤 다시 실행하거나, 등록을 직접 걷어 내고 다시 실행하세요. 직접 걷어 내려면: {by_hand}"
+            ),
+        };
+    }
+    if let Some(way) = way_out(lang, os, why, by_hand, record) {
+        return match lang {
+            Lang::En => format!(
+                "the {maker} an earlier run of setup turned on (its address never reached the settings) could not be turned off ({reason}). It may still be on, so it stays in the setup record and nothing was changed. {way}"
+            ),
+            Lang::Ko => format!(
+                "이전 준비 명령이 켠 {maker} (그 주소는 설정에 적히지 못했습니다) 을 끄지 못했습니다 ({reason}). 아직 켜져 있을 수 있어 준비 기록에 그대로 두었고 아무것도 바꾸지 않았습니다. {way}"
+            ),
+        };
+    }
+    if let OffFailure::NotConfirmed(seen) = why {
+        let seen = tenawa_setup::address::ended(seen);
+        return match lang {
+            Lang::En => format!(
+                "the {maker} an earlier run of setup turned on (its address never reached the settings) was told to turn off, and whether it is off could not be seen ({seen}). It may still be on, so it stays in the setup record: run this again when Tailscale answers, or turn it off by hand and run this again. By hand: {by_hand}"
+            ),
+            Lang::Ko => format!(
+                "이전 준비 명령이 켠 {maker} (그 주소는 설정에 적히지 못했습니다) 을 끄라고 했지만 꺼졌는지 확인하지 못했습니다 ({seen}). 아직 켜져 있을 수 있으므로 준비 기록에 그대로 두었습니다. Tailscale 이 답하게 된 뒤 다시 실행하거나, 직접 끄고 다시 실행하세요. 직접 끄려면: {by_hand}"
             ),
         };
     }
@@ -308,6 +434,7 @@ mod tests {
     use super::*;
     use tenawa_setup::AddressError;
 
+    const RECORD: &str = "/h/.local/share/tenawa/setup-made";
     const SECRET_ADDRESS: &str = "https://user:fake-pass-word@main.example/?key=fake-key-word";
 
     #[test]
@@ -336,9 +463,32 @@ mod tests {
             OffFailure::EntryFileLeft("permission denied".to_string()),
         ] {
             for lang in [Lang::En, Lang::Ko] {
-                let said = not_off_sentence(lang, SECRET_ADDRESS, &why, "tailscale funnel off");
+                let said = not_off_sentence(
+                    lang,
+                    Os::MacOs,
+                    SECRET_ADDRESS,
+                    &why,
+                    "tailscale funnel off",
+                    Path::new(RECORD),
+                );
                 assert!(!said.contains("fake-") && !said.contains("main.example"), "{said}");
                 assert!(said.contains(super::super::status::not_usable_address(lang)), "{said}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_tunnel_left_running_is_told_on_windows_alone() {
+        let address = |made_by| OutsideAddress { address: "https://me.example".to_string(), made_by };
+        let cloudflare = address(AddressSource::Cloudflare);
+        for lang in [Lang::En, Lang::Ko] {
+            assert!(tunnel_not_stopped(lang, Os::Windows, &cloudflare).is_some());
+            // A Mac or a Linux computer stops its own tunnel and is never told about Windows.
+            for os in [Os::MacOs, Os::Linux] {
+                assert_eq!(tunnel_not_stopped(lang, os, &cloudflare), None, "{os:?}");
+            }
+            for made_by in [AddressSource::Manual, AddressSource::Tailscale] {
+                assert_eq!(tunnel_not_stopped(lang, Os::Windows, &address(made_by)), None);
             }
         }
     }
@@ -408,20 +558,34 @@ mod tests {
         // Tailscale said that the funnel is on, and did not turn it off: it is on.
         let refused = OffFailure::NotTurnedOff("Tailscale is stopped.".to_string());
         assert_eq!(
-            not_off_sentence(Lang::En, address, &refused, by_hand),
+            not_off_sentence(Lang::En, Os::MacOs, address, &refused, by_hand, Path::new(RECORD)),
             "the tunnel setup turned on for https://t.example.com could not be turned off (Tailscale did not turn Funnel off: Tailscale is stopped). It is still on, so it stays in the settings and nothing was changed: run this again when that is fixed, or turn it off by hand and run this again. By hand: `tailscale funnel --https=443 off`."
         );
         assert!(
-            not_off_sentence(Lang::Ko, address, &refused, by_hand)
+            not_off_sentence(Lang::Ko, Os::MacOs, address, &refused, by_hand, Path::new(RECORD))
                 .contains("). 아직 켜져 있으므로 설정에 그대로 두었고")
         );
         assert!(
-            left_on_sentence(Lang::En, AddressSource::Tailscale, &refused, by_hand)
-                .contains("). It is still on, so it stays in the setup record and nothing was changed: ")
+            left_on_sentence(
+                Lang::En,
+                Os::MacOs,
+                AddressSource::Tailscale,
+                &refused,
+                by_hand,
+                Path::new(RECORD)
+            )
+            .contains("). It is still on, so it stays in the setup record and nothing was changed: ")
         );
         assert!(
-            left_on_sentence(Lang::Ko, AddressSource::Tailscale, &refused, by_hand)
-                .contains("). 아직 켜져 있으므로 준비 기록에 그대로 두었고")
+            left_on_sentence(
+                Lang::Ko,
+                Os::MacOs,
+                AddressSource::Tailscale,
+                &refused,
+                by_hand,
+                Path::new(RECORD)
+            )
+            .contains("). 아직 켜져 있으므로 준비 기록에 그대로 두었고")
         );
 
         // The tunnel's entry could not be taken away (it is in place, and loads at the next
@@ -433,51 +597,166 @@ mod tests {
         let not_known = [
             entry_left(LoaderProblem::NotFound("launchctl")),
             entry_left(LoaderProblem::Said("`launchctl bootout x` failed: busy".to_string())),
-            OffFailure::NotInstalled("tailscale"),
             OffFailure::NotAsked("Tailscale is stopped.".to_string()),
         ];
         assert_eq!(
-            not_off_sentence(Lang::En, address, &not_known[0], by_hand),
+            not_off_sentence(Lang::En, Os::MacOs, address, &not_known[0], by_hand, Path::new(RECORD)),
             "the tunnel setup turned on for https://t.example.com could not be turned off (the auto-start entry `tenawa.tunnel` could not be unloaded (`launchctl` was not found on PATH), so it was left as it is). It may still be on, so it stays in the settings and nothing was changed: run this again when that is fixed, or turn it off by hand and run this again. By hand: `tailscale funnel --https=443 off`."
         );
         for why in &not_known {
-            let english = not_off_sentence(Lang::En, address, why, by_hand);
+            let english = not_off_sentence(Lang::En, Os::MacOs, address, why, by_hand, Path::new(RECORD));
             assert!(
                 english
                     .contains("). It may still be on, so it stays in the settings and nothing was changed: ")
                     && !english.contains("is still on"),
                 "{english}"
             );
-            let korean = not_off_sentence(Lang::Ko, address, why, by_hand);
+            let korean = not_off_sentence(Lang::Ko, Os::MacOs, address, why, by_hand, Path::new(RECORD));
             assert!(korean.contains("). 아직 켜져 있을 수 있으므로 설정에 그대로 두었고"), "{korean}");
-            let english = left_on_sentence(Lang::En, AddressSource::Cloudflare, why, by_hand);
+            let english = left_on_sentence(
+                Lang::En,
+                Os::MacOs,
+                AddressSource::Cloudflare,
+                why,
+                by_hand,
+                Path::new(RECORD),
+            );
             assert!(
                 english.contains(
                     "). It may still be on, so it stays in the setup record and nothing was changed: "
                 ) && !english.contains("is still on"),
                 "{english}"
             );
-            let korean = left_on_sentence(Lang::Ko, AddressSource::Cloudflare, why, by_hand);
+            let korean = left_on_sentence(
+                Lang::Ko,
+                Os::MacOs,
+                AddressSource::Cloudflare,
+                why,
+                by_hand,
+                Path::new(RECORD),
+            );
             assert!(korean.contains("). 아직 켜져 있을 수 있으므로 준비 기록에 그대로 두었고"), "{korean}");
+        }
+
+        // Tailscale out of reach: the way back to it first, then the two lines to delete by hand and
+        // what is given up; no command to type that would not help.
+        for why in
+            [OffFailure::NotInstalled("tailscale"), OffFailure::TailscaleNotRunning("NeedsLogin".to_string())]
+        {
+            for (lang, words) in [
+                (Lang::En, ["run the same tenawa command again", "`funnel` and `funnel-to`", "public again"]),
+                (
+                    Lang::Ko,
+                    ["같은 tenawa 명령을 다시 실행하세요", "`funnel` 과 `funnel-to`", "다시 인터넷에"],
+                ),
+            ] {
+                for said in [
+                    not_off_sentence(lang, Os::MacOs, address, &why, by_hand, Path::new(RECORD)),
+                    left_on_sentence(
+                        lang,
+                        Os::MacOs,
+                        AddressSource::Tailscale,
+                        &why,
+                        by_hand,
+                        Path::new(RECORD),
+                    ),
+                ] {
+                    let first = said.find(words[0]).unwrap_or_else(|| panic!("{said}"));
+                    assert!(
+                        said.find(words[1]).is_some_and(|at| at > first) && said.contains(words[2]),
+                        "{said}"
+                    );
+                    assert!(said.contains(RECORD), "{said}");
+                    // Signed out or switched off, the command by hand does not help either.
+                    let by_hand_helps = matches!(why, OffFailure::NotInstalled(_));
+                    assert_eq!(said.contains(by_hand), by_hand_helps, "{said}");
+                }
+            }
+        }
+
+        // On Windows a Tailscale that is not on PATH has a usual folder, and it is named there
+        // only.
+        let gone = OffFailure::NotInstalled("tailscale");
+        let folder = r"C:\Program Files\Tailscale";
+        for lang in [Lang::En, Lang::Ko] {
+            for (os, named) in [(Os::Windows, true), (Os::MacOs, false), (Os::Linux, false)] {
+                for said in [
+                    not_off_sentence(lang, os, address, &gone, by_hand, Path::new(RECORD)),
+                    left_on_sentence(lang, os, AddressSource::Tailscale, &gone, by_hand, Path::new(RECORD)),
+                ] {
+                    assert_eq!(said.contains(folder), named, "{os:?}: {said}");
+                }
+            }
+        }
+
+        // The command was run and what it did could not be seen: neither "could not be turned
+        // off" nor "nothing was changed" is known.
+        let unseen = OffFailure::NotConfirmed("Tailscale is stopped.".to_string());
+        for (english, korean) in [
+            (
+                not_off_sentence(Lang::En, Os::MacOs, address, &unseen, by_hand, Path::new(RECORD)),
+                not_off_sentence(Lang::Ko, Os::MacOs, address, &unseen, by_hand, Path::new(RECORD)),
+            ),
+            (
+                left_on_sentence(
+                    Lang::En,
+                    Os::MacOs,
+                    AddressSource::Tailscale,
+                    &unseen,
+                    by_hand,
+                    Path::new(RECORD),
+                ),
+                left_on_sentence(
+                    Lang::Ko,
+                    Os::MacOs,
+                    AddressSource::Tailscale,
+                    &unseen,
+                    by_hand,
+                    Path::new(RECORD),
+                ),
+            ),
+        ] {
+            assert!(english.contains("could not be seen (Tailscale is stopped)"), "{english}");
+            assert!(english.contains("It may still be on") && english.contains(by_hand), "{english}");
+            assert!(
+                !english.contains("nothing was changed") && !english.contains("could not be turned off"),
+                "{english}"
+            );
+            assert!(korean.contains("꺼졌는지 확인하지 못했습니다 (Tailscale is stopped)"), "{korean}");
+            assert!(!korean.contains("바꾸지 않았") && !korean.contains("끄지 못했습니다"), "{korean}");
         }
 
         // The entry is unloaded and only its file could not be deleted: the tunnel is off,
         // and something was changed. Neither "still on" nor "nothing was changed" is said.
         let file_left = OffFailure::EntryFileLeft("/h/tenawa.tunnel.plist: Permission denied".to_string());
         assert_eq!(
-            not_off_sentence(Lang::En, address, &file_left, "x"),
+            not_off_sentence(Lang::En, Os::MacOs, address, &file_left, "x", Path::new(RECORD)),
             "the tunnel setup turned on for https://t.example.com is off now, but could not be taken away completely: the file of its auto-start entry could not be deleted (/h/tenawa.tunnel.plist: Permission denied). So it stays in the settings: run this again when that is fixed, or take the entry away by hand and run this again. By hand: x"
         );
         assert_eq!(
-            left_on_sentence(Lang::En, AddressSource::Cloudflare, &file_left, "x"),
+            left_on_sentence(
+                Lang::En,
+                Os::MacOs,
+                AddressSource::Cloudflare,
+                &file_left,
+                "x",
+                Path::new(RECORD)
+            ),
             "the Cloudflare Tunnel an earlier run of setup turned on (its address never reached the settings) is off now, but could not be taken away completely: the file of its auto-start entry could not be deleted (/h/tenawa.tunnel.plist: Permission denied). So it stays in the setup record: run this again when that is fixed, or take the entry away by hand and run this again. By hand: x"
         );
         assert_eq!(
-            not_off_sentence(Lang::Ko, address, &file_left, "x"),
+            not_off_sentence(Lang::Ko, Os::MacOs, address, &file_left, "x", Path::new(RECORD)),
             "준비 명령이 https://t.example.com 에 켠 터널은 지금 꺼져 있지만 끝까지 걷어 내지는 못했습니다. 자동 시작 등록의 파일을 지우지 못했습니다 (/h/tenawa.tunnel.plist: Permission denied). 그래서 설정에 그대로 두었습니다. 그 문제를 고친 뒤 다시 실행하거나, 등록을 직접 걷어 내고 다시 실행하세요. 직접 걷어 내려면: x"
         );
         assert_eq!(
-            left_on_sentence(Lang::Ko, AddressSource::Cloudflare, &file_left, "x"),
+            left_on_sentence(
+                Lang::Ko,
+                Os::MacOs,
+                AddressSource::Cloudflare,
+                &file_left,
+                "x",
+                Path::new(RECORD)
+            ),
             "이전 준비 명령이 켠 Cloudflare Tunnel (그 주소는 설정에 적히지 못했습니다) 은 지금 꺼져 있지만 끝까지 걷어 내지는 못했습니다. 자동 시작 등록의 파일을 지우지 못했습니다 (/h/tenawa.tunnel.plist: Permission denied). 그래서 준비 기록에 그대로 두었습니다. 그 문제를 고친 뒤 다시 실행하거나, 등록을 직접 걷어 내고 다시 실행하세요. 직접 걷어 내려면: x"
         );
     }

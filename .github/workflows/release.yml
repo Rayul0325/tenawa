@@ -1,7 +1,7 @@
 name: release-build
 
-# Builds the tenawa program for macOS and Linux, packs each build as an
-# archive with its checksum, and keeps the results as artifacts of this run.
+# Builds the tenawa program for macOS, Linux and Windows (x64), packs each build
+# as an archive with its checksum, and keeps the results as artifacts of this run.
 #
 # That is all it does. It creates no release and no tag, and uploads to no
 # registry and no tap: those are the owner's steps, by hand. A test
@@ -41,11 +41,24 @@ jobs:
           - target: aarch64-unknown-linux-musl
             os: ubuntu-24.04-arm
             runs_here: true
+          # Windows x64, for the npm package alone. The install script refuses
+          # there, so the step that installs is left out (runs_here: false).
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+            runs_here: false
+            suffix: .exe
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
     env:
       TARGET: ${{ matrix.target }}
       VERSION: ${{ inputs.version }}
+      SUFFIX: ${{ matrix.suffix }}
+      # The Windows build carries the Visual C++ runtime inside itself, so that a
+      # computer without it can start the program. Read for that target only.
+      CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: "-C target-feature=+crt-static"
       # The C parts (the `ring` package) of the static Linux builds.
       CC_x86_64_unknown_linux_musl: musl-gcc
       CC_aarch64_unknown_linux_musl: musl-gcc
@@ -57,7 +70,8 @@ jobs:
           rustup target add "$TARGET"
       - name: The requested version is the workspace version
         run: |
-          actual="$(cargo metadata --locked --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "tenawa") | .version')"
+          # On Windows jq may end its lines with CRLF, and $(...) keeps the CR.
+          actual="$(cargo metadata --locked --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "tenawa") | .version' | tr -d '\r')"
           if [ "$VERSION" != "$actual" ]; then
             echo "::error::asked to build $VERSION, but the workspace is at $actual"
             exit 1
@@ -74,10 +88,33 @@ jobs:
         run: cargo build --release --locked --target "$TARGET" -p tenawa
       - name: What was built
         run: |
-          ls -l "target/$TARGET/release/tenawa"
-          file "target/$TARGET/release/tenawa"
+          ls -l "target/$TARGET/release/tenawa$SUFFIX"
+          file "target/$TARGET/release/tenawa$SUFFIX"
+      - name: The built program imports no Visual C++ runtime
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $dumpbin = & $vswhere -latest -products * -find 'VC\Tools\MSVC\**\bin\Hostx64\x64\dumpbin.exe' | Select-Object -First 1
+          if (-not $dumpbin) { Write-Output "::error::dumpbin was not found"; exit 1 }
+          $said = & $dumpbin /nologo /dependents "target\$env:TARGET\release\tenawa.exe"
+          if ($LASTEXITCODE -ne 0) { Write-Output "::error::dumpbin ended with $LASTEXITCODE"; exit 1 }
+          $names = @($said | ForEach-Object { $_.Trim() } | Where-Object { $_ -match '^\S+\.dll$' })
+          $names | ForEach-Object { Write-Output "imports: $_" }
+          # A list that was not read must not pass as a list without the runtime.
+          if ($names -notcontains 'KERNEL32.dll') { Write-Output "::error::the import list was not read"; exit 1 }
+          $runtime = @($names | Where-Object { $_ -match '^(VCRUNTIME|MSVCP)' })
+          if ($runtime.Count -gt 0) { Write-Output "::error::the program imports $($runtime -join ', ')"; exit 1 }
+      - name: The built program reports the version
+        if: runner.os == 'Windows'
+        run: |
+          reported="$("target/$TARGET/release/tenawa.exe" --version)"
+          if [ "$reported" != "tenawa $VERSION" ]; then
+            echo "::error::the built program reports '$reported', not 'tenawa $VERSION'"
+            exit 1
+          fi
       - name: Pack
-        run: sh dist/pack.sh "$TARGET" "target/$TARGET/release/tenawa" out
+        run: sh dist/pack.sh "$TARGET" "target/$TARGET/release/tenawa$SUFFIX" out
       - name: The install script installs this archive and the program reports the version
         if: matrix.runs_here
         run: |
@@ -96,7 +133,7 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-  # One artifact with everything a release needs: the four archives, their
+  # One artifact with everything a release needs: the five archives, their
   # checksum files and the combined SHA256SUMS.
   collect:
     needs: build

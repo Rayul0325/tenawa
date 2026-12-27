@@ -7,17 +7,15 @@
 mod common;
 mod create_support;
 
-use common::{START, app, at, cli};
+use common::{START, app, at, cli, eventually};
 use create_support::{
     LAUNCHER, ONPATH_PROGRAM, SpaceEngine, branches, clean_env, entries, git_repository, refused,
     stand_in_agents, standin_args, tools_knowing, worktrees, write_onpath_program,
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
-use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
 use tenawa_core::names::Dirs;
 use tenawa_core::{ErrorCode, StartMode, ToolResult};
 use tenawa_engine::{Engine, EngineExt, ListQuery, RunRequest, SocketEngine};
@@ -26,7 +24,6 @@ use tenawa_store::{HistoryQuery, Mark, Store};
 use tenawa_testkit::EngineSpace;
 use tenawa_tools::{Caller, Dispatcher, ManualClock, ToolContext};
 
-const PATIENCE: Duration = Duration::from_secs(20);
 const HOST: &str = "testbox";
 
 /// A prompt full of what a shell would act on.
@@ -122,22 +119,6 @@ impl Real {
             sessions.rows.into_iter().find(|row| row.id == id && ready(row))
         })
         .await
-    }
-}
-
-/// Poll `check` until it gives something, for at most [`PATIENCE`].
-async fn eventually<T, F, Fut>(what: &str, mut check: F) -> T
-where
-    F: FnMut() -> Fut,
-    Fut: Future<Output = Option<T>>,
-{
-    let started = Instant::now();
-    loop {
-        if let Some(value) = check().await {
-            return value;
-        }
-        assert!(started.elapsed() < PATIENCE, "timed out waiting for: {what}");
-        tokio::time::sleep(Duration::from_millis(25)).await;
     }
 }
 

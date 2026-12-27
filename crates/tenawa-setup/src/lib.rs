@@ -23,6 +23,7 @@
 //! |---|---|
 //! | [`engine`] | finds the engine, refuses one that is too old, installs the tested version after checking what was downloaded (its SHA-256, and on macOS the signature of its app bundle); picks `engine_start` from whether the Herdr app is there |
 //! | [`autostart`] | the launchd user agent (macOS) or systemd user unit (Linux) that runs `tenawa serve` |
+//! | [`run_value`] | Windows: the account's `Run` value that starts `tenawa serve --detach` at sign-in, written through `reg.exe` |
 //! | [`shellfile`] | the one capture line in the shell's start-up files |
 //! | [`address`] | the outside address: the `https://` rule, Tailscale Funnel, Cloudflare Tunnel, and turning off only what was turned on |
 //! | [`remove`] | deleting tenawa's own folders, never the engine |
@@ -38,8 +39,10 @@ pub mod boundary;
 pub mod engine;
 mod files;
 pub mod made;
+pub mod npm_path;
 pub mod place;
 pub mod remove;
+pub mod run_value;
 pub mod shellfile;
 
 pub use address::{
@@ -50,8 +53,12 @@ pub use autostart::{
     AutoStartError, Entry, EntryKind, Linger, Load, LoaderProblem, Registered, Unregistered,
 };
 pub use boundary::{Boundary, Call, FetchError, Ran, RunError, System, find_program};
-pub use engine::{EngineError, EngineThere, Signature, engine_there, ensure_engine, pick_engine_start};
+pub use engine::{
+    EngineError, EngineThere, HerdrApp, NotPlaced, Signature, drop_stale_placed, engine_cannot_be_placed,
+    engine_there, ensure_engine, look_for_herdr_app, pick_engine_start, still_placed,
+};
 pub use made::{Unreadable, UnreadableWhy};
+pub use npm_path::{CommandFolder, command_folder, npm_folder_off_path};
 pub use place::{Arch, Os, Place, Platform};
 pub use remove::{PurgeError, purge};
 pub use shellfile::{

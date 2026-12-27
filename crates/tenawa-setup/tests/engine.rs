@@ -16,12 +16,15 @@ use std::time::Duration;
 use support::{Fake, Scratch, failed, mode_of, said, write_program};
 use tenawa_core::EngineStart;
 use tenawa_core::engine::TESTED_VERSION;
+use tenawa_setup::EngineThere;
 use tenawa_setup::boundary::{file_url, is_program};
 use tenawa_setup::engine::{
     RELEASES_ENV, RELEASES_URL, herdr_app, install_dir, installs_app_bundle, sha256_hex,
 };
+use tenawa_setup::made::{PlacedAs, PlacedEntry, engine_placed, remember_engine_placed};
 use tenawa_setup::{
-    Call, EngineError, Os, Ran, RunError, Signature, System, engine_there, ensure_engine, pick_engine_start,
+    Call, EngineError, Os, Ran, RunError, Signature, System, drop_stale_placed, engine_there, ensure_engine,
+    pick_engine_start, still_placed,
 };
 
 const BUILD: &[u8] = b"\x1f\x8bthe engine build, as the release server has it";
@@ -695,7 +698,10 @@ fn what_cannot_be_fetched_or_put_in_place_is_said() {
     let env = scratch.env(&[]);
     let lookup = |key: &str| env.get(key).cloned();
     let stopped = ensure_engine(&scratch.place(&lookup, &fake, Os::Linux)).unwrap_err();
-    assert!(matches!(&stopped, EngineError::Install(said) if said.contains("it broke")), "{stopped:?}");
+    assert!(matches!(&stopped, EngineError::Placed { placed, .. } if !placed.is_empty()), "{stopped:?}");
+    let said = stopped.to_string();
+    assert!(said.contains("it broke") && said.contains("it was put there"), "{said}");
+    assert!(said.ends_with("it looks at that engine and downloads nothing."), "{said}");
     assert_eq!(stopped.found(), None, "it is not a program somebody had");
 }
 
@@ -994,4 +1000,161 @@ fn an_engine_that_is_not_on_path_is_found_in_the_installers_folder_hc_before_her
     }
     assert_eq!(engine_there(&place), Some(folder.join("herdr-core")));
     assert_eq!(untouched.runs(), Vec::<String>::new());
+}
+
+/// The entries of a list as (path below the home, kind), sorted.
+fn below_home(scratch: &Scratch, entries: &[PlacedEntry]) -> Vec<(String, &'static str)> {
+    let mut listed: Vec<(String, &str)> = entries
+        .iter()
+        .map(|entry| {
+            let kind = match &entry.was {
+                PlacedAs::File { sha256 } => {
+                    assert_eq!(*sha256, sha256_hex(&fs::read(&entry.path).unwrap()));
+                    "file"
+                }
+                PlacedAs::Link { to, sha256 } => {
+                    assert_eq!(Path::new(to), fs::read_link(&entry.path).unwrap());
+                    assert_eq!(*sha256, sha256_hex(&fs::read(&entry.path).unwrap()));
+                    "link"
+                }
+                PlacedAs::Folder => "folder",
+            };
+            (entry.path.strip_prefix(scratch.home()).unwrap().display().to_string(), kind)
+        })
+        .collect();
+    listed.sort();
+    listed
+}
+
+fn installed_on_linux(scratch: &Scratch) -> EngineThere {
+    install_programs(scratch);
+    let fake = Fake::new(all_well(false));
+    publish_for(&fake, RELEASES_URL, &sha256_hex(BUILD), "linux-aarch64");
+    let env = scratch.env(&[]);
+    let lookup = |key: &str| env.get(key).cloned();
+    ensure_engine(&scratch.place(&lookup, &fake, Os::Linux)).unwrap()
+}
+
+#[test]
+fn what_an_install_created_is_listed_and_what_was_there_is_not() {
+    // A home without the folders: they, the program and the link are all this run's.
+    let scratch = Scratch::new();
+    let there = installed_on_linux(&scratch);
+    assert_eq!(
+        below_home(&scratch, &there.placed),
+        [
+            (".local".to_string(), "folder"),
+            (".local/bin".to_string(), "folder"),
+            (".local/bin/hc".to_string(), "link"),
+            (".local/bin/herdr-core".to_string(), "file"),
+        ]
+    );
+    // The folder was there with something in it, and a `herdr-core` that is no program: none of them is
+    // this run's, though the last was written over.
+    let scratch = Scratch::new();
+    let folder = scratch.home().join(".local").join("bin");
+    fs::create_dir_all(&folder).unwrap();
+    fs::write(folder.join("other"), "theirs").unwrap();
+    fs::write(folder.join("herdr-core"), "a note of the person's").unwrap();
+    let there = installed_on_linux(&scratch);
+    assert_eq!(below_home(&scratch, &there.placed), [(".local/bin/hc".to_string(), "link")]);
+}
+
+#[test]
+fn only_what_is_still_as_it_was_placed_counts_and_nothing_without_the_program() {
+    let scratch = Scratch::new();
+    let placed = installed_on_linux(&scratch).placed;
+    let folder = scratch.home().join(".local").join("bin");
+    let names = |entries: &[PlacedEntry]| below_home(&scratch, entries).len();
+    assert_eq!(names(&still_placed(&placed, Os::Linux)), 4);
+    // The link leads elsewhere now: it is not named, the rest is.
+    fs::write(folder.join("elsewhere"), ENGINE).unwrap();
+    fs::remove_file(folder.join("hc")).unwrap();
+    std::os::unix::fs::symlink("elsewhere", folder.join("hc")).unwrap();
+    assert_eq!(names(&still_placed(&placed, Os::Linux)), 3);
+    // The program was replaced by another: nothing at all.
+    fs::write(folder.join("herdr-core"), "another engine").unwrap();
+    assert!(still_placed(&placed, Os::Linux).is_empty());
+    // Or it is a folder or a link where the file was, or gone, or cannot be read.
+    fs::remove_file(folder.join("herdr-core")).unwrap();
+    assert!(still_placed(&placed, Os::Linux).is_empty());
+    std::os::unix::fs::symlink("elsewhere", folder.join("herdr-core")).unwrap();
+    assert!(still_placed(&placed, Os::Linux).is_empty(), "a link with the same bytes is not the file");
+    fs::remove_file(folder.join("herdr-core")).unwrap();
+    write_program(&folder.join("herdr-core"), ENGINE);
+    assert_eq!(names(&still_placed(&placed, Os::Linux)), 3);
+    fs::set_permissions(folder.join("herdr-core"), std::os::unix::fs::PermissionsExt::from_mode(0o000))
+        .unwrap();
+    assert!(still_placed(&placed, Os::Linux).is_empty(), "what cannot be read does not count");
+}
+
+#[test]
+fn a_link_that_stands_for_the_program_is_gone_when_what_it_leads_to_changes() {
+    let scratch = Scratch::new();
+    let folder = scratch.home().join(".local").join("bin");
+    let bundle = scratch.home().join("bundle");
+    fs::create_dir_all(&folder).unwrap();
+    fs::write(&bundle, ENGINE).unwrap();
+    std::os::unix::fs::symlink(&bundle, folder.join("herdr-core")).unwrap();
+    let placed = [PlacedEntry {
+        path: folder.join("herdr-core"),
+        was: PlacedAs::Link { to: bundle.display().to_string(), sha256: sha256_hex(ENGINE.as_bytes()) },
+    }];
+    assert_eq!(still_placed(&placed, Os::MacOs), placed);
+    // `hc update` puts another program where the link leads.
+    fs::write(&bundle, "a newer engine").unwrap();
+    assert!(still_placed(&placed, Os::MacOs).is_empty());
+}
+
+#[test]
+fn lines_of_what_is_gone_or_changed_are_dropped_from_the_record() {
+    let scratch = Scratch::new();
+    let placed = installed_on_linux(&scratch).placed;
+    let env = scratch.env(&[]);
+    let lookup = |key: &str| env.get(key).cloned();
+    let fake = Fake::new(all_well(false));
+    let place = scratch.place(&lookup, &fake, Os::Linux);
+    remember_engine_placed(&place, &placed).unwrap();
+    drop_stale_placed(&place);
+    assert_eq!(engine_placed(&place), placed);
+    fs::write(scratch.home().join(".local/bin/herdr-core"), "another engine").unwrap();
+    drop_stale_placed(&place);
+    let mut left: Vec<PathBuf> = engine_placed(&place).into_iter().map(|entry| entry.path).collect();
+    left.sort();
+    // The program's line went, and so did the link's: it leads to other bytes now.
+    assert_eq!(left, [scratch.home().join(".local"), scratch.home().join(".local/bin")]);
+}
+
+/// A link that leads to a pipe is not as it was placed, and the pipe is never opened: opening one waits for
+/// somebody to write into it.
+#[test]
+fn what_is_behind_a_link_is_read_only_when_it_is_a_file() {
+    let scratch = Scratch::new();
+    let placed = installed_on_linux(&scratch).placed;
+    let folder = scratch.home().join(".local").join("bin");
+    let pipe = scratch.root().join("pipe");
+    assert!(Command::new("mkfifo").arg(&pipe).status().unwrap().success());
+    fs::remove_file(folder.join("hc")).unwrap();
+    std::os::unix::fs::symlink(&pipe, folder.join("hc")).unwrap();
+    let (done, waited) = std::sync::mpsc::channel();
+    std::thread::spawn(move || done.send(still_placed(&placed, Os::Linux).len()));
+    let named = waited.recv_timeout(Duration::from_secs(20)).expect("the pipe was opened");
+    assert_eq!(named, 3);
+}
+
+/// A folder of the program's name is not the program.
+#[test]
+fn a_folder_does_not_count_as_the_engines_program() {
+    let scratch = Scratch::new();
+    let folder = scratch.root().join("placed");
+    fs::create_dir_all(folder.join("herdr-core")).unwrap();
+    write_program(&folder.join("hc"), ENGINE);
+    let recorded = [
+        PlacedEntry { path: folder.join("herdr-core"), was: PlacedAs::Folder },
+        PlacedEntry {
+            path: folder.join("hc"),
+            was: PlacedAs::File { sha256: sha256_hex(ENGINE.as_bytes()) },
+        },
+    ];
+    assert!(still_placed(&recorded, Os::Linux).is_empty());
 }

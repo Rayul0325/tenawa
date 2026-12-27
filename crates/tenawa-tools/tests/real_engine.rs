@@ -5,12 +5,11 @@
 
 mod common;
 
-use common::{START, at, cli, open_store, screen_token, viewer};
+use common::{START, at, cli, eventually, open_store, screen_token, viewer};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
-use std::future::Future;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tenawa_agents::{AgentSet, USER_DIR_NAME};
 use tenawa_core::ErrorCode;
 use tenawa_core::names::Dirs;
@@ -20,7 +19,6 @@ use tenawa_testkit::EngineSpace;
 use tenawa_testkit::agent::{Report, TestAgent};
 use tenawa_tools::{Dispatcher, ManualClock, ToolContext, builtin_tools, engine_api};
 
-const PATIENCE: Duration = Duration::from_secs(20);
 const HOST: &str = "testbox";
 
 struct Real {
@@ -101,22 +99,6 @@ impl Real {
             ready(row).then(|| row.clone())
         })
         .await
-    }
-}
-
-/// Poll `check` until it gives something, for at most [`PATIENCE`].
-async fn eventually<T, F, Fut>(what: &str, mut check: F) -> T
-where
-    F: FnMut() -> Fut,
-    Fut: Future<Output = Option<T>>,
-{
-    let started = Instant::now();
-    loop {
-        if let Some(value) = check().await {
-            return value;
-        }
-        assert!(started.elapsed() < PATIENCE, "timed out waiting for: {what}");
-        tokio::time::sleep(Duration::from_millis(25)).await;
     }
 }
 

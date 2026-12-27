@@ -30,6 +30,8 @@ impl Scratch {
             std::process::id(),
             COUNT.fetch_add(1, Ordering::Relaxed)
         ));
+        // An earlier run with this process number may have left the folder, its socket in it.
+        let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("home/.local/bin")).unwrap();
         std::fs::create_dir_all(dir.join("bin")).unwrap();
         Scratch(dir)

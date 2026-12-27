@@ -6,9 +6,8 @@
 
 mod common;
 
-use common::{START, app, at, cli, open_store, screen_token};
+use common::{PATIENCE, START, app, at, cli, eventually, open_store, screen_token};
 use serde_json::{Value, json};
-use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -25,7 +24,6 @@ use tenawa_testkit::EngineSpace;
 use tenawa_testkit::agent::{Report, TestAgent};
 use tenawa_tools::{Caller, Dispatcher, ManualClock, ToolContext, builtin_tools};
 
-const PATIENCE: Duration = Duration::from_secs(20);
 const HOST: &str = "testbox";
 
 struct Real {
@@ -128,22 +126,6 @@ impl Real {
     /// The engine's labels of a terminal.
     async fn labels(&self, address: &str) -> Value {
         json!(self.engine.get(address).await.unwrap().labels)
-    }
-}
-
-/// Poll `check` until it gives something, for at most [`PATIENCE`].
-async fn eventually<T, F, Fut>(what: &str, mut check: F) -> T
-where
-    F: FnMut() -> Fut,
-    Fut: Future<Output = Option<T>>,
-{
-    let started = Instant::now();
-    loop {
-        if let Some(value) = check().await {
-            return value;
-        }
-        assert!(started.elapsed() < PATIENCE, "timed out waiting for: {what}");
-        tokio::time::sleep(Duration::from_millis(25)).await;
     }
 }
 

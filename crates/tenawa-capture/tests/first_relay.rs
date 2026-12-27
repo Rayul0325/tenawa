@@ -77,6 +77,8 @@ async fn a_window_that_cannot_be_put_to_use_the_first_time_is_not_captured_and_l
 
     let folder = PathBuf::from("/tmp").join(format!("tenawa-first-relay-{}", std::process::id()));
     let service = folder.join(SERVICE_SOCKET);
+    // An earlier run with this process number may have left the folder, its socket in it.
+    let _ = std::fs::remove_dir_all(&folder);
     serve_at(&service);
     let pty = Pty::open(90, 30);
     let mut window = Window::new(pty.window_file()).unwrap();

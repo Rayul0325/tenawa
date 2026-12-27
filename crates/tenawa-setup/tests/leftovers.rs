@@ -26,7 +26,7 @@ use tenawa_setup::{
 use tenawa_store::{AddressSource, Others, OutsideAddress};
 
 const PORT: u16 = 8362;
-const FUNNEL_OFF: &str = "tailscale funnel --https=443 off";
+const FUNNEL_OFF: &str = "tailscale funnel --https=443 --set-path=/ off";
 const STATUS: &str = "tailscale funnel status --json";
 
 /// What `tailscale funnel status --json` says with a funnel at `https://<host>/` in front of `target`.
@@ -65,6 +65,7 @@ impl Tailscale {
                     Some(target) => said(&funnel_to(target)),
                     None => said("{}\n"),
                 },
+                "tailscale status --json" => said("{ \"BackendState\": \"Running\" }\n"),
                 FUNNEL_OFF if self.refuses_off.get() => failed(1, "Tailscale is stopped.\n"),
                 FUNNEL_OFF => {
                     *self.proxy.borrow_mut() = None;
@@ -128,11 +129,11 @@ fn a_funnel_setup_turned_on_is_found_by_the_port_it_was_turned_on_for_when_it_is
     fake.clear();
     let turned = turn_off(&place, &made.as_setting(), 9999);
     assert_eq!(turned, TurnedOff::Off { left: None });
-    assert_eq!(fake.runs(), [STATUS, FUNNEL_OFF]);
+    assert_eq!(fake.runs(), [STATUS, FUNNEL_OFF, STATUS, "tailscale status --json"]);
     assert_eq!(*tailscale.proxy.borrow(), None);
     // Forgotten once it is off: both lines.
     let kept = record_of(&scratch);
-    assert!(!kept.contains("funnel"), "{kept}");
+    assert!(!kept.lines().any(|line| line.starts_with("funnel")), "{kept}");
 }
 
 #[test]
@@ -153,8 +154,9 @@ fn setups_own_funnel_to_a_former_port_is_turned_off_before_the_new_one_is_turned
     fake.clear();
     let refused = tailscale_on(&place, 8888).unwrap_err();
     let NoAddress::OldFunnel { problem, by_hand } = &refused else { panic!("{refused:?}") };
-    assert_eq!((problem.as_str(), by_hand.as_str()), ("Tailscale is stopped.", FUNNEL_OFF));
-    assert_eq!(fake.runs(), [STATUS, FUNNEL_OFF]);
+    assert_eq!(*problem, OffFailure::NotTurnedOff("Tailscale is stopped.".to_string()));
+    assert_eq!(by_hand, FUNNEL_OFF);
+    assert_eq!(fake.runs(), [STATUS, FUNNEL_OFF, STATUS]);
     assert_eq!(tailscale.proxy.borrow().as_deref(), Some("http://127.0.0.1:7777"));
     assert_eq!(record_of(&scratch), before);
 
@@ -165,7 +167,16 @@ fn setups_own_funnel_to_a_former_port_is_turned_off_before_the_new_one_is_turned
     assert!(made.turned_on && made.setups, "{made:?}");
     assert_eq!(
         fake.runs(),
-        [STATUS, FUNNEL_OFF, STATUS, "tailscale funnel --bg 8888", STATUS],
+        [
+            STATUS,
+            FUNNEL_OFF,
+            STATUS,
+            "tailscale status --json",
+            STATUS,
+            "tailscale status --json",
+            "tailscale funnel --bg 8888",
+            STATUS
+        ],
         "the old one off first, then the new one on"
     );
     assert_eq!(tailscale.proxy.borrow().as_deref(), Some("http://127.0.0.1:8888"));
@@ -303,7 +314,7 @@ fn a_local_port_line_of_another_place_is_not_paired_with_the_funnel() {
 
         let turned = turn_off_recorded(&place, AddressSource::Tailscale, PORT);
         assert_eq!(turned, TurnedOff::Off { left: None }, "{left_behind:?}");
-        assert_eq!(fake.runs(), [STATUS, FUNNEL_OFF], "{left_behind:?}");
+        assert_eq!(fake.runs(), [STATUS, FUNNEL_OFF, STATUS, "tailscale status --json"], "{left_behind:?}");
     }
 }
 
@@ -325,7 +336,7 @@ fn a_local_port_line_that_does_not_directly_follow_the_funnel_line_is_stale_and_
 
     let turned = turn_off_recorded(&place, AddressSource::Tailscale, PORT);
     assert_eq!(turned, TurnedOff::Off { left: None });
-    assert_eq!(fake.runs(), [STATUS, FUNNEL_OFF]);
+    assert_eq!(fake.runs(), [STATUS, FUNNEL_OFF, STATUS, "tailscale status --json"]);
     assert_eq!(tailscale.proxy.borrow().as_deref(), None);
 }
 

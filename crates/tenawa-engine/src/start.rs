@@ -4,8 +4,8 @@
 //! service calls it. Nothing anywhere stops or restarts one.
 //!
 //! On Unix the engine is started through the person's login shell. Windows has none: there the
-//! program `herdr-core.exe` is found in the absolute folders of `PATH`
-//! ([`crate::config::find_on_path`]) and run directly, without a window, and what is waited for is
+//! program `herdr-core.exe` is found in the absolute folders of `PATH`, else in the folder of the engine's own
+//! installer ([`crate::config::find_windows_engine`]), and run directly, without a window, and what is waited for is
 //! the engine's pipe passing the rule that says it is the engine of this account
 //! ([`crate::pipe_trust`]). The Windows part ran on throwaway Windows computers of GitHub (the check job of the
 //! public repository, never a person's computer, with a test guard program standing under the name
@@ -18,7 +18,7 @@ use crate::config::EngineConfig;
 #[cfg(unix)]
 use crate::config::EngineStart;
 #[cfg(windows)]
-use crate::config::{WINDOWS_PROGRAM, find_on_path};
+use crate::config::{WINDOWS_PROGRAM, find_windows_engine, is_windows_absolute};
 use crate::error::EngineError;
 #[cfg(windows)]
 use crate::pipe_trust::refusal_in_words;
@@ -79,7 +79,8 @@ pub enum StartOutcome {
 /// the rule (or that this account may not open, or that more than one pipe fits) is a failed start, said in
 /// words that name no pipe, and nothing is sent to it, before the engine is run or after; this holds for
 /// every choice of `engine_start` (nothing is run either way). With no pipe, a choice other than `self` is
-/// `Down`. Else `herdr-core.exe` is found in the absolute folders of the `PATH` in `config.env` and run by its
+/// `Down`. Else `herdr-core.exe` is found in the absolute folders of the `PATH` in `config.env`, else in
+/// `%LOCALAPPDATA%\Programs\herdr-core` ([`crate::config::find_windows_engine`]), and run by its
 /// absolute path as `server start`, without a shell and without a window, with exactly `config.env` as its
 /// environment, and then the pipe is waited for until it passes the rule. All of it, the looks, the search,
 /// the start and the wait, is inside the one `limit` (the one wait that cannot be cut, the search of the
@@ -97,9 +98,11 @@ pub async fn ensure_running(config: &EngineConfig, limit: Duration) -> Result<St
         BeforeStart::Refuse(said) => return Err(EngineError::down(said)),
         BeforeStart::Start => {}
     }
-    let Some(program) = find_on_path(&config.env, WINDOWS_PROGRAM, |file| file.is_file()) else {
+    let found = find_windows_engine(&config.env, is_windows_absolute, |file| file.is_file());
+    let Some(program) = found else {
         return Err(EngineError::down(format!(
-            "the engine program `{WINDOWS_PROGRAM}` was not found on PATH (only absolute folders of PATH are looked in; nothing was started)"
+            "the engine program `{WINDOWS_PROGRAM}` was not found on PATH or in {} (only folders given by their full path are looked in; nothing was started)",
+            tenawa_core::engine::WINDOWS_INSTALL_DIR_SHOWN
         )));
     };
     let said = run_server_start(config, &program, deadline, limit).await?;
@@ -514,5 +517,31 @@ mod windows_tests {
                 "{said}"
             );
         }
+    }
+}
+
+/// The start of Windows looks in the folder of the engine's installer when no folder of `PATH` holds the
+/// program (decision 0121). The file there is a text, no program: the start fails on it, and by failing on it
+/// says that it was found. Nothing is run.
+#[cfg(all(test, windows))]
+mod official_folder {
+    use super::*;
+    use crate::config::{EngineConfig, EngineStart};
+
+    #[tokio::test]
+    async fn an_engine_that_is_only_in_the_installers_folder_is_the_one_started() {
+        let root = std::env::temp_dir().join(format!("tnw-official-{}", std::process::id()));
+        let folder = tenawa_core::engine::windows_install_dir(&root);
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join(WINDOWS_PROGRAM), "not a program").unwrap();
+        let env = [("LOCALAPPDATA".to_string(), root.display().to_string())].into();
+        let mut config = EngineConfig::for_windows(&env, EngineStart::Own);
+        config.socket =
+            std::path::PathBuf::from(format!(r"\\.\pipe\tnw-official-none-{}", std::process::id()));
+        let error = ensure_running(&config, std::time::Duration::from_secs(10)).await.unwrap_err();
+        let said = error.to_string();
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(said.contains("cannot run the engine program"), "{said}");
+        assert!(said.contains("herdr-core"), "{said}");
     }
 }

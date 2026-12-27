@@ -12,10 +12,12 @@
 
 use crate::lang::Words;
 use std::path::PathBuf;
+use std::sync::Arc;
 use tenawa_core::System;
 use tenawa_core::descriptor::Integrity;
 use tenawa_core::names::{Dirs, dirs_from};
 use tenawa_engine::with_runtime_dir;
+use tenawa_setup::Boundary;
 use tenawa_store::chrono::{DateTime, Local, TimeZone, Utc};
 
 /// The variable the engine sets inside a terminal it runs: that terminal's
@@ -165,6 +167,11 @@ pub struct Process {
     pub program: Option<PathBuf>,
     /// The id of the user this process runs as.
     pub uid: u32,
+    /// The computer this is taken for. `None`, as the program leaves it: the one it was built for and runs
+    /// on. A test names another, to run the branches of `setup` and `uninstall` for that system on the
+    /// computer it runs on; it cannot name one without saying what its programs and addresses are
+    /// ([`Pretend`]).
+    pub computer: Option<Pretend>,
     /// The integrity level of this process (Windows; "not applicable" elsewhere). Nothing reads
     /// it yet: the service's rule ([`may_serve`]) is waiting for the phase that runs the service
     /// there.
@@ -188,6 +195,33 @@ pub struct Process {
     pub service_wait: Option<std::time::Duration>,
 }
 
+/// A computer that a test makes up for the commands that change one (`setup`, `uninstall`, `capture`,
+/// `address`): its kind, and the only thing through which they run a program or fetch an address there.
+#[derive(Clone)]
+pub struct Pretend {
+    /// As `std::env::consts::OS` words it.
+    pub os: &'static str,
+    /// As `std::env::consts::ARCH` words it.
+    pub arch: &'static str,
+    /// Stands in for every program and every address of this computer.
+    pub boundary: Arc<dyn Boundary + Send + Sync>,
+}
+
+impl PartialEq for Pretend {
+    fn eq(&self, other: &Pretend) -> bool {
+        (self.os, self.arch) == (other.os, other.arch)
+            && std::ptr::addr_eq(Arc::as_ptr(&self.boundary), Arc::as_ptr(&other.boundary))
+    }
+}
+
+impl Eq for Pretend {}
+
+impl std::fmt::Debug for Pretend {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "Pretend({} {})", self.os, self.arch)
+    }
+}
+
 impl std::fmt::Debug for Process {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
@@ -200,6 +234,7 @@ impl std::fmt::Debug for Process {
             .field("runtime_dir", &self.runtime_dir)
             .field("program", &self.program)
             .field("uid", &self.uid)
+            .field("computer", &self.computer)
             .field("integrity", &self.integrity)
             .field("display_language", &self.display_language)
             .field("stdin_terminal", &self.stdin_terminal)
@@ -218,6 +253,27 @@ impl Process {
             .find(|(name, _)| name == key)
             .map(|(_, value)| value.clone())
             .filter(|v| !v.is_empty())
+    }
+
+    /// One variable as Windows names it, without regard to case: what a `%NAME%` of a stored `PATH`
+    /// stands for.
+    pub fn var_of_any_case(&self, key: &str) -> Option<String> {
+        self.env
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case(key))
+            .map(|(_, value)| value.clone())
+            .filter(|v| !v.is_empty())
+    }
+
+    /// The operating system of this computer (the one named in `computer`, or the one the program was built
+    /// for).
+    pub fn os(&self) -> &'static str {
+        self.computer.as_ref().map_or(std::env::consts::OS, |computer| computer.os)
+    }
+
+    /// Its architecture, the same way.
+    pub fn arch(&self) -> &'static str {
+        self.computer.as_ref().map_or(std::env::consts::ARCH, |computer| computer.arch)
     }
 
     /// The environment as a lookup function.

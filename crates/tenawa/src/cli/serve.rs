@@ -1,11 +1,12 @@
-//! `tenawa serve`: the background service, in the foreground.
+//! `tenawa serve`: the background service, in the foreground. (On Windows it can also be started without
+//! a window and stopped again: [`super::background`], decision 0119.)
 //!
 //! When a service already runs for the same data folder, this one says so
 //! and ends **with exit code 0**: the auto-start entries start the service
 //! again when it ends with a failure, and a second one that failed would be
 //! started again every few seconds for as long as the first one runs.
 
-use super::{App, CommandSpec, EXIT_FAILED, EXIT_OK, Out};
+use super::{App, CommandSpec, EXIT_FAILED, EXIT_OK, Out, background};
 use crate::lang::{Lang, Words};
 use crate::service::{ServeError, serve};
 use crate::upkeep::Log;
@@ -23,12 +24,24 @@ pub fn command() -> CommandSpec {
             "tenawa 서비스를 이 터미널에서 실행합니다 (Ctrl+C 로 멈춥니다)",
         ),
         hidden: false,
-        args: |command, _: Lang| command,
+        args: background::options,
         run,
     }
 }
 
-fn run(app: &App<'_>, _matches: &ArgMatches, _out: &mut Out<'_>) -> u8 {
+fn run(app: &App<'_>, matches: &ArgMatches, out: &mut Out<'_>) -> u8 {
+    let option = background::chosen(matches);
+    #[cfg(not(windows))]
+    if let Some(option) = option {
+        return background::refuse(option, app.lang, out);
+    }
+    #[cfg(windows)]
+    match option {
+        Some("detach") => return background::detach(app, out),
+        Some("stop") => return background::stop(app, out),
+        _ => {}
+    }
+
     // The clock the service log takes its times from is handed in here.
     // Everything `serve` says goes through this log, so that under launchd
     // every line of the service log starts with its time.
@@ -40,7 +53,14 @@ fn run(app: &App<'_>, _matches: &ArgMatches, _out: &mut Out<'_>) -> u8 {
             return EXIT_FAILED;
         }
     };
-    match runtime.block_on(serve(app.process, log.clone())) {
+    #[cfg(windows)]
+    let served = match option {
+        Some("detached") => runtime.block_on(crate::service::serve_detached(app.process, log.clone())),
+        _ => runtime.block_on(serve(app.process, log.clone())),
+    };
+    #[cfg(not(windows))]
+    let served = runtime.block_on(serve(app.process, log.clone()));
+    match served {
         Ok(()) => EXIT_OK,
         Err(error) => said_at_the_end(&log, &error, app.lang),
     }

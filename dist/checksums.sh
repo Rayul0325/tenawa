@@ -8,7 +8,8 @@
 # Writes  <folder>/SHA256SUMS   one "<sha256>  <archive>" line per archive
 #
 # The Homebrew formula and the npm packages are filled from SHA256SUMS. All
-# four builds must be there: a release with one missing is not a release.
+# five builds must be there (the formula takes four of them): a release with
+# one missing is not a release.
 
 set -eu
 
@@ -36,7 +37,8 @@ trap 'rm -f "$list"' EXIT
 trap 'exit 1' INT TERM HUP
 
 # Keep in step with dist/pack.sh.
-for target in aarch64-apple-darwin x86_64-apple-darwin aarch64-unknown-linux-musl x86_64-unknown-linux-musl; do
+for target in aarch64-apple-darwin x86_64-apple-darwin aarch64-unknown-linux-musl x86_64-unknown-linux-musl \
+    x86_64-pc-windows-msvc; do
     archive="tenawa-$target.tar.gz"
     if [ ! -f "$folder/$archive" ] || [ ! -f "$folder/$archive.sha256" ]; then
         say_error "'$archive' or its .sha256 file is missing from '$folder'."

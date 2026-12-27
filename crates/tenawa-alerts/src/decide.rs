@@ -166,6 +166,18 @@ impl SessionFacts {
             told_by_screen: row.told_by_screen,
         }
     }
+
+    /// Whether the session was busy: working, or waiting for an answer that the
+    /// agent itself reported. A wait that only the screen told is not busy: the
+    /// agent never reported anything, so its going silent again is no exit.
+    pub fn was_busy(&self) -> bool {
+        self.standing == Standing::Watched
+            && match self.state {
+                SessionState::Working => true,
+                SessionState::Blocked => !self.told_by_screen,
+                _ => false,
+            }
+    }
 }
 
 impl SessionFacts {
@@ -446,18 +458,6 @@ fn new_alert(
     }
 }
 
-/// Whether the session was busy: working, or waiting for an answer that the
-/// agent itself reported. A wait that only the screen told is not busy: the
-/// agent never reported anything, so its going silent again is no exit.
-fn was_busy(facts: &SessionFacts) -> bool {
-    facts.standing == Standing::Watched
-        && match facts.state {
-            SessionState::Working => true,
-            SessionState::Blocked => !facts.told_by_screen,
-            _ => false,
-        }
-}
-
 impl Decider {
     /// `main_host` is the computer whose sessions a `terminal` target names
     /// by a bare address.
@@ -721,7 +721,7 @@ impl Decider {
                     let turn = before.facts.turn;
                     // A pending exit is the exit of a session that was busy:
                     // it ended before the grace was over, and says so once.
-                    let busy = was_busy(&before.facts) || before.pending_exit.is_some();
+                    let busy = before.facts.was_busy() || before.pending_exit.is_some();
                     if busy && before.exited_turn != Some(turn) {
                         self.born_batched(&key, &before.facts, AlertKind::Exited, turn, true, now);
                     }
@@ -748,7 +748,7 @@ impl Decider {
         let (mut wait, mut done_turn, mut exited_turn, mut pending_exit) = (None, None, None, None);
         let mut busy_before = false;
         if let Some(before) = before {
-            busy_before = was_busy(&before.facts);
+            busy_before = before.facts.was_busy();
             (wait, done_turn, exited_turn) = (before.wait, before.done_turn, before.exited_turn);
             // An exit that waits goes on waiting while the session stays
             // silent; it is dropped, with nothing said, as soon as it is

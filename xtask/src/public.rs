@@ -31,8 +31,16 @@ pub const LEFT_OUT_PREFIXES: &[&str] = &["docs/"];
 
 /// Single files left out of the public tree. (`crates/<name>/AGENTS.md` for
 /// every `<name>` is left out too: see [`is_left_out`].)
-pub const LEFT_OUT_FILES: &[&str] =
-    &["CLAUDE.md", "AGENTS.md", "xtask/AGENTS.md", "dist/AGENTS.md", "dist/RELEASING.md"];
+pub const LEFT_OUT_FILES: &[&str] = &[
+    "CLAUDE.md",
+    "AGENTS.md",
+    "xtask/AGENTS.md",
+    "dist/AGENTS.md",
+    "dist/RELEASING.md",
+    // Until the npm package it installs is published; then they are published and linked.
+    "guide/windows.ko.md",
+    "guide/windows.md",
+];
 
 /// Every markdown file of the public tree, by its path. A markdown file that
 /// is neither here nor left out is not published: it is a new document whose

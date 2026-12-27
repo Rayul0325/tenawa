@@ -25,8 +25,10 @@
 //! is: the access list is the credential.
 //!
 //! The stop event is the console's: Ctrl+C, Ctrl+Break, the console window closing, logoff and
-//! shutdown. The body finishes the calls that are open, the instances close with their handles
-//! (there is nothing to remove for a pipe), and the lock is released. A fifth source is the
+//! shutdown. A service started with `tenawa serve --detach` ([`serve_detached`], decision 0119) has a
+//! console without a window, which nobody can close: it takes one more, the `stop` request of the inside
+//! channel ([`crate::ops::stop_ops`]). The body finishes the calls that are open, the instances close with their handles
+//! (there is nothing to remove for a pipe), and the lock is released. A last source is the
 //! listener itself: an instance that does not read back, or a pipe that cannot be kept up, stops
 //! the service, and it then ends with a failure ([`serve_with`]).
 //!
@@ -34,6 +36,7 @@
 //! reported done only when the system has taken the bytes (see the impl of [`Settle`] below), so
 //! that the answer the body has finished writing is not lost when the service stops in order.
 
+use crate::channel::Op;
 use crate::pipe_listener::{CreateError, Listener, Pipe, Settle, Settled, StartError, end_of, note_stop};
 use crate::process::Process;
 use crate::profile::Profile;
@@ -72,6 +75,13 @@ pub async fn serve(process: &Process, log: crate::upkeep::Log) -> Result<(), Ser
     serve_with(process, log, &seam).await
 }
 
+/// [`serve`] for the service that `tenawa serve --detach` starts: the same, and it takes the stop
+/// request of the inside channel.
+pub async fn serve_detached(process: &Process, log: crate::upkeep::Log) -> Result<(), ServeError> {
+    let seam = WindowsSeam::new(process.dirs()).detached();
+    serve_with(process, log, &seam).await
+}
+
 /// [`serve`] over a seam the caller made (a test keeps its stop event). A service that stopped
 /// because its own pipe could not be kept ends with [`StartError::PipeLost`], after the calls
 /// that were open were answered: not with the clean end of a request to stop.
@@ -95,12 +105,27 @@ pub struct WindowsSeam {
     stops: Mutex<Option<UnboundedReceiver<&'static str>>>,
     /// The stop was the listener's own: the pipe was no longer the service's.
     lost: Arc<AtomicBool>,
+    /// The service was started detached: it takes the stop request.
+    detached: bool,
 }
 
 impl WindowsSeam {
     pub fn new(dirs: Option<Dirs>) -> WindowsSeam {
         let (stop, stops) = unbounded_channel();
-        WindowsSeam { dirs, stop, stops: Mutex::new(Some(stops)), lost: Arc::new(AtomicBool::new(false)) }
+        WindowsSeam {
+            dirs,
+            stop,
+            stops: Mutex::new(Some(stops)),
+            lost: Arc::new(AtomicBool::new(false)),
+            detached: false,
+        }
+    }
+
+    /// The seam of a service that was started detached.
+    #[must_use]
+    pub fn detached(mut self) -> WindowsSeam {
+        self.detached = true;
+        self
     }
 
     /// Whether the service was stopped by its own pipe (not by a request to stop).
@@ -192,6 +217,10 @@ impl Seam for WindowsSeam {
 
     fn remove_endpoint(&self, _data: &Path) {
         // Nothing to remove: the instances vanish with their handles when the listener is dropped.
+    }
+
+    fn own_ops(&self) -> Vec<Op> {
+        crate::ops::stop_ops(self.detached, self.stop.clone())
     }
 }
 

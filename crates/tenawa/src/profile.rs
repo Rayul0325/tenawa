@@ -43,10 +43,10 @@ impl Profile {
         matches!(self, Profile::Full)
     }
 
-    /// Whether the person chooses who starts the engine by a line in the settings file, because there is
-    /// no setup command that asks it: the service that serves only this computer is the one of Windows,
-    /// and setup is not there (`tenawa setup --engine-start self` is refused). It is about what is said
-    /// when the engine is down and nothing was chosen, never about whether the engine is started.
+    /// Whether what is said about who starts the engine names the line in the settings file: the service
+    /// that serves only this computer is the one of Windows, where `setup` does not ask it (the line, or
+    /// `tenawa setup --engine-start`, chooses). It is about what is said when the engine is down and
+    /// nothing was chosen, never about whether the engine is started.
     pub fn engine_choice_is_a_line_in_the_settings_file(self) -> bool {
         matches!(self, Profile::Local)
     }

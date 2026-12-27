@@ -28,10 +28,17 @@
 pub mod address;
 pub mod agents;
 pub mod approve;
+mod background;
+// The waits of `serve --detach` and `serve --stop` and what they say: only Windows runs them, every
+// operating system tests them.
+#[cfg(any(windows, test))]
+mod background_wait;
 pub mod capture;
 pub mod connect;
 pub mod connections;
 pub mod doctor;
+#[cfg(test)]
+mod fake_windows;
 mod here;
 pub mod hide;
 pub mod join;
@@ -189,7 +196,7 @@ pub fn commands() -> Vec<CommandSpec> {
 /// and none of them may begin there (decision 0097). (`serve` is not among
 /// them: the service runs on Windows, for this computer only, decisions 0102
 /// and 0116.)
-const NEEDS_UNIX: [&str; 8] = ["setup", "uninstall", "capture", "address", "join", "leave", "run", "attach"];
+const NEEDS_UNIX: [&str; 5] = ["capture", "join", "leave", "run", "attach"];
 
 /// Why a command is refused on Windows before its first step.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -268,7 +275,7 @@ fn refusal_words(refusal: Refusal, name: &str, lang: Lang) -> String {
 
 /// Run the command line of `process` and return its exit code.
 pub fn run(process: &Process, out: &mut Out<'_>) -> u8 {
-    run_on(std::env::consts::OS, process, out)
+    run_on(process.os(), process, out)
 }
 
 /// [`run`] on the operating system `os` (a word of `std::env::consts::OS`).
@@ -568,9 +575,17 @@ pub(crate) mod testing {
     /// A process with these words and a scratch home that does not exist
     /// (nothing here needs to read or write it).
     pub(crate) fn process(words: &[&str]) -> Process {
+        // tenawa's folders are named on every system: Windows does not read `HOME`, and names
+        // them from `LOCALAPPDATA`. The folder is not made. A test that writes after all leaves
+        // its files there, under the temporary folder of Windows, and nothing deletes them: a
+        // test that writes takes `process_in` and a `Scratch`.
+        let local = std::env::temp_dir().join("tenawa-test-no-home").display().to_string();
         Process {
             args: words.iter().map(|word| (*word).to_string()).collect(),
-            env: vec![("HOME".to_string(), "/nonexistent/tenawa-test-home".to_string())],
+            env: vec![
+                ("HOME".to_string(), "/nonexistent/tenawa-test-home".to_string()),
+                (tenawa_core::names::ENV_LOCAL_APP_DATA.to_string(), local),
+            ],
             host: "box.local".to_string(),
             pid: 1,
             ..Process::default()
@@ -588,8 +603,7 @@ mod windows_refusals {
     /// Every command that Windows refuses up front, by name: the commands that change the computer or open a window
     /// or join. (Named here, not read from the list: taking a name out of the list, or putting one in, must fail
     /// this.)
-    const REFUSED_ON_WINDOWS: [&str; 8] =
-        ["attach", "address", "capture", "join", "leave", "run", "setup", "uninstall"];
+    const REFUSED_ON_WINDOWS: [&str; 5] = ["attach", "capture", "join", "leave", "run"];
 
     #[test]
     fn windows_refuses_exactly_these_commands() {
@@ -602,8 +616,11 @@ mod windows_refusals {
             assert_eq!(refused_on("windows", name), expected, "`{name}` on windows");
             assert!(!refused_on("macos", name) && !refused_on("linux", name), "`{name}` elsewhere");
         }
-        // The service runs on Windows, for this computer only, and the commands that ask it are not refused.
-        for name in ["serve", "status", "doctor", "agents", "ls", "mcp", "hide", "unhide"] {
+        // The service runs on Windows, for this computer only, the commands that ask it are not refused, and
+        // neither are the two that prepare the computer and take that away.
+        for name in
+            ["serve", "status", "doctor", "agents", "ls", "mcp", "hide", "unhide", "setup", "uninstall"]
+        {
             assert!(table.contains(&name) && !refused_on("windows", name), "`{name}`");
         }
         // The tools are no commands: none is refused by its name.
@@ -611,7 +628,7 @@ mod windows_refusals {
             assert!(!refused_on("windows", name), "`{name}`");
         }
         // The reason of the refused ones, and the commands of the outside entrance are not among them.
-        for name in ["setup", "uninstall", "capture", "address", "join", "leave", "run", "attach"] {
+        for name in ["capture", "join", "leave", "run", "attach"] {
             assert_eq!(refusal_on("windows", name, &[]), Some(Refusal::NeedsUnix), "{name}");
         }
         for name in ["approve", "deny", "pending", "connect", "keys", "connections"] {
@@ -632,7 +649,7 @@ mod windows_refusals {
             }
             assert_eq!(refusal_on(os, "mcp", &channel), None, "{os:?}: mcp --channel");
         }
-        for name in ["setup", "join"] {
+        for name in ["capture", "join"] {
             assert!(refusal_on("windows", name, &[]).is_some(), "windows: {name}");
         }
         assert!(refusal_on("windows", "mcp", &channel).is_some());
@@ -668,12 +685,12 @@ mod windows_refusals {
     fn each_refusal_says_what_the_code_knows_in_both_languages_and_makes_nothing() {
         // The two sentences, pinned in both languages (a person reads them).
         assert_eq!(
-            refusal_words(Refusal::NeedsUnix, "setup", Lang::En),
-            "`tenawa setup` is not supported on Windows yet. Nothing was changed. Inside WSL2 the Linux build runs: see guide/setup.md."
+            refusal_words(Refusal::NeedsUnix, "capture", Lang::En),
+            "`tenawa capture` is not supported on Windows yet. Nothing was changed. Inside WSL2 the Linux build runs: see guide/setup.md."
         );
         assert_eq!(
-            refusal_words(Refusal::NeedsUnix, "setup", Lang::Ko),
-            "`tenawa setup` 은 윈도우에서 아직 지원하지 않습니다. 아무것도 바꾸지 않았습니다. WSL2 안에서는 리눅스용 빌드가 돕니다: guide/setup.ko.md 를 보세요."
+            refusal_words(Refusal::NeedsUnix, "capture", Lang::Ko),
+            "`tenawa capture` 은 윈도우에서 아직 지원하지 않습니다. 아무것도 바꾸지 않았습니다. WSL2 안에서는 리눅스용 빌드가 돕니다: guide/setup.ko.md 를 보세요."
         );
         assert_eq!(
             refusal_words(Refusal::NoChannel, "mcp", Lang::En),
@@ -727,12 +744,26 @@ mod tests {
     #[test]
     fn on_windows_the_commands_that_change_the_computer_are_refused_and_nothing_else_is() {
         // (Named here, not read from the list: taking a name out of the list must fail this.)
-        for name in ["setup", "uninstall", "capture", "address", "join", "leave", "run", "attach"] {
+        for name in ["capture", "join", "leave", "run", "attach"] {
             assert!(refused_on("windows", name), "{name}");
             assert!(!refused_on("macos", name) && !refused_on("linux", name), "{name}");
         }
         // `serve` runs on Windows (decision 0102), and so does everything that only reads.
-        for name in ["serve", "status", "doctor", "agents", "ls", "mcp", "help", "overview", "my_turn"] {
+        // (`setup` and `uninstall` run there too: they have their own branch for Windows.)
+        for name in [
+            "serve",
+            "status",
+            "doctor",
+            "agents",
+            "ls",
+            "mcp",
+            "help",
+            "overview",
+            "my_turn",
+            "setup",
+            "uninstall",
+            "address",
+        ] {
             assert!(!refused_on("windows", name), "{name}");
         }
         // Every command that changes the computer by its own steps is in the list.
@@ -754,21 +785,19 @@ mod tests {
     }
 
     #[test]
-    fn on_windows_setup_and_removal_answer_unsupported_before_their_first_step() {
-        // `uninstall` is the command run for real here: on a computer where setup never ran it
-        // changes nothing, which is what lets the other side of the check be seen too.
-        let (code, out, err, touched) = run_in_scratch("windows", &["uninstall", "--purge"]);
+    fn on_windows_a_refused_command_answers_unsupported_before_its_first_step() {
+        // `capture off` is the command run for real here: on a computer with no start-up file it
+        // takes nothing away, which is what lets the other side of the check be seen too.
+        let (code, out, err, touched) = run_in_scratch("windows", &["capture", "off"]);
         assert_eq!((code, out.as_str()), (EXIT_FAILED, ""), "{err}");
         assert!(
-            err.contains("`tenawa uninstall` is not supported on Windows yet. Nothing was changed."),
+            err.contains("`tenawa capture` is not supported on Windows yet. Nothing was changed."),
             "{err}"
         );
         assert!(!touched, "nothing was made in the home");
-        // (`setup` itself is not run here, not even by a mutation of this check: it would download
-        // the engine. That it is in the list of refused commands is the test above.)
-        // Other systems: not refused (the command runs and finds nothing to take away).
+        // Other systems: not refused.
         for os in ["macos", "linux"] {
-            let (_, _, err, _) = run_in_scratch(os, &["uninstall"]);
+            let (_, _, err, _) = run_in_scratch(os, &["capture", "off"]);
             assert!(!err.contains("not supported on Windows yet"), "{os}: {err}");
         }
         // And a command that only reads is not refused on Windows.

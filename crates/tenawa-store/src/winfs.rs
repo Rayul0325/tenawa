@@ -204,6 +204,28 @@ pub(crate) fn is_the_accounts_alone(path: &Path) -> io::Result<bool> {
     Ok(matches!(ownership::judge(&facts), ownership::Verdict::Mine))
 }
 
+/// Whether somebody other than this account, the system and the Administrators group may write,
+/// replace or take over the object at `path` ([`ownership::writable_by_others_of`]). Both the object
+/// itself (a link is looked at as a link) and what it leads to are judged. Read-only.
+pub(crate) fn others_can_write(path: &Path) -> io::Result<bool> {
+    let followed =
+        OpenOptions::new().access_mode(READ_CONTROL).custom_flags(FILE_FLAG_BACKUP_SEMANTICS).open(path)?;
+    for file in [open(path, Rights::Look)?, followed] {
+        // (`InvalidData`: the list was not read or not understood, apart from what the system
+        // says when the object cannot be opened.)
+        let not_read = |why: String| io::Error::new(io::ErrorKind::InvalidData, why);
+        let (bytes, trace) =
+            tenawa_win::security_descriptor(file.as_raw_handle(), WORDING).map_err(not_read)?;
+        let asked = ownership::writable_by_others_of(&bytes, caller()?);
+        match asked.map_err(|why| not_read(format!("{why} ({trace})")))? {
+            Some(false) => {}
+            Some(true) => return Ok(true),
+            None => return Err(not_read("its access list holds an entry that cannot be read".to_string())),
+        }
+    }
+    Ok(false)
+}
+
 // ---- making
 
 fn wide(path: &Path) -> io::Result<Vec<u16>> {

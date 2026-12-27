@@ -5,6 +5,7 @@
 #
 # Writes into <out-folder>:
 #   tenawa-<target>.tar.gz          tenawa-<target>/{tenawa,LICENSE,THIRD-PARTY-NOTICES.md}
+#                                   (the Windows build holds tenawa.exe)
 #   tenawa-<target>.tar.gz.sha256   "<sha256>  tenawa-<target>.tar.gz"
 #
 # The release workflow and the install test both pack through this script, so
@@ -25,11 +26,15 @@ target=$1
 program=$2
 out=$3
 
-# The four builds tenawa ships. Keep in step with dist/install.sh,
-# dist/homebrew/tenawa.rb, dist/npm/tenawa/lib/platforms.js, xtask and
-# .github/workflows/release.yml (a test compares them).
+# The builds tenawa ships. The first four are for every install path: keep
+# them in step with dist/install.sh, dist/homebrew/tenawa.rb,
+# dist/npm/tenawa/lib/platforms.js, xtask and .github/workflows/release.yml.
+# The Windows build goes to npm alone: keep it in step with platforms.js and
+# dist/checksums.sh. (A test compares them.)
+program_name=tenawa
 case "$target" in
     aarch64-apple-darwin | x86_64-apple-darwin | aarch64-unknown-linux-musl | x86_64-unknown-linux-musl) ;;
+    x86_64-pc-windows-msvc) program_name=tenawa.exe ;;
     *)
         say_error "'$target' is not a build tenawa ships."
         exit 2
@@ -67,8 +72,8 @@ trap 'rm -rf "$stage"' EXIT
 trap 'exit 1' INT TERM HUP
 
 mkdir "$stage/$name"
-cp "$program" "$stage/$name/tenawa"
-chmod 755 "$stage/$name/tenawa"
+cp "$program" "$stage/$name/$program_name"
+chmod 755 "$stage/$name/$program_name"
 cp "$root/LICENSE" "$root/THIRD-PARTY-NOTICES.md" "$stage/$name/"
 chmod 644 "$stage/$name/LICENSE" "$stage/$name/THIRD-PARTY-NOTICES.md"
 

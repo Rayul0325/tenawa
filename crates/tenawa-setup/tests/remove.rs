@@ -448,3 +448,34 @@ fn a_purge_that_stops_midway_is_finished_by_the_next_one_which_still_knows_what_
     );
     assert!(support::tree(&scratch.home()).is_empty(), "{:?}", support::tree(&scratch.home()));
 }
+
+/// The record goes before its folder can: when the folder then stays, the record is put back, so that the next
+/// run still knows which folders above setup made and finishes.
+#[test]
+fn a_data_folder_that_cannot_be_removed_keeps_the_record_and_the_next_run_finishes() {
+    let scratch = Scratch::new();
+    let dirs = scratch.home_dirs();
+    {
+        let fake = Fake::untouched();
+        let env = scratch.env(&[]);
+        let lookup = |key: &str| env.get(key).cloned();
+        let mut place = scratch.place(&lookup, &fake, Os::MacOs);
+        place.dirs = dirs.clone();
+        create_own_folders(&place).unwrap();
+    }
+    tenawa_files(&dirs);
+    let record = dirs.data.join("setup-made");
+    let before = fs::read(&record).unwrap();
+    let above = dirs.data.parent().unwrap().to_path_buf();
+    fs::set_permissions(&above, fs::Permissions::from_mode(0o500)).unwrap();
+    let error = purged(&scratch, dirs.clone(), &[]).unwrap_err();
+    fs::set_permissions(&above, fs::Permissions::from_mode(0o700)).unwrap();
+    let PurgeError::Stopped { done, .. } = &error else { panic!("{error}") };
+    assert_eq!(fs::read(&record).ok(), Some(before), "the record went before its folder could");
+    assert_eq!(fs::metadata(&record).unwrap().permissions().mode() & 0o777, 0o600);
+    assert!(!done.deleted.contains(&record), "it is said to be deleted: {:?}", done.deleted);
+
+    let done = purged(&scratch, dirs.clone(), &[]).unwrap();
+    assert!(!dirs.data.exists(), "{done:?}");
+    assert!(!above.exists() && !above.parent().unwrap().exists(), "what setup made above stays: {done:?}");
+}

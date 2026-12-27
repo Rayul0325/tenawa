@@ -135,15 +135,13 @@ enum Blocked {
     Settings,
     /// This computer is joined to a main computer.
     Member,
-    /// The settings name no outside address (and the entrance's port, for
-    /// the way to get one).
-    NoAddress(u16),
-    /// [`Blocked::NoAddress`] on Windows, where no command turns an outside address on.
-    NoAddressOnWindows,
+    /// The settings name no outside address (and the entrance's port, and whether a Cloudflare
+    /// tunnel is set up on this kind of computer, for the way to get one).
+    NoAddress { port: u16, cloudflare: bool },
     /// The settings name an outside address that is not a plain address.
     UnusableAddress,
     /// The service did not answer on its inside channel.
-    ServiceDown,
+    ServiceDown { on_windows: bool },
     /// The service answered, and its answer did not say that the entrance
     /// for outside callers listens.
     NotListening,
@@ -167,20 +165,14 @@ impl Blocked {
                     "이 컴퓨터는 대표 컴퓨터에 합류해 있고, 앱 연결은 대표 컴퓨터에서 합니다. 거기서 `tenawa connect` 를 실행하세요. 아무것도 승인하지 않았습니다.",
                 )
                 .to_string(),
-            Blocked::NoAddress(port) => format!(
+            Blocked::NoAddress { port, cloudflare } => format!(
                 "{} {}",
                 lang.pick(
                     "this computer has no outside address yet, and a chat app needs one.",
                     "이 컴퓨터에는 아직 바깥 주소가 없고, 채팅 앱에는 바깥 주소가 필요합니다."
                 ),
-                how_to(lang, *port)
+                how_to(lang, *cloudflare, *port)
             ),
-            Blocked::NoAddressOnWindows => lang
-                .pick(
-                    "this computer has no outside address, a chat app outside this computer needs one, and tenawa on Windows cannot turn one on yet. Nothing was approved. An app on this computer can use the entrance with a key (`tenawa keys new`).",
-                    "이 컴퓨터에는 바깥 주소가 없고, 이 컴퓨터 밖의 채팅 앱에는 바깥 주소가 필요한데, 윈도우의 tenawa 는 아직 그것을 켤 수 없습니다. 아무것도 승인하지 않았습니다. 이 컴퓨터에 있는 앱은 열쇠로 입구를 쓸 수 있습니다(`tenawa keys new`).",
-                )
-                .to_string(),
             Blocked::UnusableAddress => format!(
                 "{} {}",
                 lang.pick(
@@ -189,13 +181,13 @@ impl Blocked {
                 ),
                 not_usable_note(lang)
             ),
-            Blocked::ServiceDown => format!(
+            Blocked::ServiceDown { on_windows } => format!(
                 "{} {}.",
                 lang.pick(
                     "the service of this computer did not answer, so nothing can be approved here. To start it:",
                     "이 컴퓨터의 서비스가 답하지 않아서 여기서는 아무것도 승인할 수 없습니다. 켜려면:"
                 ),
-                service_start_hint(lang, cfg!(windows))
+                service_start_hint(lang, *on_windows)
             ),
             Blocked::NotListening => lang
                 .pick(
@@ -259,10 +251,10 @@ fn refusal(error: &ToolError, lang: Lang) -> String {
     clean(&refusal_text(error, lang))
 }
 
-/// What `connect` says of settings without an outside address: the way to get one, or, where tenawa
-/// cannot turn one on (Windows), that.
+/// What `connect` says of settings without an outside address: the way to get one, which on
+/// Windows names no Cloudflare tunnel (decision 0122).
 fn no_address(on_windows: bool, port: u16) -> Blocked {
-    if on_windows { Blocked::NoAddressOnWindows } else { Blocked::NoAddress(port) }
+    Blocked::NoAddress { port, cloudflare: !on_windows }
 }
 
 /// Whether something can be connected here, from the settings and the
@@ -275,7 +267,9 @@ fn readiness(app: &App<'_>) -> Result<Ready, Blocked> {
         return Err(Blocked::Member);
     }
     let address = match (&status.outside_address, status.usable_outside_address()) {
-        (None, _) => return Err(no_address(cfg!(windows), settings.remote.port)),
+        (None, _) => {
+            return Err(no_address(app.process.os() == "windows", settings.remote.port));
+        }
         (Some(_), None) => return Err(Blocked::UnusableAddress),
         (Some(_), Some(address)) => address.to_string(),
     };
@@ -293,7 +287,7 @@ fn readiness(app: &App<'_>) -> Result<Ready, Blocked> {
             // A service that refuses in words is no service that is down: what
             // it said is shown.
             Err(error) if error.code == ErrorCode::ServerUnreachable && ending(&error).is_none() => {
-                Err(Blocked::ServiceDown)
+                Err(Blocked::ServiceDown { on_windows: app.process.os() == "windows" })
             }
             Err(error) => Err(Blocked::Said(refusal(&error, app.lang))),
         }
@@ -764,10 +758,10 @@ mod tests {
         let asks = std::cell::Cell::new(0);
         let came = entrance_listens(ENTRANCE_WAIT, || {
             asks.set(asks.get() + 1);
-            std::future::ready(Err(Blocked::ServiceDown))
+            std::future::ready(Err(Blocked::ServiceDown { on_windows: false }))
         })
         .await;
-        assert_eq!((came, asks.get()), (Err(Blocked::ServiceDown), 1));
+        assert_eq!((came, asks.get()), (Err(Blocked::ServiceDown { on_windows: false }), 1));
     }
 
     #[test]
@@ -860,9 +854,17 @@ mod tests {
             (denied_text(&denied, en), denied_text(&denied, ko)),
             (Blocked::Settings.sentence(en), Blocked::Settings.sentence(ko)),
             (Blocked::Member.sentence(en), Blocked::Member.sentence(ko)),
-            (Blocked::NoAddress(8362).sentence(en), Blocked::NoAddress(8362).sentence(ko)),
+            (no_address(false, 8362).sentence(en), no_address(false, 8362).sentence(ko)),
+            (no_address(true, 8362).sentence(en), no_address(true, 8362).sentence(ko)),
             (Blocked::UnusableAddress.sentence(en), Blocked::UnusableAddress.sentence(ko)),
-            (Blocked::ServiceDown.sentence(en), Blocked::ServiceDown.sentence(ko)),
+            (
+                Blocked::ServiceDown { on_windows: false }.sentence(en),
+                Blocked::ServiceDown { on_windows: false }.sentence(ko),
+            ),
+            (
+                Blocked::ServiceDown { on_windows: true }.sentence(en),
+                Blocked::ServiceDown { on_windows: true }.sentence(ko),
+            ),
             (Blocked::NotListening.sentence(en), Blocked::NotListening.sentence(ko)),
         ];
         for (english, korean) in pairs {
@@ -873,16 +875,93 @@ mod tests {
     }
 
     #[test]
-    fn on_windows_a_computer_without_an_outside_address_is_not_told_to_get_one() {
-        assert_eq!(no_address(false, 8362), Blocked::NoAddress(8362));
-        assert_eq!(no_address(true, 8362), Blocked::NoAddressOnWindows);
-        assert_eq!(
-            Blocked::NoAddressOnWindows.sentence(Lang::En),
-            "this computer has no outside address, a chat app outside this computer needs one, and tenawa on Windows cannot turn one on yet. Nothing was approved. An app on this computer can use the entrance with a key (`tenawa keys new`)."
+    fn connect_on_a_windows_computer_without_an_address_names_no_cloudflare_tunnel() {
+        let computer = crate::cli::fake_windows::Computer::new("connect-none");
+        let (code, said, complained) = computer.line(&["connect"]);
+        assert_eq!(code, EXIT_FAILED, "{said}{complained}");
+        assert!(complained.contains("setup --address tailscale"), "{complained}");
+        assert!(!complained.contains("cloudflare"), "{complained}");
+    }
+
+    #[test]
+    fn on_windows_a_computer_without_an_outside_address_is_told_how_to_get_one_without_cloudflare() {
+        for lang in [Lang::En, Lang::Ko] {
+            let windows = no_address(true, 8362).sentence(lang);
+            let elsewhere = no_address(false, 8362).sentence(lang);
+            for part in ["setup --address tailscale", "address set", "127.0.0.1:8362"] {
+                assert!(windows.contains(part) && elsewhere.contains(part), "{part}: {windows}");
+            }
+            assert!(!windows.contains("cloudflare") && elsewhere.contains("cloudflare"), "{windows}");
+        }
+    }
+}
+
+/// What `connect` says on a Windows computer whose settings record an outside address: a beginner
+/// reads exactly these. Run on every system, Windows too (the computer is made up). And, beside
+/// them, what a computer that is not Windows is told where the two differ.
+#[cfg(test)]
+mod on_windows {
+    use super::*;
+    use crate::cli::fake_windows::Computer;
+    use crate::cli::testing::run_line;
+    use crate::process::Pretend;
+
+    /// `tenawa connect` in `language` on a made-up computer whose settings hold `address` and
+    /// whose service does not run.
+    fn connect(name: &str, language: &str, address: &str) -> (u8, String, String) {
+        let computer = Computer::new(name);
+        let config = computer.process(&["connect"]).dirs().unwrap().config;
+        std::fs::create_dir_all(&config).unwrap();
+        let settings = format!(
+            "language = \"{language}\"\n\n[outside]\naddress = \"{address}\"\nmade_by = \"tailscale\"\n"
         );
-        assert_eq!(
-            Blocked::NoAddressOnWindows.sentence(Lang::Ko),
-            "이 컴퓨터에는 바깥 주소가 없고, 이 컴퓨터 밖의 채팅 앱에는 바깥 주소가 필요한데, 윈도우의 tenawa 는 아직 그것을 켤 수 없습니다. 아무것도 승인하지 않았습니다. 이 컴퓨터에 있는 앱은 열쇠로 입구를 쓸 수 있습니다(`tenawa keys new`)."
-        );
+        std::fs::write(config.join(tenawa_store::SETTINGS_FILE), settings).unwrap();
+        computer.line(&["connect"])
+    }
+
+    #[test]
+    fn with_a_recorded_address_and_no_service_it_says_how_to_start_the_service_on_windows() {
+        for (language, down, start) in [
+            ("en", "the service of this computer did not answer", "`tenawa serve --detach`"),
+            ("ko", "이 컴퓨터의 서비스가 답하지 않아서", "`tenawa serve --detach`"),
+        ] {
+            let (code, said, complained) = connect("connect-down", language, "https://box.tail1234.ts.net");
+            assert_eq!((code, said.as_str()), (EXIT_FAILED, ""), "{complained}");
+            assert!(complained.contains(down) && complained.contains(start), "{complained}");
+            assert!(!complained.contains("outside address"), "{complained}");
+        }
+    }
+
+    #[test]
+    fn on_a_computer_that_is_not_windows_the_start_it_names_is_that_systems() {
+        for (language, down, start) in [
+            ("en", "the service of this computer did not answer", "`tenawa serve` starts it now"),
+            ("ko", "이 컴퓨터의 서비스가 답하지 않아서", "`tenawa serve` 는 지금 이 터미널에서 켜고"),
+        ] {
+            let computer = Computer::new("connect-down-elsewhere");
+            let mut process = computer.process(&["connect"]);
+            process.computer = Some(Pretend { os: "linux", ..computer.pretend() });
+            let config = process.dirs().unwrap().config;
+            std::fs::create_dir_all(&config).unwrap();
+            let settings = format!(
+                "language = \"{language}\"\n\n[outside]\naddress = \"https://box.tail1234.ts.net\"\nmade_by = \"tailscale\"\n"
+            );
+            std::fs::write(config.join(tenawa_store::SETTINGS_FILE), settings).unwrap();
+            let (code, said, complained) = run_line(&process);
+            assert_eq!((code, said.as_str()), (EXIT_FAILED, ""), "{complained}");
+            assert!(complained.contains(down) && complained.contains(start), "{complained}");
+            assert!(!complained.contains("--detach"), "{complained}");
+        }
+    }
+
+    #[test]
+    fn with_a_recorded_address_that_is_not_plain_it_names_the_command_that_writes_one() {
+        for language in ["en", "ko"] {
+            let (code, said, complained) =
+                connect("connect-unusable", language, "https://user:fake-word@box.example");
+            assert_eq!((code, said.as_str()), (EXIT_FAILED, ""), "{complained}");
+            assert!(complained.contains("tenawa address set"), "{complained}");
+            assert!(!complained.contains("fake-word") && !complained.contains("box.example"), "{complained}");
+        }
     }
 }

@@ -76,9 +76,10 @@ jobs:
     # also run one after the other, each with an engine of its own and 150 s for its facts, and are weighed the same:
     # 70 x 3.5 = 245 minutes, plus up to 30 for a cold build and the steps before the tests, plus 20 budgeted for the step
     # that runs the suites of the six crates (the whole job took 8 and 7 minutes in its two runs of 2026-12-22): 295.
-    # The limit is 308 (the guard in xtask/tests/dist.rs demands at least 298), thirteen more than the sum, so that a run that is red from end to end still ends with a summary
+    # The five tests of setup and uninstall (windows_setup.rs) are weighed the same, 17.5 more.
+    # The limit is 326 (the guard in xtask/tests/dist.rs demands at least 298), thirteen more than the sum, so that a run that is red from end to end still ends with a summary
     # instead of being cut off. A normal run is far shorter (the first phase's whole job took under 5 minutes).
-    timeout-minutes: 308
+    timeout-minutes: 326
     steps:
       - uses: actions/checkout@v4
       - name: Rust toolchain (pinned in rust-toolchain.toml)
@@ -175,11 +176,23 @@ jobs:
           $code = 0
           cargo test --no-fail-fast -p tenawa --lib -- service_body::handed_in assemble::tests 2>&1 | Tee-Object -FilePath $log -Append
           if ($LASTEXITCODE -ne 0) { $code = $LASTEXITCODE }
+          cargo test --no-fail-fast -p tenawa --lib -- service_body::stop_request cli::background_wait 2>&1 | Tee-Object -FilePath $log -Append
+          if ($LASTEXITCODE -ne 0) { $code = $LASTEXITCODE }
           cargo test --no-fail-fast -p tenawa --lib -- upkeep::tests 2>&1 | Tee-Object -FilePath $log -Append
           if ($LASTEXITCODE -ne 0) { $code = $LASTEXITCODE }
           cargo test --no-fail-fast -p tenawa --lib -- pipe_listener::tests 2>&1 | Tee-Object -FilePath $log -Append
           if ($LASTEXITCODE -ne 0) { $code = $LASTEXITCODE }
           cargo test --no-fail-fast -p tenawa --lib -- cli::windows_refusals cli::serve::refusals cli::mcp::tests 2>&1 | Tee-Object -FilePath $log -Append
+          if ($LASTEXITCODE -ne 0) { $code = $LASTEXITCODE }
+          # Setup, uninstall, doctor, status, connect and the outside address on Windows. None needs an engine or a Tailscale:
+          # each test brings its own stand-ins.
+          cargo test --no-fail-fast -p tenawa --lib -- cli::setup::windows cli::uninstall cli::said cli::doctor cli::status upkeep::installers_folder_line cli::setup::outside cli::address cli::connect 2>&1 | Tee-Object -FilePath $log -Append
+          if ($LASTEXITCODE -ne 0) { $code = $LASTEXITCODE }
+          cargo test --no-fail-fast -p tenawa-setup --lib 2>&1 | Tee-Object -FilePath $log -Append
+          if ($LASTEXITCODE -ne 0) { $code = $LASTEXITCODE }
+          cargo test --no-fail-fast -p tenawa-setup --test windows_run_value --test windows_purge 2>&1 | Tee-Object -FilePath $log -Append
+          if ($LASTEXITCODE -ne 0) { $code = $LASTEXITCODE }
+          cargo test --no-fail-fast -p tenawa-setup --test windows_address --test windows_tailscale -- --test-threads=1 2>&1 | Tee-Object -FilePath $log -Append
           if ($LASTEXITCODE -ne 0) { $code = $LASTEXITCODE }
           exit $code
       - name: Tests of the service through the rig (the real tenawa.exe at the ordinary level, the client and the pipe)
@@ -190,11 +203,15 @@ jobs:
           $code = 0
           cargo build -p tenawa --bin tenawa 2>&1 | Tee-Object -FilePath $log -Append
           if ($LASTEXITCODE -ne 0) { $code = $LASTEXITCODE }
+          cargo test --no-fail-fast -p tenawa --test windows_setup -- --test-threads=1 --show-output 2>&1 | Tee-Object -FilePath $log -Append
+          if ($LASTEXITCODE -ne 0) { $code = $LASTEXITCODE }
           cargo test --no-fail-fast -p tenawa --test windows_serve -- --test-threads=1 --show-output 2>&1 | Tee-Object -FilePath $log -Append
           if ($LASTEXITCODE -ne 0) { $code = $LASTEXITCODE }
           cargo test --no-fail-fast -p tenawa --test windows_service_pipe -- --show-output 2>&1 | Tee-Object -FilePath $log -Append
           if ($LASTEXITCODE -ne 0) { $code = $LASTEXITCODE }
           cargo test --no-fail-fast -p tenawa --test windows_service_client -- --show-output 2>&1 | Tee-Object -FilePath $log -Append
+          if ($LASTEXITCODE -ne 0) { $code = $LASTEXITCODE }
+          cargo test --no-fail-fast -p tenawa --test windows_detached -- --test-threads=1 --show-output 2>&1 | Tee-Object -FilePath $log -Append
           if ($LASTEXITCODE -ne 0) { $code = $LASTEXITCODE }
           exit $code
       - name: Tests of the table of tools that Windows may use and of the gate that keeps to it
@@ -409,6 +426,19 @@ jobs:
               'serve_refuses_at_high_integrity_and_says_why'
           )
           $demanded = @{
+              'setup_leaves_a_service_without_a_window_and_uninstall_takes_it_and_the_value_away' = @('RIG=built', 'SETUP=value-written service=running', 'SETUP-ENGINE-ENVIRONMENT=handed-on', 'SETUP-AGAIN=same-value service=left', 'UNINSTALL=service-stopped value-deleted')
+              'uninstall_purge_leaves_no_folder_of_tenawa_and_does_not_touch_the_engines' = @('RIG=built', 'UNINSTALL-PURGE=folders-gone engine-left')
+              'an_engine_in_the_installers_folder_is_used_and_said_without_the_unix_way' = @('RIG=built', 'SETUP-FOLDER=used said')
+              'setup_without_an_engine_and_without_the_tar_of_windows_changes_nothing' = @('RIG=built', 'SETUP-NO-ENGINE=refused nothing-downloaded')
+              'setup_at_a_high_integrity_level_is_refused_and_runs_nothing' = @('SETUP-HIGH=refused nothing-made')
+              'the_pipes_of_the_caller_come_to_their_end_while_the_detached_service_lives' = @('RIG=built', 'DETACHED-PIPES=ended service=alive')
+              'the_detached_service_does_not_share_the_console_of_its_starter' = @('RIG=built', 'DETACHED-CONSOLE=own')
+              'the_log_of_a_detached_service_is_the_accounts_alone' = @('RIG=built', 'DETACHED-LOG=account-and-system protected')
+              'a_second_start_leaves_the_service_that_runs_and_stop_ends_it' = @('RIG=built', 'DETACHED-STOP=ended second-stop=nothing')
+              'stop_where_nothing_ever_ran_ends_well_and_makes_nothing' = @('RIG=built', 'STOP-NOTHING=ok nothing-made')
+              'a_service_that_runs_in_a_window_is_not_stopped_by_the_stop_request' = @('RIG=built', 'STOP-WINDOW=refused service=alive')
+              'a_service_that_does_not_start_is_said_with_what_it_said' = @('RIG=built', 'DETACH-FAILED=said')
+              'detach_at_a_high_integrity_level_is_refused_and_makes_nothing' = @('DETACH-HIGH=refused nothing-made')
               'serve_at_medium_answers_status_over_its_pipe' = @('SERVE-STATUS=')
               'overview_and_look_answer_over_the_cli_at_medium' = @('OVERVIEW-LOOK=')
               'a_tool_that_windows_does_not_offer_is_refused_and_the_screen_does_not_change' = @('CHANGING-TOOLS=')
@@ -493,7 +523,27 @@ jobs:
               'a_name_taken_by_another_pipe_is_a_failed_start_and_gets_no_byte',
               'what_tenawa_keeps_for_itself_does_not_reach_the_engine'
           )
-          $lineNames = @($rigNames) + @($retryNames) + @($serviceNames) + @($serveNames) + @($startNames)
+          # The eight tests of the service without a window (windows_detached.rs): each says one fixed line after its
+          # assertions held, and all but the refusal at the high level say `RIG=` first.
+          $detachNames = @(
+              'the_pipes_of_the_caller_come_to_their_end_while_the_detached_service_lives',
+              'the_detached_service_does_not_share_the_console_of_its_starter',
+              'the_log_of_a_detached_service_is_the_accounts_alone',
+              'a_second_start_leaves_the_service_that_runs_and_stop_ends_it',
+              'stop_where_nothing_ever_ran_ends_well_and_makes_nothing',
+              'a_service_that_runs_in_a_window_is_not_stopped_by_the_stop_request',
+              'a_service_that_does_not_start_is_said_with_what_it_said',
+              'detach_at_a_high_integrity_level_is_refused_and_makes_nothing'
+          )
+          $setupNames = @(
+              'setup_leaves_a_service_without_a_window_and_uninstall_takes_it_and_the_value_away',
+              'uninstall_purge_leaves_no_folder_of_tenawa_and_does_not_touch_the_engines',
+              'an_engine_in_the_installers_folder_is_used_and_said_without_the_unix_way',
+              'setup_without_an_engine_and_without_the_tar_of_windows_changes_nothing',
+              'setup_at_a_high_integrity_level_is_refused_and_runs_nothing'
+          )
+          $lineNames = @($rigNames) + @($retryNames) + @($serviceNames) + @($serveNames) + @($startNames) + @($detachNames)
+          $lineNames += $setupNames
           # The take-back test says `INHERITED=flagged|unflagged|not built: ...` (information only: the case it tries
           # may not be built, so no test must be silent about it); it is shown, and not demanded.
           $infoNames = @('an_administrators_owned_file_with_the_exact_list_is_taken_back')
@@ -513,6 +563,12 @@ jobs:
               if (($line -match '^(RIG|RETRY|INHERITED|JOB|GRANDCHILD|PIPE-AT-MEDIUM|ENGINE-AT-MEDIUM|SHUTDOWN)=') -or ($line -match '^RIG-TOKENS ') -or ($line -match '^(SERVE-STATUS|OVERVIEW-LOOK|CHANGING-TOOLS|SAY-CMD|SAY-POWERSHELL|PRESS-KEYS|STOP-TURN|END-SESSION|KEEP-ALIVE|SAY-HIDDEN|HIDE|CLI-AT-HIGH|SERVICE-PIPE|NAME-TAKEN|SECOND-SERVE|NO-SERVICE|REMOTE|SERVE-SHUTDOWN|ENGINE-START-SELF|ENGINE-AFTER-SERVE|ENGINE-START-NONE|ENGINE-NO-PROGRAM|NO-LISTENER|SERVE-AT-HIGH|STORE-AT-MEDIUM|VALUE-AT-HIGH|SETTINGS-AT-MEDIUM|BATCH-PROMPT|BATCH-FOLDER|BATCH-ENDED|NEW-PROJECT|SCRIPT-ROW|OPEN-TERMINAL|HOME-FOLDER|NEW-BRANCH|EXE-PROMPT|EXE-ARGS|STDIO-MCP|WINFACT-PORT-SHARED|WINFACT-PORT-SHARED-DETAIL|WINFACT-PORT-SHARED-EXCLUSIVE|WINFACT-PORT-WILDCARD|WINFACT-PORT-WILDCARD-LOOPBACK|WINFACT-PORT-WILDCARD-PLAIN|WINFACT-PORT-WILDCARD-PLAIN-LOOPBACK|ENTRANCE-WILDCARD|ENTRANCE-PORT|ENTRANCE-OFF|ENTRANCE-LOGIN|NO-JOIN|OUTSIDE-HIDDEN|ALERT-WEBHOOK|ALERT-TERMINAL|DOCTOR-AT-MEDIUM|SERVE-REFUSAL|MASKS|WEDGE|RESTART-WITH-CLIENT|LARGE-ANSWER|LARGE-ANSWER-WAITS|LARGE-ANSWER-UNREAD-AT-RETURN|SETTLE-SENDS-NOTHING|CARRIES|BUSY|PIPE-LOST|STOP-REQUEST)=') -or ($line -match 'failed: (SETTLE-SENDS-NOTHING|CARRIES|LARGE-ANSWER|LARGE-ANSWER-WAITS|BUSY|PIPE-LOST|STOP-REQUEST)=') -or ($line -match '^(CLIENT-TALKS|CLIENT-REFUSES|NO-VALUE|NO-PIPE|BUSY-FREED|BUSY-STAYS|CASE-NOT-BUILT) ') -or ($line -match '^(ENGINE-STARTED|ENGINE-OUTLIVES-STARTER|ENGINE-SURVIVES-CTRL-BREAK|ALREADY-RUNNING|SECOND-SERVER-START|NO-PROGRAM|START-NAME-TAKEN|ENGINE-ENVIRONMENT)=')) {
                   if ($rigSaid.ContainsKey($section)) { $rigSaid[$section] += $line } else { $rigSaid[$section] = @($line) }
               }
+              if ($line -match '^(SETUP|SETUP-AGAIN|SETUP-ENGINE-ENVIRONMENT|SETUP-FOLDER|SETUP-HIGH|SETUP-NO-ENGINE|UNINSTALL|UNINSTALL-PURGE)=') {
+                  if ($rigSaid.ContainsKey($section)) { $rigSaid[$section] += $line } else { $rigSaid[$section] = @($line) }
+              }
+              if ($line -match '^(DETACHED-PIPES|DETACHED-CONSOLE|DETACHED-LOG|DETACHED-STOP|STOP-NOTHING|STOP-WINDOW|DETACH-FAILED|DETACH-HIGH)=') {
+                  if ($rigSaid.ContainsKey($section)) { $rigSaid[$section] += $line } else { $rigSaid[$section] = @($line) }
+              }
           }
           $rigSummary = @('### What the tests that can only say unknown said (RIG=, RETRY=, INHERITED=, RIG-TOKENS, the lines of the service phase and the lines of the real service)', '')
           foreach ($name in $shownNames) {
@@ -526,6 +582,138 @@ jobs:
           $rigSummary | ForEach-Object { Write-Host $_ }
           if ($env:GITHUB_STEP_SUMMARY) { Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value $rigSummary }
           $names = @(
+              'the_record_says_what_this_run_placed_also_when_the_engine_then_does_not_answer',
+              'a_later_run_drops_the_lines_that_no_longer_hold',
+              'a_run_that_cannot_record_what_it_placed_stops_before_the_settings',
+              'an_engine_that_setup_placed_is_said_with_and_without_purge',
+              'nothing_is_said_of_who_placed_an_engine_without_the_lines_or_without_that_engine',
+              'what_is_said_of_an_engine_setup_placed_is_what_is_true_of_each_system',
+              'an_engine_in_the_installers_folder_is_used_and_said_without_the_unix_way',
+              'setup_at_a_high_integrity_level_is_refused_and_runs_nothing',
+              'setup_leaves_a_service_without_a_window_and_uninstall_takes_it_and_the_value_away',
+              'setup_without_an_engine_and_without_the_tar_of_windows_changes_nothing',
+              'uninstall_purge_leaves_no_folder_of_tenawa_and_does_not_touch_the_engines',
+              'a_boundary_that_gives_no_answer_of_its_own_asks_the_computer',
+              'a_command_longer_than_windows_runs_is_refused',
+              'a_delete_that_did_not_take_is_not_reported_as_done',
+              'a_delete_whose_check_gets_no_answer_is_not_said_to_have_changed_nothing',
+              'a_folder_of_path_with_a_space_and_hangul_in_its_name_is_looked_in',
+              'a_path_that_cannot_stand_between_quotes_in_the_value_is_refused',
+              'a_path_that_is_not_text_is_refused',
+              'a_path_with_a_name_in_hangul_is_recognised_as_setups_own',
+              'a_program_another_account_can_write_is_not_set_to_start',
+              'a_program_is_found_as_name_exe_in_the_folders_of_path_of_any_case',
+              'a_program_of_windows_gets_the_variables_windows_programs_need',
+              'a_record_that_cannot_be_tidied_after_a_delete_still_says_that_it_was_deleted',
+              'a_record_that_cannot_be_tidied_after_a_write_still_says_that_it_was_written',
+              'a_search_that_answers_without_the_value_after_a_write_is_an_answer',
+              'a_search_that_fails_after_a_write_does_not_say_the_value_is_wrong',
+              'a_value_named_in_another_case_is_the_same_value_and_is_left',
+              'a_value_of_another_type_that_holds_the_recorded_text_is_not_setups',
+              'a_value_setup_did_not_write_is_left',
+              'a_value_whose_text_is_in_other_letter_case_is_left',
+              'a_value_that_holds_more_than_setup_wrote_is_left',
+              'a_write_that_did_not_take_is_not_reported_as_done',
+              'a_write_that_is_not_reported_is_not_said_to_have_failed',
+              'a_write_whose_check_gets_no_answer_is_not_said_to_have_changed_nothing',
+              'an_absent_value_is_nothing_to_remove_and_its_record_goes',
+              'an_older_text_stays_in_the_record_until_the_new_one_is_in_place',
+              'an_older_text_stays_while_the_new_one_is_not_confirmed',
+              'another_value_that_holds_the_recorded_text_does_not_make_the_value_setups',
+              'only_full_folders_of_path_are_looked_in',
+              'the_engine_of_windows_is_herdr_core_exe_on_the_path',
+              'the_herdr_app_is_not_looked_for_on_windows',
+              'the_text_is_in_the_record_before_it_is_written',
+              'the_tunnel_has_no_entry_and_the_service_has_no_entry_file',
+              'the_value_is_written_once_and_is_then_setups_own',
+              'the_variables_that_send_the_service_elsewhere_are_named_without_the_shell',
+              'what_other_programs_keep_in_the_key_is_passed_on_nowhere',
+              'when_nothing_can_be_asked_after_a_write_the_value_is_not_said_to_be_wrong',
+              'when_who_can_write_the_program_cannot_be_read_it_is_not_set_to_start',
+              'with_a_record_that_cannot_be_read_nothing_is_asked_or_changed',
+              'with_no_answer_nothing_is_written_or_deleted',
+              'with_no_engine_on_windows_nothing_is_fetched_or_written',
+              'with_no_record_reg_is_not_run_to_tell_what_program_is_registered',
+              'with_no_value_to_delete_an_untidied_record_is_not_said_as_a_delete',
+              'without_a_reg_exe_on_the_path_nothing_is_known',
+              'a_data_folder_that_a_program_holds_keeps_the_record_and_the_next_run_finishes',
+              'a_file_that_a_program_holds_is_named_and_the_next_run_finishes',
+              'a_folder_above_that_is_a_junction_by_now_is_not_removed',
+              'a_folder_of_tenawa_that_lies_in_the_engines_folder_is_not_deleted',
+              'a_folder_that_holds_the_engine_of_windows_is_not_deleted',
+              'a_folder_that_is_a_junction_is_refused_and_one_inside_is_removed_as_itself',
+              'a_folder_that_lies_in_the_engines_folder_by_another_way_is_not_deleted',
+              'what_tenawa_keeps_on_windows_goes_and_the_engine_stays',
+              'a_funnel_that_is_not_seen_to_be_off_stops_the_purge_and_goes_with_the_next_one',
+              'nothing_is_deleted_when_a_line_of_the_record_cannot_be_understood',
+              'nothing_is_deleted_when_the_service_could_not_be_stopped',
+              'nothing_is_deleted_when_what_the_value_holds_is_not_known',
+              'nothing_is_deleted_while_a_funnel_line_is_recorded_and_not_known_to_be_off',
+              'nothing_is_deleted_while_a_service_of_a_window_holds_the_lock',
+              'nothing_is_deleted_while_a_value_that_is_not_setups_stands_under_the_name',
+              'with_the_service_stopped_and_the_value_gone_both_folders_go',
+              'on_windows_an_outside_address_tenawa_cannot_use_is_sent_to_the_address_command',
+              'on_windows_the_entrance_line_says_where_it_stands_and_who_can_reach_it',
+              'on_windows_the_next_step_is_the_one_of_other_systems_and_offers_no_cloudflare_tunnel',
+              'on_windows_a_cloudflare_address_of_the_settings_is_said_to_be_nobodys_to_run_here',
+              'on_windows_no_cloudflare_tunnel_is_offered_and_a_missing_tailscale_has_its_usual_folder',
+              'a_cloudflare_tunnel_is_refused_with_its_reason_before_anything',
+              'a_refused_address_value_lists_no_cloudflare_tunnel_on_windows',
+              'an_elevated_window_is_refused_before_an_address_is_written',
+              'at_a_windows_terminal_the_outside_address_is_asked_and_no_cloudflare_tunnel_is_named',
+              'on_windows_setup_looks_for_tailscale_and_knows_that_no_cloudflare_tunnel_is_set_up',
+              'setup_turns_the_funnel_on_connect_has_the_address_and_uninstall_takes_it_back',
+              'a_tunnel_left_running_is_told_on_windows_alone',
+              'with_a_recorded_address_and_no_service_it_says_how_to_start_the_service_on_windows',
+              'with_a_recorded_address_that_is_not_plain_it_names_the_command_that_writes_one',
+              'on_a_computer_that_is_not_windows_the_start_it_names_is_that_systems',
+              'the_download_is_said_before_it_begins_and_only_when_there_is_one',
+              'the_first_screen_says_whether_tailscale_was_found',
+              'the_role_and_capture_are_not_asked_and_the_address_is',
+              'a_new_window_that_will_not_find_tenawa_is_told_by_setup_and_doctor',
+              'nothing_is_said_where_a_new_window_finds_tenawa_or_it_cannot_be_told',
+              'an_entry_that_cannot_be_compared_silences_only_where_it_could_be_the_folder',
+              'a_folder_of_npm_that_no_path_holds_is_a_question_mark_line_and_nothing_to_fix',
+              'a_cloudflare_address_on_windows_has_nothing_of_setups_to_turn_off',
+              'a_funnel_setup_turns_on_is_https_to_127_0_0_1_recorded_and_turned_off_alone',
+              'a_funnel_that_is_not_seen_to_be_off_stays_recorded_on_windows_too',
+              'an_address_written_by_hand_is_the_persons',
+              'no_answer_from_tailscale_changes_nothing',
+              'no_cloudflare_tunnel_is_offered_or_made_on_windows',
+              'tailscale_exe_is_found_on_the_path_of_windows_and_given_what_a_windows_program_needs',
+              'what_the_person_serves_is_never_changed',
+              'a_funnel_is_turned_on_recorded_and_turned_off_through_a_real_process',
+              'a_funnel_that_is_not_seen_to_be_off_stays_recorded',
+              'a_tailscale_that_fails_or_never_ends_changes_nothing',
+              'the_pipes_of_the_caller_come_to_their_end_while_the_detached_service_lives',
+              'the_detached_service_does_not_share_the_console_of_its_starter',
+              'the_log_of_a_detached_service_is_the_accounts_alone',
+              'a_second_start_leaves_the_service_that_runs_and_stop_ends_it',
+              'stop_where_nothing_ever_ran_ends_well_and_makes_nothing',
+              'a_service_that_runs_in_a_window_is_not_stopped_by_the_stop_request',
+              'a_service_that_does_not_start_is_said_with_what_it_said',
+              'detach_at_a_high_integrity_level_is_refused_and_makes_nothing',
+              'the_stop_request_ends_a_detached_service_and_sends_the_engine_nothing',
+              'a_service_that_was_not_started_detached_has_no_stop_request',
+              'stop_of_a_silent_service_ends_at_its_limit',
+              'a_lost_answer_of_a_service_that_is_gone_is_said_as_asked_and_gone',
+              'a_lost_answer_of_a_service_that_stays_is_said_as_asked_and_still_there',
+              'what_is_said_of_a_lost_answer_does_not_say_that_nothing_was_told',
+              'an_answered_stop_waits_until_the_lock_is_free_and_the_channel_does_not_answer',
+              'stop_says_nothing_to_stop_takes_no_request_and_did_not_ask_apart',
+              'a_refusal_in_words_is_not_a_lost_answer_and_the_one_who_refuses_is_still_there',
+              'detach_beside_a_silent_service_ends_at_its_limit_and_starts_nothing',
+              'detach_whose_service_falls_silent_ends_and_says_it_was_not_ended',
+              'a_held_lock_with_no_answer_is_no_service_that_runs',
+              'a_holder_of_the_lock_that_answers_after_a_while_is_a_service_that_already_runs',
+              'the_number_of_the_answer_says_whether_the_started_process_answers',
+              'a_process_that_ends_without_a_service_did_not_start_one',
+              'the_lock_of_a_data_folder_is_asked_without_making_anything',
+              'after_the_send_only_a_whole_answer_leads_to_not_asked',
+              'a_free_channel_with_a_held_lock_is_not_gone',
+              'what_was_seen_is_what_is_said_of_a_service_that_is_still_there',
+              'one_deadline_covers_the_first_look_and_what_follows_the_launch',
+              'the_lock_is_looked_at_again_after_the_started_process_ended',
               'hello_is_answered_over_the_pipe',
               'a_program_run_in_a_terminal_shows_its_output',
               'no_pipe_is_engine_down_and_nothing_is_sent',
@@ -727,10 +915,35 @@ jobs:
           $listenerExpected = 28
           $listenerRan = @($log | Where-Object { $_ -match '^test (\S+::)?pipe_listener::tests::\S+ \.\.\. ok$' }).Count
           Write-Host ('{0} of {1} tests of pipe_listener::tests ran to ok' -f $listenerRan, $listenerExpected)
+          # The library tests of setup, uninstall, doctor and status, and the engine placing of Windows, by module: at
+          # least this many of each ran to ok (what ran when they were added); a test more does not turn the job red.
+          $moduleFloors = [ordered]@{
+              'boundary::tests' = 1
+              'cli::address::tests' = 6
+              'cli::connect::on_windows' = 3
+              'cli::doctor::tests' = 18
+              'cli::said::tests' = 8
+              'cli::setup::outside::tests' = 2
+              'cli::setup::windows::tests' = 52
+              'cli::status::tests' = 16
+              'cli::uninstall::placed_tests' = 1
+              'cli::uninstall::purge_on_windows' = 10
+              'cli::uninstall::windows::tests' = 6
+              'engine::windows::tests' = 32
+              'remove::tests' = 1
+              'upkeep::installers_folder_line' = 2
+          }
+          $modulesShort = @()
+          foreach ($module in $moduleFloors.Keys) {
+              $ran = @($log | Where-Object { $_ -match ('^test ' + [regex]::Escape($module) + '::[^: ]+ \.\.\. ok$') }).Count
+              Write-Host ('{0}: {1} tests ran to ok (at least {2})' -f $module, $ran, $moduleFloors[$module])
+              if ($ran -lt $moduleFloors[$module]) { $modulesShort += $module }
+          }
           $missing = @($names | Where-Object { -not ($log -match ('^test (\S+::)?' + [regex]::Escape($_) + ' \.\.\. ok$')) })
           foreach ($name in $names) { Write-Host ("{0}: {1}" -f $name, $(if ($missing -contains $name) { 'NOT run to ok' } else { 'ok' })) }
           Write-Host ("{0} of {1} named tests ran to ok" -f ($names.Count - $missing.Count), $names.Count)
           if ($missing.Count -gt 0) { throw "these tests did not run to `ok`: $($missing -join ', ')" }
+          if ($modulesShort.Count -gt 0) { throw "too few tests of these modules ran to ok: $($modulesShort -join ', ')" }
           if ($upkeepRan -ne $upkeepExpected) { throw "the tests of upkeep::tests that ran to `ok` are $upkeepRan, not $upkeepExpected" }
           if ($listenerRan -ne $listenerExpected) { throw "the tests of pipe_listener::tests that ran to `ok` are $listenerRan, not $listenerExpected" }
           # A test that ran to ok without its own line hides whether its rig was built, its retry was seen or a fact of the service phase was shown.

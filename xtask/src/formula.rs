@@ -7,11 +7,13 @@
 
 use std::collections::BTreeMap;
 
-/// The builds tenawa ships, by Rust target name. `dist/pack.sh`,
-/// `dist/checksums.sh`, the formula template,
-/// `dist/npm/tenawa/lib/platforms.js` and `.github/workflows/release.yml`
-/// carry the same four, and `every_install_path_names_the_same_four_builds`
-/// (`xtask/tests/dist.rs`) compares them with this list. `dist/install.sh`
+/// The builds the formula has, by Rust target name: those for macOS and
+/// Linux. The formula template carries the same four, and
+/// `the_formula_names_exactly_four_builds` (`xtask/tests/dist.rs`) compares
+/// both with this list. `dist/pack.sh`,
+/// `dist/checksums.sh` and `dist/npm/tenawa/lib/platforms.js` also know the
+/// Windows build, which goes to npm alone, so `SHA256SUMS` has a line this
+/// command passes over. `dist/install.sh`
 /// names no build: it makes the name from `uname`, which
 /// `each_supported_system_asks_for_its_own_build` checks for each system.
 pub const TARGETS: [&str; 4] = [

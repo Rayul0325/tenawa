@@ -12,7 +12,8 @@
 //!   in [`NEVER_CALLED`] are refused.
 //! - [`ensure_running`] is the one place that may start a stopped engine, and
 //!   only when the setting `engine_start` is `self`. On Unix through the login shell; on Windows
-//!   by running `herdr-core.exe` found on `PATH`, without a window.
+//!   by running `herdr-core.exe`, found on `PATH` or in the folder of the engine's own installer, without a
+//!   window.
 //! - [`fake::FakeEngine`] is a scriptable in-memory engine for the unit tests
 //!   of other crates.
 //!
@@ -43,7 +44,8 @@ pub use attach::{
 pub use changes::{Change, ChangeStream, EngineEvent, SnapshotCause, SubscribeOptions};
 pub use config::{
     EngineConfig, EngineStart, NoProgram, ProgramFile, START_ENV_KEYS, WINDOWS_PROGRAM, assumed_runtime_dir,
-    environment_for_the_engine, find_on_path, find_program, socket_path_from, windows_socket_path_from,
+    environment_for_the_engine, find_on_path, find_on_path_by, find_program, find_windows_engine,
+    is_windows_absolute, official_windows_engine, socket_path_from, windows_socket_path_from,
     with_runtime_dir,
 };
 pub use engine::{

@@ -20,8 +20,8 @@ const DEFAULT_SESSION: &str = "default";
 const FALLBACK_SHELL: &str = "/bin/sh";
 /// The variable that names the user's runtime folder.
 const RUNTIME_DIR_KEY: &str = "XDG_RUNTIME_DIR";
-/// The engine program on Windows: found in the folders of `PATH` ([`find_on_path`]), never in the
-/// current folder, and run by its absolute path.
+/// The engine program on Windows: found in the folders of `PATH`, else in the folder of the engine's own
+/// installer ([`find_windows_engine`]), never in the current folder, and run by its absolute path.
 pub const WINDOWS_PROGRAM: &str = "herdr-core.exe";
 /// The variable that lists the folders the program is looked for in. On an ordinary Windows computer
 /// its name is `Path`: it is matched without regard to case.
@@ -69,14 +69,15 @@ pub struct EngineConfig {
     /// The engine's Unix socket.
     pub socket: PathBuf,
     /// The engine program. A bare name (`hc`) is found by the login shell. On Windows it is
-    /// [`WINDOWS_PROGRAM`], which is looked for in the folders of the `PATH` in `env`.
+    /// [`WINDOWS_PROGRAM`], which is looked for in the folders of the `PATH` in `env`, else in the folder of the
+    /// engine's own installer ([`find_windows_engine`]).
     pub program: PathBuf,
     /// The person's login shell; it starts the engine so that the engine gets
     /// the login environment. Windows has none: the field is empty there and nothing reads it.
     pub login_shell: PathBuf,
     /// The complete environment handed to that login shell. On Windows it is the environment the
-    /// engine itself is started with ([`environment_for_the_engine`]), and its `PATH` is where the
-    /// engine program is looked for.
+    /// engine itself is started with ([`environment_for_the_engine`]), and its `PATH` and `LOCALAPPDATA` say
+    /// where the engine program is looked for ([`find_windows_engine`]).
     pub env: BTreeMap<String, String>,
     /// Who may start a stopped engine.
     pub start: EngineStart,
@@ -202,7 +203,49 @@ pub fn find_on_path(
     program: &str,
     is_file: impl Fn(&Path) -> bool,
 ) -> Option<PathBuf> {
-    first_on_path(env, &[program.to_string()], is_file)
+    find_on_path_by(env, program, is_windows_absolute, is_file)
+}
+
+/// [`find_on_path`] with the question "does this entry name a place by itself" handed in: the one
+/// rule for how a Windows `PATH` is read, shared with `tenawa-setup`. The product asks
+/// [`is_windows_absolute`]; the setup library asks it too, and only on a computer that is not
+/// Windows also takes the full paths of that computer, so that its tests can use real folders.
+pub fn find_on_path_by(
+    env: &BTreeMap<String, String>,
+    program: &str,
+    is_full_path: impl Fn(&str) -> bool,
+    is_file: impl Fn(&Path) -> bool,
+) -> Option<PathBuf> {
+    first_on_path(env, &[program.to_string()], is_full_path, is_file)
+}
+
+/// The engine's program of Windows where the service and setup both look for it (decision 0121): first on the
+/// `PATH`, by the rules of [`find_on_path`], and only when it is not there, in the folder the engine's
+/// installer installs into below `LOCALAPPDATA` ([`tenawa_core::engine::windows_install_dir`]). The one
+/// search, so that setup never places an engine the service would not find, nor over one it would. The
+/// folder counts only when `LOCALAPPDATA` names a place by itself.
+pub fn find_windows_engine(
+    env: &BTreeMap<String, String>,
+    is_full_path: impl Fn(&str) -> bool,
+    is_file: impl Fn(&Path) -> bool,
+) -> Option<PathBuf> {
+    find_on_path_by(env, WINDOWS_PROGRAM, &is_full_path, &is_file)
+        .or_else(|| official_windows_engine(env, is_full_path, is_file))
+}
+
+/// The engine's program in the folder of the engine's installer, when it is there ([`find_windows_engine`]).
+pub fn official_windows_engine(
+    env: &BTreeMap<String, String>,
+    is_full_path: impl Fn(&str) -> bool,
+    is_file: impl Fn(&Path) -> bool,
+) -> Option<PathBuf> {
+    let local =
+        env.iter().find(|(name, _)| name.eq_ignore_ascii_case("LOCALAPPDATA")).map(|(_, value)| value)?;
+    if !is_full_path(local) {
+        return None;
+    }
+    let program = tenawa_core::engine::windows_install_dir(Path::new(local)).join(WINDOWS_PROGRAM);
+    is_file(&program).then_some(program)
 }
 
 /// The first of `names` that is a file, folder of the `PATH` by folder: every name is asked for in
@@ -210,12 +253,13 @@ pub fn find_on_path(
 fn first_on_path(
     env: &BTreeMap<String, String>,
     names: &[String],
+    is_full_path: impl Fn(&str) -> bool,
     is_file: impl Fn(&Path) -> bool,
 ) -> Option<PathBuf> {
     let folders = env.get(path_name(env)?)?;
     path_entries(folders)
         .into_iter()
-        .filter(|entry| is_windows_absolute(entry))
+        .filter(|entry| is_full_path(entry))
         .flat_map(|entry| {
             let divider = if entry.ends_with(['\\', '/']) { "" } else { "\\" };
             names.iter().map(move |name| PathBuf::from(format!("{entry}{divider}{name}")))
@@ -273,7 +317,7 @@ pub fn find_program(
     let found = match program_kind_by(System::Windows, program) {
         ProgramKind::WithFolder if !is_windows_absolute(program) => return Err(NoProgram::NotFullPath),
         ProgramKind::WithFolder => names.iter().map(PathBuf::from).find(|path| is_file(path)),
-        _ => first_on_path(env, &names, is_file),
+        _ => first_on_path(env, &names, is_windows_absolute, is_file),
     };
     let path = found.ok_or(NoProgram::NotFound)?;
     let name = path.to_string_lossy();
@@ -301,7 +345,7 @@ fn path_entries(value: &str) -> Vec<&str> {
 }
 
 /// Whether an entry of `PATH` plainly names a place whatever the current folder and drive are.
-fn is_windows_absolute(entry: &str) -> bool {
+pub fn is_windows_absolute(entry: &str) -> bool {
     fn drive_absolute(text: &str) -> bool {
         let bytes = text.as_bytes();
         bytes.len() >= 3
@@ -940,5 +984,45 @@ mod tests {
             assert_eq!(EngineStart::parse(start.as_str()), Some(start));
             assert_eq!(serde_json::to_value(start).unwrap(), serde_json::json!(start.as_str()));
         }
+    }
+}
+
+/// The one search of the service and of setup for the engine of Windows (decision 0121). Its own module, run on
+/// every operating system.
+#[cfg(test)]
+mod windows_engine_search {
+    use super::*;
+
+    fn env(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
+        pairs.iter().map(|(name, value)| ((*name).to_string(), (*value).to_string())).collect()
+    }
+
+    fn full(entry: &str) -> bool {
+        is_windows_absolute(entry) || entry.starts_with('/')
+    }
+
+    #[test]
+    fn the_path_comes_first_and_the_installers_folder_only_after_it() {
+        let official = tenawa_core::engine::windows_install_dir(Path::new("/local")).join("herdr-core.exe");
+        let on_path = PathBuf::from("/tools/herdr-core.exe");
+        let both = env(&[("Path", "/tools/"), ("LocalAppData", "/local")]);
+        let either = |file: &Path| file == on_path || file == official;
+        assert_eq!(find_windows_engine(&both, full, either), Some(on_path.clone()));
+        let only_the_folder = |file: &Path| file == official;
+        assert_eq!(find_windows_engine(&both, full, only_the_folder), Some(official.clone()));
+        assert_eq!(find_windows_engine(&both, full, |_| false), None);
+        assert_eq!(find_windows_engine(&env(&[("PATH", "/tools/")]), full, only_the_folder), None);
+    }
+
+    #[test]
+    fn a_folder_of_the_application_data_that_is_not_a_full_path_is_not_looked_in() {
+        for value in ["", "local", r"C:local", r"\local"] {
+            let with = env(&[("LOCALAPPDATA", value)]);
+            assert_eq!(official_windows_engine(&with, is_windows_absolute, |_| true), None, "{value:?}");
+        }
+        assert!(
+            official_windows_engine(&env(&[("LOCALAPPDATA", r"C:\Data")]), is_windows_absolute, |_| true)
+                .is_some()
+        );
     }
 }

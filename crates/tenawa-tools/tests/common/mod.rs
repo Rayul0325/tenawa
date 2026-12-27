@@ -3,10 +3,11 @@
 #![allow(dead_code)]
 
 use serde_json::{Value, json};
+use std::future::Future;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tenawa_agents::AgentSet;
 use tenawa_core::names::Dirs;
 use tenawa_core::{Level, ToolError, ToolResult};
@@ -23,6 +24,24 @@ use tenawa_tools::{
 pub const START: &str = "2026-03-01T10:00:00Z";
 /// This computer's host name in tests.
 pub const HOST: &str = "studio";
+/// How long [`eventually`] waits.
+pub const PATIENCE: Duration = Duration::from_secs(20);
+
+/// Poll `check` until it gives something, for at most [`PATIENCE`].
+pub async fn eventually<T, F, Fut>(what: &str, mut check: F) -> T
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Option<T>>,
+{
+    let started = Instant::now();
+    loop {
+        if let Some(value) = check().await {
+            return value;
+        }
+        assert!(started.elapsed() < PATIENCE, "timed out waiting for: {what}");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
 
 /// The secret the screen tokens of a test store are keyed with: the benches
 /// put it into the store's data folder before anything asks for a token

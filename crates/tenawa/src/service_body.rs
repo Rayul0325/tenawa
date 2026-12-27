@@ -42,7 +42,7 @@
 //! here, so that a test can run the real body over a listener it hands in.
 
 use crate::assemble::{Inputs, JoinedTo, Link, LocalInputs, assemble, assemble_local, longest_call};
-use crate::channel::{Ending, Ops, answer_line, refusal};
+use crate::channel::{Ending, Op, Ops, answer_line, refusal};
 use crate::health::Health;
 use crate::job::{Job, Shutdown, finish_calls};
 use crate::meeting::Meeting;
@@ -153,6 +153,12 @@ pub trait Seam: Send + Sync {
     /// Clean up the endpoint when the service ends (on Unix: remove the
     /// socket file). Said nothing about when there is nothing to clean.
     fn remove_endpoint(&self, data: &Path);
+    /// The operations of the inside channel that come with the way the service was started, beside the
+    /// ones of its shape: none, except the stop request of a service that has no window (Windows,
+    /// [`crate::ops::stop_ops`]).
+    fn own_ops(&self) -> Vec<Op> {
+        Vec::new()
+    }
 }
 
 impl ServeError {
@@ -474,7 +480,7 @@ async fn run_as<S: Seam>(
     ));
 
     let jobs = start_jobs(assembly.jobs, &shutdown, &assembly.health, log);
-    let ops = Arc::new(Ops::new(assembly.ops));
+    let ops = Arc::new(Ops::new(assembly.ops.into_iter().chain(seam.own_ops())));
     let mut connections = JoinSet::new();
     let mut look = tokio::time::interval(PLACE_CHECK_EVERY);
     let ended = loop {
@@ -1020,6 +1026,7 @@ mod tests {
         use crate::channel::Op;
         use crate::meeting::{self, OP_CHANNEL_ACK, OP_CHANNEL_NEXT, POLL_LIMIT};
         use serde_json::json;
+        use std::os::fd::AsFd;
         use std::sync::atomic::{AtomicBool, Ordering};
         use tenawa_alerts::ChannelSender;
         use tenawa_store::DeliveryError;
@@ -1042,6 +1049,15 @@ mod tests {
                 let answer: Value = serde_json::from_str(&line).unwrap();
                 assert_eq!(answer["ok"], true, "{answer}");
                 answer["result"].clone()
+            }
+
+            /// The bridge goes away: the end of its stream is sent, then the socket is dropped. Dropping
+            /// alone is not enough to be seen. A child process that another test starts while a socket is
+            /// being made can get a copy of it (macOS marks a new socket close-on-exec in a second step),
+            /// and then the service sees no end until that child ends, which the stopped clock of a test
+            /// does not wait for.
+            async fn leave(mut self) {
+                self.0.get_mut().shutdown().await.unwrap();
             }
         }
 
@@ -1088,7 +1104,7 @@ mod tests {
             assert_eq!(early.read().await, json!({"state": "taken"}));
 
             // The first bridge goes away (its process ended).
-            drop(first);
+            first.leave().await;
             settle().await;
             assert!(!meeting.waits_under("desk"), "the name is still held by a bridge that is gone");
             assert!(first_conversation.is_finished(), "the conversation went on for a client that is gone");
@@ -1111,6 +1127,22 @@ mod tests {
             );
         }
 
+        /// What a child process that got a copy of the socket does, done by hand: the bridge is still seen
+        /// to leave.
+        #[tokio::test(start_paused = true)]
+        async fn a_bridge_that_leaves_is_seen_to_leave_while_somebody_else_holds_a_copy_of_its_socket() {
+            let (meeting, ops, shutdown, _trigger) = meeting_and_ops();
+            let (mut bridge, conversation) = connect(&ops, &shutdown);
+            bridge.send(OP_CHANNEL_NEXT, json!({"name": "desk"})).await;
+            settle().await;
+            assert!(meeting.waits_under("desk"));
+            let copy = bridge.0.get_ref().as_fd().try_clone_to_owned().unwrap();
+            bridge.leave().await;
+            settle().await;
+            assert!(conversation.is_finished() && !meeting.waits_under("desk"));
+            drop(copy);
+        }
+
         #[tokio::test(start_paused = true)]
         async fn a_delivery_right_after_the_connection_of_the_bridge_closed_is_unreachable_and_nothing_is_handed_over()
          {
@@ -1119,7 +1151,7 @@ mod tests {
             bridge.send(OP_CHANNEL_NEXT, json!({"name": "desk"})).await;
             settle().await;
             assert!(meeting.waits_under("desk"));
-            drop(bridge);
+            bridge.leave().await;
             settle().await;
             let after = Instant::now();
             assert_eq!(deliver(&meeting, "x").await.unwrap(), Err(DeliveryError::Unreachable));
@@ -1192,7 +1224,7 @@ mod tests {
             let (mut client, _) = connect(&ops, &shutdown);
             client.send("slow", json!({})).await;
             started.notified().await;
-            drop(client);
+            client.leave().await;
             settle().await;
             release.notify_one();
             settle().await;
@@ -1305,6 +1337,12 @@ mod integrity_rule {
         }
     }
 }
+
+/// The stop request of a service that was started detached (decision 0119), through the real body. (Its own file
+/// and above `handed_in`: the number of tests of that module is pinned to the Windows job.)
+#[cfg(test)]
+#[path = "service_body_stop_tests.rs"]
+mod stop_request;
 
 /// The body of the service over a listener the test hands in (the tenth plan: what the
 /// service brings up is the same code on every operating system, and the seam is the only

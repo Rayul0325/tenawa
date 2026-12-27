@@ -14,6 +14,9 @@
 //!   computers included.
 //! - `leave`: on a joined computer, tell the main computer and forget it.
 //!
+//! One more, `stop`, is brought only by the service of Windows that was started
+//! with `tenawa serve --detach` ([`stop_ops`]): it has no window to be closed.
+//!
 //! The two operations of the bridge of a channel (`channel_next`,
 //! `channel_ack`) are in [`crate::meeting`]; they are no tools either.
 
@@ -27,6 +30,7 @@ use tenawa_core::{ErrorCode, ToolError, ToolResult};
 use tenawa_session::{Audience, local_address};
 use tenawa_store::{Store, StoreError};
 use tenawa_tools::{Caller, Dispatcher, Finished, SessionsView, ToolContext, rfc3339};
+use tokio::sync::mpsc::UnboundedSender;
 
 pub use crate::channel::OP_CALL;
 /// The operation that hides a session.
@@ -37,6 +41,32 @@ pub const OP_UNHIDE: &str = "unhide";
 pub const OP_STATUS: &str = "status";
 /// The operation that takes a joined computer away from its main computer.
 pub const OP_LEAVE: &str = "leave";
+
+/// The operation that ends the service. Only a service that was started detached has it.
+pub const OP_STOP: &str = "stop";
+
+/// What the stop operation puts in the service's stop event; the log says it was received.
+pub const STOP_REQUEST: &str = "a stop request";
+
+/// The stop operation, for a service that was started `detached`; none for any other (a service in a
+/// window is ended in that window).
+///
+/// It is an operation of the inside channel and no tool: no entrance from outside and no MCP server can
+/// ask for it. All it does is raise the service's own stop event, as closing a window would; it has no
+/// way to the engine.
+pub fn stop_ops(detached: bool, stop: UnboundedSender<&'static str>) -> Vec<Op> {
+    if !detached {
+        return Vec::new();
+    }
+    vec![Op::new(OP_STOP, move |_params| {
+        // The body answers the calls that are open, this one too, before it ends.
+        let raised = stop
+            .send(STOP_REQUEST)
+            .map(|()| json!({"stopping": true}))
+            .map_err(|_| ToolError::new(ErrorCode::Internal, "The service could not be told to stop."));
+        async move { raised }
+    })]
+}
 
 /// The operations of this crate, over the service's one dispatcher and its
 /// side of the line between computers.

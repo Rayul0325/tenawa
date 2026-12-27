@@ -57,8 +57,11 @@
 //! the command fails, and it says which file it is and how to go on.
 
 use super::address::forget_address;
+use super::background::Stopped;
 use super::capture::{setting_not_off_sentence, still_there_sentence};
-use super::here::{Here, by_hand_text, files_text, record_unreadable_sentence, update_settings};
+use super::here::{
+    Here, by_hand_text, files_text, level_refusal, record_unreadable_sentence, update_settings,
+};
 use super::join::{is_joined, leave_main, not_told};
 use super::status::shown_outside_address;
 use super::{App, CommandSpec, EXIT_FAILED, EXIT_OK, Out, said};
@@ -73,12 +76,15 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tenawa_agents::USER_DIR_NAME;
 use tenawa_setup::autostart::{undo_commands, unregister};
-use tenawa_setup::made;
+use tenawa_setup::made::{self, PlacedAs, PlacedEntry};
 use tenawa_setup::{
-    AutoStartError, EntryKind, Os, Place, PurgeError, ShellFileError, Unregistered, capture_off, purge,
+    AutoStartError, EntryKind, HerdrApp, Os, Place, PurgeError, ShellFileError, Unregistered, capture_off,
+    look_for_herdr_app, purge, still_placed,
 };
 use tenawa_store::{Kept, Others, Purged, SETTINGS_FILE};
 use tokio::time::Instant;
+
+mod windows;
 
 pub fn command() -> CommandSpec {
     CommandSpec {
@@ -176,6 +182,11 @@ fn still_running_sentence(lang: Lang, running: &Running) -> String {
 }
 
 fn run(app: &App<'_>, matches: &ArgMatches, out: &mut Out<'_>) -> u8 {
+    // Before anything is changed or run: an elevated window (Windows).
+    if let Some(refusal) = level_refusal(app.process, "uninstall", app.lang) {
+        out.complain(&refusal);
+        return EXIT_FAILED;
+    }
     let here = match Here::of(app) {
         Ok(here) => here,
         Err(problem) => {
@@ -184,7 +195,14 @@ fn run(app: &App<'_>, matches: &ArgMatches, out: &mut Out<'_>) -> u8 {
         }
     };
     let purging = matches.get_flag("purge");
-    here.with(app, |place| take_away(app, place, purging, out))
+    if here.platform.os == Os::Windows
+        && let Some(refusal) = windows::refusal(app.process, app.lang)
+    {
+        out.complain(&refusal);
+        return EXIT_FAILED;
+    }
+    let stop = || super::background::stop_now(app, app.lang);
+    here.with(app, |place| take_away(app, place, purging, out, stop))
 }
 
 /// What is said about an auto-start entry that could not be taken away:
@@ -462,7 +480,15 @@ fn purge_folders(lang: Lang, place: &Place<'_>, out: &mut Out<'_>, _held: &Held)
     failed
 }
 
-fn take_away(app: &App<'_>, place: &Place<'_>, purging: bool, out: &mut Out<'_>) -> u8 {
+/// Everything `uninstall` does once it starts. `stop` stops the service started without a window (asked on
+/// Windows only).
+fn take_away(
+    app: &App<'_>,
+    place: &Place<'_>,
+    purging: bool,
+    out: &mut Out<'_>,
+    stop: impl FnOnce() -> Stopped,
+) -> u8 {
     let lang = app.lang;
     // What setup made is remembered in the setup record. A record that is there and cannot be
     // read is not an empty one: what setup turned on is not known, so nothing is taken away
@@ -474,6 +500,8 @@ fn take_away(app: &App<'_>, place: &Place<'_>, purging: bool, out: &mut Out<'_>)
     // Whether lingering was seen turned on while setup ran: read now, before
     // `--purge` deletes the record, and said in the last line.
     let linger_note = made::linger_turned_on(place);
+    // What setup created of the engine, for the same reason read now.
+    let engine_placed = made::engine_placed(place);
     // What setup made that is still in effect after this run, each in a few
     // words: with any of it left, the command fails and nothing is purged.
     let mut still: Vec<String> = Vec::new();
@@ -504,71 +532,84 @@ fn take_away(app: &App<'_>, place: &Place<'_>, purging: bool, out: &mut Out<'_>)
         }
     }
 
-    // The capture line: the setting first, so that capture is off whatever
-    // happens to the files; then every start-up file on its own. (Nothing is
-    // written where the setting is not on.)
-    if tenawa_store::load_settings(&app.dirs.config)
-        .is_ok_and(|settings| settings.capture.enabled == Some(true))
-        && let Err(error) = update_settings(app, |settings| settings.capture.enabled = Some(false))
-    {
-        complain(
-            out,
-            &setting_not_off_sentence(lang, &error.to_string()),
-            lang.pick(
-                "the setting `[capture] enabled` is still on",
-                "설정 `[capture] enabled` 가 아직 켜져 있습니다",
-            ),
-        );
-    }
-    let off = capture_off(place);
-    if off.files.is_empty() && off.left.is_empty() {
-        out.say(
-            lang.pick(
+    // (Windows has no capture: no start-up file is looked at.)
+    let on_windows = place.platform.os == Os::Windows;
+    if !on_windows {
+        // The capture line: the setting first, so that capture is off whatever
+        // happens to the files; then every start-up file on its own. (Nothing is
+        // written where the setting is not on.)
+        if tenawa_store::load_settings(&app.dirs.config)
+            .is_ok_and(|settings| settings.capture.enabled == Some(true))
+            && let Err(error) = update_settings(app, |settings| settings.capture.enabled = Some(false))
+        {
+            complain(
+                out,
+                &setting_not_off_sentence(lang, &error.to_string()),
+                lang.pick(
+                    "the setting `[capture] enabled` is still on",
+                    "설정 `[capture] enabled` 가 아직 켜져 있습니다",
+                ),
+            );
+        }
+        let off = capture_off(place);
+        if off.files.is_empty() && off.left.is_empty() {
+            out.say(lang.pick(
                 "Capture line: no start-up file held it.",
                 "붙잡기 줄: 들어 있는 시작 파일이 없었습니다.",
-            ),
-        );
-    } else if !off.files.is_empty() {
-        out.write(&format!(
-            "{}\n{}",
-            lang.pick("Capture line: taken out of", "붙잡기 줄: 다음에서 뺐습니다"),
-            files_text(lang, place, &off.files)
-        ));
-    }
-    for problem in &off.left {
-        let file = problem.file().map(|file| place.shown(file)).unwrap_or_default();
-        let left = match (problem, lang) {
-            // No file is named: the record that names them cannot be read.
-            (ShellFileError::RecordUnreadable(_), Lang::En) => {
-                "the capture line may still be in a start-up file (the setup record that names them cannot be read)".to_string()
-            }
-            (ShellFileError::RecordUnreadable(_), Lang::Ko) => {
-                "붙잡기 줄이 시작 파일에 아직 있을 수 있습니다 (그 파일을 적어 둔 준비 기록을 읽을 수 없습니다)".to_string()
-            }
-            (_, Lang::En) => format!("the capture line may still be in {file}"),
-            (_, Lang::Ko) => format!("붙잡기 줄이 아직 {file} 에 있을 수 있습니다"),
-        };
-        complain(out, &still_there_sentence(lang, place, problem), &left);
+            ));
+        } else if !off.files.is_empty() {
+            out.write(&format!(
+                "{}\n{}",
+                lang.pick("Capture line: taken out of", "붙잡기 줄: 다음에서 뺐습니다"),
+                files_text(lang, place, &off.files)
+            ));
+        }
+        for problem in &off.left {
+            let file = problem.file().map(|file| place.shown(file)).unwrap_or_default();
+            let left = match (problem, lang) {
+                // No file is named: the record that names them cannot be read.
+                (ShellFileError::RecordUnreadable(_), Lang::En) => {
+                    "the capture line may still be in a start-up file (the setup record that names them cannot be read)".to_string()
+                }
+                (ShellFileError::RecordUnreadable(_), Lang::Ko) => {
+                    "붙잡기 줄이 시작 파일에 아직 있을 수 있습니다 (그 파일을 적어 둔 준비 기록을 읽을 수 없습니다)".to_string()
+                }
+                (_, Lang::En) => format!("the capture line may still be in {file}"),
+                (_, Lang::Ko) => format!("붙잡기 줄이 아직 {file} 에 있을 수 있습니다"),
+            };
+            complain(out, &still_there_sentence(lang, place, problem), &left);
+        }
     }
 
-    // The auto-start entry: unloaded first, and its file deleted only then.
+    // The auto-start entry: unloaded first, and its file deleted only then. (Windows has a
+    // value of the account's `Run` key and no entry: ask, stop the service, delete.)
     let mut unloaded = false;
-    match unregister(place, EntryKind::Service) {
-        Ok(entry) => {
-            unloaded = entry.unloaded;
-            let what = lang.pick("Auto-start entry", "자동 시작 등록");
-            match entry_gone_sentence(lang, place.platform.os, what, &place.shown(&entry.file), &entry) {
-                Some(said) => out.say(&said),
-                None => {
-                    out.say(lang.pick("Auto-start entry: there was none.", "자동 시작 등록: 없었습니다."))
+    if on_windows {
+        let taken = windows::take_auto_start(place, lang, stop);
+        for line in &taken.said {
+            out.say(line);
+        }
+        if let Some((problem, left)) = &taken.left {
+            complain(out, problem, left);
+        }
+    } else {
+        match unregister(place, EntryKind::Service) {
+            Ok(entry) => {
+                unloaded = entry.unloaded;
+                let what = lang.pick("Auto-start entry", "자동 시작 등록");
+                match entry_gone_sentence(lang, place.platform.os, what, &place.shown(&entry.file), &entry) {
+                    Some(said) => out.say(&said),
+                    None => {
+                        out.say(lang.pick("Auto-start entry: there was none.", "자동 시작 등록: 없었습니다."))
+                    }
                 }
             }
+            Err(error) => complain(
+                out,
+                &entry_left_sentence(lang, &error, &undo_commands(place, EntryKind::Service)),
+                lang.pick("the auto-start entry is still there", "자동 시작 등록이 아직 남아 있습니다"),
+            ),
         }
-        Err(error) => complain(
-            out,
-            &entry_left_sentence(lang, &error, &undo_commands(place, EntryKind::Service)),
-            lang.pick("the auto-start entry is still there", "자동 시작 등록이 아직 남아 있습니다"),
-        ),
     }
 
     // The outside address, and the settings setup wrote for what is gone.
@@ -657,7 +698,12 @@ fn take_away(app: &App<'_>, place: &Place<'_>, purging: bool, out: &mut Out<'_>)
     // The service the entry ran ends with the entry: it gets a moment for
     // that. One that somebody started by hand goes on running.
     let client = app.client();
-    let (running, ends) = match app.block_on(wait_for_the_service(&client, unloaded)) {
+    // (On Windows the service was asked to stop above, and what came of it was said there.)
+    let waited = match on_windows {
+        true => Ok((None, Instant::now())),
+        false => app.block_on(wait_for_the_service(&client, unloaded)),
+    };
+    let (running, ends) = match waited {
         Ok(waited) => waited,
         Err(_) => (None, Instant::now()),
     };
@@ -706,7 +752,87 @@ fn take_away(app: &App<'_>, place: &Place<'_>, purging: bool, out: &mut Out<'_>)
         ));
     }
     out.say(&stays);
+    // Whose engine stays: only what setup created and is still just as it was, and only with the program.
+    if let Some(said) = placed_said(lang, place, &engine_placed) {
+        out.say(&said);
+    }
     if failed { EXIT_FAILED } else { EXIT_OK }
+}
+
+/// What is said of the engine setup put on this computer, from the entries of the setup record. `None`
+/// when nothing of it is to be said.
+fn placed_said(lang: Lang, place: &Place<'_>, recorded: &[PlacedEntry]) -> Option<String> {
+    let still = still_placed(recorded, place.platform.os);
+    if still.is_empty() {
+        return None;
+    }
+    let (mut folders, files): (Vec<_>, Vec<_>) =
+        still.into_iter().partition(|entry| entry.was == PlacedAs::Folder);
+    // The inner folder first: it has to go before the one around it is empty.
+    folders.sort_by_key(|entry| std::cmp::Reverse(entry.path.components().count()));
+    let shown =
+        |entries: &[PlacedEntry]| entries.iter().map(|entry| place.shown(&entry.path)).collect::<Vec<_>>();
+    let app = match look_for_herdr_app(place) {
+        HerdrApp::Found(app) => Some(place.shown(&app)),
+        HerdrApp::NotFound | HerdrApp::NotLookedFor => None,
+    };
+    Some(placed_sentence(lang, place.platform.os, &shown(&files), &shown(&folders), app.as_deref()))
+}
+
+/// The words for [`placed_said`]: the files and links one by one, the folders only as "if empty then",
+/// and what else may use the engine (`herdr_app`: the app, where it was seen).
+fn placed_sentence(
+    lang: Lang,
+    os: Os,
+    files: &[String],
+    folders: &[String],
+    herdr_app: Option<&str>,
+) -> String {
+    let mut said = lang
+        .pick(
+            "tenawa setup put the engine on this computer. What it created and is still just as it was put there:",
+            "tenawa 준비 명령이 이 컴퓨터에 엔진을 놓았습니다. 그때 만든 것 가운데 놓은 그대로인 것:",
+        )
+        .to_string();
+    for file in files {
+        said.push_str("\n  ");
+        said.push_str(file);
+    }
+    let listed = folders.join(", ");
+    match (folders.len(), lang) {
+        (0, _) => {}
+        (1, Lang::En) => said.push_str(&format!("\nand this folder, if it is empty then: {listed}.")),
+        (_, Lang::En) => said.push_str(&format!("\nand these folders, if they are empty then: {listed}.")),
+        (_, Lang::Ko) => said.push_str(&format!("\n그리고 그 뒤에 비어 있으면 이 폴더: {listed}.")),
+    }
+    said.push('\n');
+    said.push_str(&match (herdr_app, lang) {
+        (Some(app), Lang::En) => format!(
+            "The Herdr app is on this computer ({app}) and may use this engine. Another program may too; delete these only when you know of none."
+        ),
+        (Some(app), Lang::Ko) => format!(
+            "이 컴퓨터에 Herdr 앱({app})이 있고 이 엔진을 쓸 수 있습니다. 다른 프로그램도 쓸 수 있습니다. 쓰는 것이 없다고 알 때만 지우세요."
+        ),
+        (None, Lang::En) => {
+            "Another program on this computer may use this engine; delete these only when you know of none."
+                .to_string()
+        }
+        (None, Lang::Ko) => {
+            "이 컴퓨터의 다른 프로그램이 이 엔진을 쓸 수 있습니다. 쓰는 것이 없다고 알 때만 지우세요.".to_string()
+        }
+    });
+    match os {
+        Os::Windows => said.push_str(lang.pick(
+            " Restart the computer first: a running engine holds its files.",
+            " 먼저 컴퓨터를 다시 시작하세요: 켜져 있는 엔진은 자기 파일을 쥐고 있습니다.",
+        )),
+        Os::MacOs => said.push_str(lang.pick(
+            " Where the engine was installed as the app bundle Herdr Core.app, tenawa does not know where that bundle is: the engine's own documentation says how to remove it.",
+            " 엔진을 앱 번들 Herdr Core.app 으로 설치한 경우, 그 번들이 어디 있는지는 tenawa 가 알지 못합니다. 지우는 법은 엔진의 문서를 따르세요.",
+        )),
+        Os::Linux => {}
+    }
+    said
 }
 
 /// What stays after `uninstall`, from what is there now: the engine, tenawa's folders that are
@@ -779,6 +905,47 @@ mod stays_tests {
             assert_eq!(said(lang, &folders, true), format!("{}{extra}", said(lang, &folders, false)));
             assert_eq!(said(lang, &[], true), format!("{}{extra}", said(lang, &[], false)));
         }
+    }
+}
+
+#[cfg(test)]
+mod placed_tests {
+    use super::*;
+
+    #[test]
+    fn what_is_said_of_an_engine_setup_placed_is_what_is_true_of_each_system() {
+        let files = ["~/a".to_string(), "~/b".to_string()];
+        let folders = ["~/c".to_string()];
+        let said = |lang, os, folders: &[String], app| placed_sentence(lang, os, &files, folders, app);
+        assert_eq!(
+            said(Lang::En, Os::Linux, &[], None),
+            "tenawa setup put the engine on this computer. What it created and is still just as it was put there:\n  ~/a\n  ~/b\nAnother program on this computer may use this engine; delete these only when you know of none."
+        );
+        assert_eq!(
+            said(Lang::Ko, Os::Linux, &[], None),
+            "tenawa 준비 명령이 이 컴퓨터에 엔진을 놓았습니다. 그때 만든 것 가운데 놓은 그대로인 것:\n  ~/a\n  ~/b\n이 컴퓨터의 다른 프로그램이 이 엔진을 쓸 수 있습니다. 쓰는 것이 없다고 알 때만 지우세요."
+        );
+        assert_eq!(
+            said(Lang::En, Os::Windows, &folders, None),
+            "tenawa setup put the engine on this computer. What it created and is still just as it was put there:\n  ~/a\n  ~/b\nand this folder, if it is empty then: ~/c.\nAnother program on this computer may use this engine; delete these only when you know of none. Restart the computer first: a running engine holds its files."
+        );
+        assert_eq!(
+            said(Lang::Ko, Os::Windows, &folders, None),
+            "tenawa 준비 명령이 이 컴퓨터에 엔진을 놓았습니다. 그때 만든 것 가운데 놓은 그대로인 것:\n  ~/a\n  ~/b\n그리고 그 뒤에 비어 있으면 이 폴더: ~/c.\n이 컴퓨터의 다른 프로그램이 이 엔진을 쓸 수 있습니다. 쓰는 것이 없다고 알 때만 지우세요. 먼저 컴퓨터를 다시 시작하세요: 켜져 있는 엔진은 자기 파일을 쥐고 있습니다."
+        );
+        let two = ["~/c".to_string(), "~/d".to_string()];
+        assert!(
+            said(Lang::En, Os::Linux, &two, None)
+                .contains("\nand these folders, if they are empty then: ~/c, ~/d.\n")
+        );
+        assert_eq!(
+            said(Lang::En, Os::MacOs, &[], Some("/Applications/Herdr.app")),
+            "tenawa setup put the engine on this computer. What it created and is still just as it was put there:\n  ~/a\n  ~/b\nThe Herdr app is on this computer (/Applications/Herdr.app) and may use this engine. Another program may too; delete these only when you know of none. Where the engine was installed as the app bundle Herdr Core.app, tenawa does not know where that bundle is: the engine's own documentation says how to remove it."
+        );
+        assert_eq!(
+            said(Lang::Ko, Os::MacOs, &[], Some("/Applications/Herdr.app")),
+            "tenawa 준비 명령이 이 컴퓨터에 엔진을 놓았습니다. 그때 만든 것 가운데 놓은 그대로인 것:\n  ~/a\n  ~/b\n이 컴퓨터에 Herdr 앱(/Applications/Herdr.app)이 있고 이 엔진을 쓸 수 있습니다. 다른 프로그램도 쓸 수 있습니다. 쓰는 것이 없다고 알 때만 지우세요. 엔진을 앱 번들 Herdr Core.app 으로 설치한 경우, 그 번들이 어디 있는지는 tenawa 가 알지 못합니다. 지우는 법은 엔진의 문서를 따르세요."
+        );
     }
 }
 
@@ -1167,5 +1334,292 @@ mod tests {
         assert!(out.contains("agent definition files"), "{out}");
         assert!(out.contains("engine is never removed"), "{out}");
         assert_eq!(run_line(&process(&["uninstall", "--everything"])).0, EXIT_USAGE);
+    }
+}
+
+/// `uninstall --purge` on a computer of Windows: a made-up one, on every operating system.
+#[cfg(test)]
+mod purge_on_windows {
+    use super::*;
+    use crate::cli::fake_windows::Computer;
+    use crate::process::Process;
+    use std::fs;
+    use tenawa_setup::run_value;
+    use tenawa_store::Settings;
+
+    /// A computer on which setup registered the service, with what tenawa keeps in its two folders.
+    fn filled(name: &str) -> Computer {
+        let mut computer = Computer::new(name);
+        computer.engine_in_its_own_folder();
+        computer.with(|place| {
+            run_value::register(place).unwrap();
+            fs::create_dir_all(&place.dirs.config).unwrap();
+            fs::write(place.dirs.config.join("settings.toml"), "language = \"en\"\n").unwrap();
+            for name in ["history.jsonl", "service.log", "service.lock", "connections.json"] {
+                fs::write(place.dirs.data.join(name), "").unwrap();
+            }
+        });
+        computer
+    }
+
+    /// `uninstall --purge` with a service that answers the stop with `stopped`: the exit code, what was said,
+    /// what was complained of.
+    fn purge(computer: &Computer, stopped: Stopped) -> (u8, String, String) {
+        let process = Process::default();
+        computer.with(|place| {
+            let app = App {
+                process: &process,
+                dirs: place.dirs.clone(),
+                settings: Ok(Settings::default()),
+                lang: Lang::En,
+                tools: crate::assemble::tool_set().unwrap(),
+            };
+            let (mut said, mut complained) = (Vec::new(), Vec::new());
+            let mut out = Out { out: &mut said, err: &mut complained };
+            let code = take_away(&app, place, true, &mut out, move || stopped);
+            (code, String::from_utf8(said).unwrap(), String::from_utf8(complained).unwrap())
+        })
+    }
+
+    fn gone() -> Stopped {
+        Stopped::Gone("The tenawa service was told to stop.".to_string())
+    }
+
+    fn folders_are_there(computer: &Computer) -> (bool, bool) {
+        computer.with(|place| {
+            (
+                place.dirs.data.join("history.jsonl").is_file(),
+                place.dirs.config.join("settings.toml").is_file(),
+            )
+        })
+    }
+
+    /// An address that setup turned on and that is not seen to be off keeps tenawa's folders: the
+    /// record is what lets a later run turn it off. From `setup` to `--purge` as the commands run.
+    #[test]
+    fn a_funnel_that_is_not_seen_to_be_off_stops_the_purge_and_goes_with_the_next_one() {
+        for signed_out in [false, true] {
+            let mut computer = Computer::new(if signed_out { "purge-signed-out" } else { "purge-kept" });
+            computer.engine_in_its_own_folder();
+            computer.with_tailscale();
+            let words = ["setup", "--start-mode", "ask", "--address", "tailscale", "--language", "en"];
+            let (_, said, complained) = computer.line(&words);
+            assert!(computer.funnel.get() && computer.value().is_some(), "{said}{complained}");
+
+            // The whole of `uninstall --purge`, but for the stop of a service, which is Windows' own.
+            let uninstall = || {
+                let process = computer.process(&["uninstall", "--purge"]);
+                let dirs = process.dirs().unwrap();
+                let settings = tenawa_store::load_settings(&dirs.config).map_err(|error| error.to_string());
+                let tools = crate::assemble::tool_set().unwrap();
+                let app = App { process: &process, dirs, settings, lang: Lang::En, tools };
+                let (mut said, mut complained) = (Vec::new(), Vec::new());
+                let mut out = Out { out: &mut said, err: &mut complained };
+                let here = Here::of(&app).unwrap();
+                let code = here.with(&app, |place| take_away(&app, place, true, &mut out, gone));
+                let record = std::fs::read_to_string(app.dirs.data.join("setup-made")).ok();
+                (code, String::from_utf8(said).unwrap(), String::from_utf8(complained).unwrap(), record)
+            };
+            if signed_out {
+                computer.signed_out.set(true);
+            } else {
+                computer.keeps_the_funnel.set(true);
+            }
+            let (code, said, complained, record) = uninstall();
+            assert_eq!(code, EXIT_FAILED, "{said}{complained}");
+            assert!(complained.contains("were not deleted"), "{said}{complained}");
+            let on = if signed_out { "may still be on" } else { "is still on" };
+            assert!(complained.contains(on), "{said}{complained}");
+            assert!(record.is_some_and(|record| record.contains("funnel\t443\t/")), "{complained}");
+            assert!(computer.funnel.get());
+
+            computer.signed_out.set(false);
+            computer.keeps_the_funnel.set(false);
+            let (code, said, complained, record) = uninstall();
+            assert_eq!(code, EXIT_OK, "{said}{complained}");
+            assert!(!computer.funnel.get() && record.is_none(), "{said}{complained}");
+            assert!(said.contains("tenawa's folders: deleted"), "{said}{complained}");
+        }
+    }
+
+    /// `uninstall`, with `--purge` or without, in a language: what was said.
+    fn uninstall_saying(computer: &Computer, purging: bool, lang: Lang) -> String {
+        let process = Process::default();
+        computer.with(|place| {
+            let app = App {
+                process: &process,
+                dirs: place.dirs.clone(),
+                settings: Ok(Settings::default()),
+                lang,
+                tools: crate::assemble::tool_set().unwrap(),
+            };
+            let (mut said, mut complained) = (Vec::new(), Vec::new());
+            let mut out = Out { out: &mut said, err: &mut complained };
+            take_away(&app, place, purging, &mut out, gone);
+            String::from_utf8(said).unwrap()
+        })
+    }
+
+    /// What setup writes when it put the engine of this computer there; the files as a person is shown them.
+    fn placed_by_setup(computer: &Computer) -> (String, String) {
+        let folder = computer.engine_folder();
+        let program = folder.join("herdr-core.exe");
+        let entries = [
+            PlacedEntry {
+                path: program.clone(),
+                was: PlacedAs::File {
+                    sha256: tenawa_setup::engine::sha256_hex(&fs::read(&program).unwrap()),
+                },
+            },
+            PlacedEntry { path: folder.clone(), was: PlacedAs::Folder },
+        ];
+        computer.with(|place| {
+            made::remember_engine_placed(place, &entries).unwrap();
+            (place.shown(&program), place.shown(&folder))
+        })
+    }
+
+    const PLACED_WORDS: [(Lang, &str); 2] = [
+        (Lang::En, "tenawa setup put the engine on this computer"),
+        (Lang::Ko, "tenawa 준비 명령이 이 컴퓨터에 엔진을 놓았습니다"),
+    ];
+
+    #[test]
+    fn an_engine_that_setup_placed_is_said_with_and_without_purge() {
+        for purging in [false, true] {
+            for (lang, words) in PLACED_WORDS {
+                let computer = filled(&format!("placed-said-{purging}-{lang:?}"));
+                let (program, folder) = placed_by_setup(&computer);
+                // The engine's folder of records is not offered, whether it is there or not.
+                let records = computer.engine_folder().parent().unwrap().parent().unwrap().join("herdr-core");
+                fs::create_dir_all(&records).unwrap();
+                let said = uninstall_saying(&computer, purging, lang);
+                assert!(said.contains(words) && said.contains(&program) && said.contains(&folder), "{said}");
+                let records = computer.with(|place| place.shown(&records));
+                assert!(!said.lines().any(|line| line.trim() == records), "{purging} {lang:?}: {said}");
+                let record = computer.with(|place| place.dirs.data.join("setup-made").is_file());
+                assert_eq!(record, !purging, "{said}");
+            }
+        }
+    }
+
+    /// Nothing is claimed of an engine that setup did not place, or of one that is not as it was.
+    #[test]
+    fn nothing_is_said_of_who_placed_an_engine_without_the_lines_or_without_that_engine() {
+        for (lang, words) in PLACED_WORDS {
+            let without_line = filled(&format!("placed-no-line-{lang:?}"));
+            let said = uninstall_saying(&without_line, false, lang);
+            assert!(!said.contains(words), "{said}");
+
+            let other_engine = filled(&format!("placed-other-{lang:?}"));
+            let _ = placed_by_setup(&other_engine);
+            fs::write(other_engine.engine_folder().join("herdr-core.exe"), "another").unwrap();
+            let said = uninstall_saying(&other_engine, false, lang);
+            assert!(!said.contains(words) && !said.contains("herdr-core.exe"), "{said}");
+        }
+    }
+
+    #[test]
+    fn with_the_service_stopped_and_the_value_gone_both_folders_go() {
+        let computer = filled("purge-all");
+        let (code, said, complained) = purge(&computer, gone());
+        assert_eq!(code, EXIT_OK, "{said}{complained}");
+        assert_eq!(computer.value(), None);
+        computer.with(|place| {
+            assert!(!place.dirs.data.exists() && !place.dirs.config.exists(), "{said}{complained}");
+            assert!(tenawa_setup::engine_there(place).is_some(), "the engine went");
+        });
+        assert!(said.contains("tenawa's folders: deleted"), "{said}");
+        assert!(!said.contains("--purge"), "{said}");
+    }
+
+    #[test]
+    fn nothing_is_deleted_when_what_the_value_holds_is_not_known() {
+        let computer = filled("purge-no-answer");
+        computer.no_answer.set(true);
+        let (code, said, complained) = purge(&computer, gone());
+        assert_eq!(code, EXIT_FAILED, "{said}{complained}");
+        assert_eq!(folders_are_there(&computer), (true, true), "{complained}");
+        assert!(complained.contains("were not deleted"), "{complained}");
+    }
+
+    #[test]
+    fn nothing_is_deleted_while_a_value_that_is_not_setups_stands_under_the_name() {
+        let computer = filled("purge-foreign");
+        computer.set("somebody's");
+        let (code, _, complained) = purge(&computer, gone());
+        assert_eq!(code, EXIT_FAILED, "{complained}");
+        assert_eq!(folders_are_there(&computer), (true, true), "{complained}");
+        assert_eq!(computer.value().as_deref(), Some("somebody's"));
+    }
+
+    #[test]
+    fn nothing_is_deleted_when_the_service_could_not_be_stopped() {
+        let computer = filled("purge-not-stopped");
+        let (code, _, complained) = purge(&computer, Stopped::Not("It still holds the data folder.".into()));
+        assert_eq!(code, EXIT_FAILED, "{complained}");
+        assert_eq!(folders_are_there(&computer), (true, true), "{complained}");
+        assert_eq!(computer.value(), Some(computer.command()));
+    }
+
+    #[test]
+    fn nothing_is_deleted_while_a_service_of_a_window_holds_the_lock() {
+        let computer = filled("purge-window");
+        let lock = computer.with(|place| {
+            fs::OpenOptions::new().write(true).open(place.dirs.data.join("service.lock")).unwrap()
+        });
+        lock.try_lock().unwrap();
+        let (code, said, complained) = purge(&computer, Stopped::TakesNone);
+        assert_eq!(code, EXIT_FAILED, "{said}{complained}");
+        assert_eq!(folders_are_there(&computer), (true, true), "{complained}");
+        assert!(
+            said.contains("Ctrl+C") && complained.contains("holds the service lock"),
+            "{said}{complained}"
+        );
+    }
+
+    /// Also when the settings hold no address and only the setup record names the funnel.
+    #[test]
+    fn nothing_is_deleted_while_a_funnel_line_is_recorded_and_not_known_to_be_off() {
+        for settings_name_it in [true, false] {
+            let computer = filled(&format!("purge-funnel-{settings_name_it}"));
+            computer.with(|place| {
+                if settings_name_it {
+                    let settings = "language = \"en\"\n\n[outside]\naddress = \"https://box.example.ts.net\"\nmade_by = \"tailscale\"\n";
+                    fs::write(place.dirs.config.join("settings.toml"), settings).unwrap();
+                }
+                let record = place.dirs.data.join(tenawa_setup::made::RECORD_FILE);
+                let mut text = fs::read_to_string(&record).unwrap();
+                text.push_str("funnel\t443\t/\nfunnel-to\t443\t/\t8362\n");
+                fs::write(record, text).unwrap();
+            });
+            // (There is no `tailscale` on this computer's `PATH`, so the funnel cannot be turned off.)
+            let (code, said, complained) = purge(&computer, gone());
+            assert_eq!(code, EXIT_FAILED, "{said}{complained}");
+            assert_eq!(folders_are_there(&computer), (true, true), "{complained}");
+            assert!(complained.contains("were not deleted"), "{said}{complained}");
+        }
+    }
+
+    /// A record with a line nobody can understand says nothing about what setup made: nothing is taken away
+    /// and nothing deleted, and the file and the line are named.
+    #[test]
+    fn nothing_is_deleted_when_a_line_of_the_record_cannot_be_understood() {
+        let computer = filled("purge-broken-line");
+        let lines = computer.with(|place| {
+            let record = place.dirs.data.join(tenawa_setup::made::RECORD_FILE);
+            let mut text = fs::read_to_string(&record).unwrap();
+            let lines = text.lines().count() + 1;
+            // (The tab of a `funnel` line is lost.)
+            text.push_str("funnel 443 /\n");
+            fs::write(record, text).unwrap();
+            lines
+        });
+        let (code, said, complained) = purge(&computer, gone());
+        assert_eq!(code, EXIT_FAILED, "{said}{complained}");
+        assert_eq!(folders_are_there(&computer), (true, true), "{complained}");
+        assert_eq!(computer.value(), Some(computer.command()), "{said}{complained}");
+        assert!(complained.contains(tenawa_setup::made::RECORD_FILE), "{complained}");
+        assert!(complained.contains(&format!("line {lines} of it cannot be understood")), "{complained}");
     }
 }

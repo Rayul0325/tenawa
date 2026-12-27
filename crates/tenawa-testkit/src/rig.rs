@@ -38,6 +38,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 #[cfg(windows)]
 pub mod lowered;
 
+/// What the stand-in `reg.exe` of the rig helper lists as the data of another program's value: no output of
+/// the product may hold it.
+pub const OTHER_PROGRAMS_DATA: &str = "C:\\other\\program.exe --their-own-key tnw-not-ours";
+
 /// The start of the line of a test whose rig was built; what Windows says of the token follows
 /// ([`built_line`]).
 pub const BUILT_PREFIX: &str = "RIG=built";

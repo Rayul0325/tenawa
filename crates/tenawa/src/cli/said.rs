@@ -12,9 +12,10 @@
 
 use crate::lang::Lang;
 use tenawa_core::engine::MIN_VERSION;
+use tenawa_setup::run_value::{AccessProblem, MAX_COMMAND, NoAnswer, RUN_KEY, RunValueError, VALUE_NAME};
 use tenawa_setup::{
-    AddressError, AutoStartError, EngineError, Harm, LoaderProblem, NoAddress, OffAgain, OffFailure, Place,
-    PurgeError, Shared443, ShellFileError, Unreadable, UnreadableWhy, Withheld, ended,
+    AddressError, AutoStartError, EngineError, Harm, LoaderProblem, NoAddress, NotPlaced, OffAgain,
+    OffFailure, Place, PurgeError, Shared443, ShellFileError, Unreadable, UnreadableWhy, Withheld, ended,
 };
 
 /// Why the setup record cannot be read: a clause without a period at its end
@@ -34,6 +35,85 @@ fn unreadable_why(why: &UnreadableWhy) -> String {
     match why {
         UnreadableWhy::NotText => "글이 아닌 바이트가 들어 있습니다".to_string(),
         UnreadableWhy::System(said) => said.clone(),
+        UnreadableWhy::Line(number) => format!("{number}번째 줄을 알아들을 수 없습니다"),
+    }
+}
+
+/// Why `reg.exe` gave no answer, or did not do what it was asked: a clause
+/// without a period at its end (what the system said stands as it came).
+pub(crate) fn no_answer(lang: Lang, why: &NoAnswer) -> String {
+    match (lang, why) {
+        (Lang::En, why) => why.to_string(),
+        (Lang::Ko, NoAnswer::NotFound) => "PATH 에서 `reg.exe` 를 찾지 못했습니다".to_string(),
+        (Lang::Ko, NoAnswer::NotRun(said)) => format!("`reg.exe` 를 실행하지 못했습니다: {said}"),
+        (Lang::Ko, NoAnswer::TimedOut) => "`reg.exe` 가 제때 끝나지 않았습니다".to_string(),
+        (Lang::Ko, NoAnswer::Failed(Some(code))) => format!("`reg.exe` 가 종료 코드 {code} 로 끝났습니다"),
+        (Lang::Ko, NoAnswer::Failed(None)) => "`reg.exe` 가 종료 코드 없이 끝났습니다".to_string(),
+    }
+}
+
+/// Why who can write a file or folder could not be told: a clause without a
+/// period at its end.
+fn access_problem(lang: Lang, problem: &AccessProblem) -> String {
+    match (lang, problem) {
+        (Lang::En, problem) => problem.to_string(),
+        (Lang::Ko, AccessProblem::Missing) => "그것이 없습니다".to_string(),
+        (Lang::Ko, AccessProblem::Denied) => "보안 설정을 읽을 권한이 거부됐습니다".to_string(),
+        (Lang::Ko, AccessProblem::NotRead) => "접근 목록을 읽지 못했습니다".to_string(),
+        (Lang::Ko, AccessProblem::System(said)) => said.clone(),
+    }
+}
+
+/// Why the `Run` value of Windows was not written or not taken away: a clause
+/// without a period at its end. After `reg.exe` was told to change the value,
+/// neither language says that nothing was changed.
+pub(crate) fn run_value(lang: Lang, error: &RunValueError) -> String {
+    let value = format!("{RUN_KEY} 의 값 `{VALUE_NAME}`");
+    match (lang, error) {
+        (Lang::En, error) => error.to_string(),
+        (Lang::Ko, RunValueError::RecordUnreadable(record)) => {
+            format!("{}. 그래서 아무것도 쓰거나 지우지 않았습니다", unreadable(lang, record))
+        }
+        (Lang::Ko, RunValueError::Record(problem)) => format!("준비 기록을 쓰지 못했습니다: {problem}"),
+        (Lang::Ko, RunValueError::WrittenNotTidied(problem)) => {
+            format!("{value} 는 썼지만, 그 뒤에 준비 기록을 정리하지 못했습니다: {problem}")
+        }
+        (Lang::Ko, RunValueError::DeletedNotTidied(problem)) => {
+            format!("{value} 는 지웠지만, 그 뒤에 준비 기록을 정리하지 못했습니다: {problem}")
+        }
+        (Lang::Ko, RunValueError::Unwritable) => {
+            "tenawa 프로그램의 경로는 `Run` 값에 적을 수 없습니다".to_string()
+        }
+        (Lang::Ko, RunValueError::TooLong(length)) => {
+            format!("`Run` 값에 넣을 명령이 {length}자로, 윈도우가 실행하는 {MAX_COMMAND}자보다 깁니다")
+        }
+        (Lang::Ko, RunValueError::WritableByOthers(path)) => format!(
+            "다른 계정이 {} 에 쓸 수 있을지 몰라, 로그인할 때 켜지도록 등록하지 않았습니다",
+            path.display()
+        ),
+        (Lang::Ko, RunValueError::AccessUnknown { path, problem }) => format!(
+            "{} 에 누가 쓸 수 있는지 읽지 못해 ({}), 로그인할 때 켜지도록 등록하지 않았습니다",
+            path.display(),
+            access_problem(lang, problem)
+        ),
+        (Lang::Ko, RunValueError::NotOurs) => {
+            format!("{value} 는 준비 명령이 쓴 것이 아니거나 그 뒤에 바뀌어서 그대로 두었습니다")
+        }
+        (Lang::Ko, RunValueError::NoAnswer(why)) => format!(
+            "{value} 에 무엇이 들었는지 물어보지 못해 ({}), 아무것도 바꾸지 않았습니다",
+            no_answer(lang, why)
+        ),
+        (Lang::Ko, RunValueError::Failed(why)) => format!(
+            "`reg.exe` 가 {value} 를 썼다거나 지웠다고 알려 주지 않아 ({}), 지금 무엇이 들었는지는 모릅니다",
+            no_answer(lang, why)
+        ),
+        (Lang::Ko, RunValueError::Unconfirmed(why)) => format!(
+            "`reg.exe` 는 성공했다고 했지만, 그 뒤에 {value} 가 제대로인지 확인하지 못했습니다 ({})",
+            no_answer(lang, why)
+        ),
+        (Lang::Ko, RunValueError::NotAsAsked) => {
+            format!("`reg.exe` 는 성공했다고 했지만 {value} 가 바라던 대로가 아닙니다")
+        }
     }
 }
 
@@ -89,6 +169,16 @@ pub(crate) fn no_address(lang: Lang, reason: &NoAddress) -> String {
             "원격 입구에 고정 포트가 없어 (설정의 `[remote] port = 0`) 넘겨 줄 곳이 없습니다".to_string()
         }
         (Lang::Ko, NoAddress::TailscaleNotReady(said)) => format!("Tailscale 에 물어볼 수 없었습니다: {said}"),
+        (Lang::Ko, NoAddress::TailscaleNotRunning(state)) => {
+            format!("Tailscale 이 실행 중이 아닙니다 (상태 `{state}`). 켜고 로그인한 뒤 다시 실행하세요")
+        }
+        (Lang::Ko, NoAddress::MayBeOn { command, status, by_hand }) => {
+            let command = command.as_ref().map(|said| format!(" (명령: {})", ended(said))).unwrap_or_default();
+            format!(
+                "Tailscale 이 Funnel 을 켰는지 알 수 없습니다{command}: 그 뒤에 물어볼 수 없었습니다 ({}). 그 funnel 은 준비 기록에 적어 두었으므로 나중에 `tenawa setup` 이나 `tenawa uninstall` 이 정리합니다. 확인: `tailscale funnel status`. 직접 끄려면: `{by_hand}`",
+                ended(status)
+            )
+        }
         (Lang::Ko, NoAddress::TailscaleBusy) => {
             "Tailscale 이 이 컴퓨터의 443 포트로 이미 다른 것을 내보내고 있습니다. tenawa 는 그것을 바꾸지 않습니다"
                 .to_string()
@@ -104,6 +194,9 @@ pub(crate) fn no_address(lang: Lang, reason: &NoAddress) -> String {
         (Lang::Ko, NoAddress::CloudflareRefused(said)) => {
             format!("cloudflared 가 터널을 만들지 못했습니다: {said}")
         }
+        (Lang::Ko, NoAddress::CloudflareNotOnWindows) => {
+            "윈도우에서는 tenawa 가 Cloudflare 터널을 만들지 않습니다. Tailscale 을 쓰거나(--address tailscale), 직접 만든 터널의 주소를 적으세요(--address https://...)".to_string()
+        }
         (Lang::Ko, NoAddress::CloudflareElsewhere(id)) => format!(
             "`tenawa` 라는 Cloudflare 터널이 계정에 이미 있지만 ({id}) 그 인증 파일이 이 컴퓨터에 없습니다 (~/.cloudflared/{id}.json). 다른 컴퓨터에서 만든 터널입니다. 그 터널을 쓰는 컴퓨터가 더 없다면 지우고 (`cloudflared tunnel delete tenawa`) 준비 명령을 다시 실행하세요. 아니면 여기서는 Tailscale 을 쓰거나 주소를 직접 적으세요 (`tenawa address set https://...`)"
         ),
@@ -113,7 +206,7 @@ pub(crate) fn no_address(lang: Lang, reason: &NoAddress) -> String {
         }
         (Lang::Ko, NoAddress::OldFunnel { problem, by_hand }) => format!(
             "준비 명령은 새 funnel 을 켜기 전에 이전에 켠 자기 funnel 을 끄려고 `{by_hand}` 를 실행했지만 실패했습니다 ({}). 그래서 아무것도 켜지 않았고, 준비 기록에는 그 funnel 이 그대로 적혀 있습니다. 그 명령을 직접 실행한 뒤 준비 명령을 다시 실행하세요",
-            ended(problem)
+            ended(&why_not_off(lang, problem))
         ),
     };
     ended(&said).to_string()
@@ -217,8 +310,16 @@ fn off_again(lang: Lang, funnel: &OffAgain) -> String {
         (Lang::Ko, OffAgain::Off) => "준비 명령이 방금 켠 funnel 은 다시 껐습니다.".to_string(),
         (Lang::Ko, OffAgain::StillOn { problem, by_hand }) => format!(
             "준비 명령이 방금 켠 funnel 을 다시 끄지 못했습니다 ({}). 아직 켜져 있을 수 있고 준비 기록에 남아 있으므로, 나중에 `tenawa setup` 이나 `tenawa uninstall` 이 끕니다. 직접 끄려면: `{by_hand}`.",
-            ended(problem)
+            ended(&why_not_off(lang, problem))
         ),
+    }
+}
+
+/// Why a funnel is not off: the tool's own words where its command said why.
+fn why_not_off(lang: Lang, why: &OffFailure) -> String {
+    match why {
+        OffFailure::NotTurnedOff(said) => said.clone(),
+        other => off_failure(lang, other),
     }
 }
 
@@ -232,6 +333,13 @@ pub(crate) fn off_failure(lang: Lang, why: &OffFailure) -> String {
         (Lang::Ko, OffFailure::NotTurnedOff(said)) => {
             format!("Tailscale 이 Funnel 을 끄지 않았습니다: {said}")
         }
+        (Lang::Ko, OffFailure::StillThere) => {
+            "`tailscale` 은 정상으로 끝났지만 funnel 이 그대로 있습니다".to_string()
+        }
+        (Lang::Ko, OffFailure::NotConfirmed(why)) => format!("funnel 이 꺼졌는지 알 수 없습니다: {why}"),
+        (Lang::Ko, OffFailure::TailscaleNotRunning(state)) => format!(
+            "Tailscale 이 실행 중이 아닙니다 (상태 `{state}`). 그때는 funnel 이 설정되어 있어도 보이지 않습니다"
+        ),
         (Lang::Ko, OffFailure::EntryNotUnloaded { entry, problem }) => {
             format!(
                 "자동 시작 등록 `{entry}` 을 내리지 못해 ({}) 그대로 두었습니다",
@@ -254,7 +362,7 @@ pub(crate) fn off_failure(lang: Lang, why: &OffFailure) -> String {
 /// unloaded and whose file is left, [`OffFailure::EntryFileLeft`], is off:
 /// the sentences say that in words of their own.)
 pub(crate) fn still_on(lang: Lang, why: &OffFailure) -> &'static str {
-    match (matches!(why, OffFailure::NotTurnedOff(_)), lang) {
+    match (matches!(why, OffFailure::NotTurnedOff(_) | OffFailure::StillThere), lang) {
         (true, Lang::En) => "is still on",
         (false, Lang::En) => "may still be on",
         (true, Lang::Ko) => "아직 켜져 있",
@@ -433,6 +541,50 @@ pub(crate) fn engine(lang: Lang, error: &EngineError) -> String {
         (Lang::Ko, EngineError::NothingInstalled(program)) => {
             format!("엔진 설치가 끝났지만 {} 에 엔진이 없습니다.", program.display())
         }
+        (Lang::Ko, EngineError::NoOwnFolder) => {
+            format!("`LOCALAPPDATA` 가 폴더를 가리키지 않아 엔진을 놓을 곳이 없습니다. {nothing}")
+        }
+        (Lang::Ko, EngineError::NoWindowsTar) => format!(
+            "PATH 에서 윈도우 자신의 `tar.exe` (%SystemRoot%\\System32 의 것) 를 찾지 못했습니다. {nothing}"
+        ),
+        (Lang::Ko, EngineError::OtherBuild { url, stated, built_in }) => format!(
+            "엔진의 배포 목록 ({url}) 을 쓸 수 없습니다: 윈도우 빌드의 SHA-256 으로 적힌 값 ({stated}) 이 이 tenawa 에 박아 둔 값 ({built_in}) 과 다릅니다. {nothing}"
+        ),
+        (Lang::Ko, EngineError::Incomplete) => format!(
+            "엔진 빌드를 풀지 못했습니다: 받은 것에 온전한 엔진이 없습니다 (`herdr-core.exe` 와 `conpty\\conpty.dll` 이 모두 있지는 않습니다). {nothing}"
+        ),
+        // (What this run wrote is taken back where it can be: nothing is claimed of it.)
+        (Lang::Ko, EngineError::NotPlaced { folder, why }) => {
+            format!("{} 에 엔진을 놓지 못했습니다: {}.", folder.display(), not_placed(why))
+        }
+        // (The engine is there: it is not said that nothing was installed.)
+        (Lang::Ko, EngineError::Placed { program, problem, .. }) => format!(
+            "{} 에 엔진이 있습니다: 받은 파일이 SHA-256 확인을 통과해 거기에 놓았지만, 버전을 묻는 일이 잘 끝나지 않았습니다. {} 놓은 것은 그대로 두었습니다. `tenawa setup` 을 다시 실행하세요: 그 엔진을 살필 뿐 아무것도 내려받지 않습니다.",
+            program.display(),
+            engine(lang, problem)
+        ),
+    }
+}
+
+/// [`NotPlaced`] in Korean: a clause without a period at its end.
+fn not_placed(why: &NotPlaced) -> String {
+    let again = "`tenawa setup` 을 다시 실행하세요";
+    match why {
+        NotPlaced::Taken(path) => {
+            format!("{} 가 이미 있어 그대로 두었습니다. 다른 곳으로 옮긴 뒤 {again}", path.display())
+        }
+        NotPlaced::Differs(path) => format!(
+            "{} 가 이미 있는데 빌드의 파일이 아니어서 그대로 두었습니다. 다른 곳으로 옮긴 뒤 {again}",
+            path.display()
+        ),
+        NotPlaced::WritableByOthers(path) => format!(
+            "다른 계정이 {} 에 쓸 수 있을지 몰라 거기에 놓지 않았습니다. 그 권한을 없앤 뒤 {again}",
+            path.display()
+        ),
+        NotPlaced::AccessUnknown { path, problem } => {
+            format!("{} 에 누가 쓸 수 있는지 읽지 못해 ({problem}) 거기에 놓지 않았습니다", path.display())
+        }
+        NotPlaced::System(said) => said.clone(),
     }
 }
 
@@ -450,9 +602,19 @@ pub(crate) fn purge(lang: Lang, error: &PurgeError) -> String {
         (Lang::Ko, PurgeError::IsRoot(folder)) => {
             format!("{} 는 `/` 라서 지우지 않습니다. {nothing}", folder.display())
         }
-        (Lang::Ko, PurgeError::IsLink(folder)) => format!(
-            "{} 는 심볼릭 링크입니다. 링크가 가리키는 곳은 tenawa 가 지울 것이 아닙니다. {nothing}",
-            folder.display()
+        (Lang::Ko, PurgeError::IsLink(folder)) => {
+            // (On Windows it may be a junction, which is not told apart from a symbolic link.)
+            let kind =
+                if cfg!(windows) { "다른 폴더로 이어지는 연결" } else { "심볼릭 링크" };
+            format!(
+                "{} 는 {kind}입니다. 링크가 가리키는 곳은 tenawa 가 지울 것이 아닙니다. {nothing}",
+                folder.display()
+            )
+        }
+        (Lang::Ko, PurgeError::InsideEngine { folder, engines }) => format!(
+            "{} 는 엔진의 폴더({}) 안에 있습니다. tenawa 는 그 안에서는 아무것도 지우지 않습니다. {nothing}",
+            folder.display(),
+            engines.display()
         ),
         (Lang::Ko, PurgeError::HasParentParts(folder)) => format!(
             "{} 는 이름에 `..` 가 들어 있습니다. tenawa 는 그렇게 적힌 폴더를 지우지 않습니다. {nothing}",
@@ -495,6 +657,113 @@ mod tests {
     }
 
     #[test]
+    fn every_reason_of_the_run_value_is_said_in_korean_too_and_no_later_one_says_nothing_changed() {
+        let answers = [
+            NoAnswer::NotFound,
+            NoAnswer::NotRun("no".into()),
+            NoAnswer::TimedOut,
+            NoAnswer::Failed(Some(1)),
+            NoAnswer::Failed(None),
+        ];
+        for why in &answers {
+            assert_eq!(no_answer(Lang::En, why), why.to_string());
+            assert!(korean(&no_answer(Lang::Ko, why)), "{why:?}");
+        }
+        let path = || PathBuf::from("/h/x");
+        let problems = [
+            AccessProblem::Missing,
+            AccessProblem::Denied,
+            AccessProblem::NotRead,
+            AccessProblem::System("busy".into()),
+        ];
+        for problem in &problems {
+            let error = RunValueError::AccessUnknown { path: path(), problem: problem.clone() };
+            assert_eq!(run_value(Lang::En, &error), error.to_string());
+            assert!(korean(&run_value(Lang::Ko, &error)), "{error:?}");
+        }
+        assert!(
+            run_value(
+                Lang::Ko,
+                &RunValueError::AccessUnknown { path: path(), problem: AccessProblem::Denied }
+            )
+            .contains("권한이 거부")
+        );
+        let before = [
+            RunValueError::RecordUnreadable(Unreadable::of(UnreadableWhy::NotText)),
+            RunValueError::Record("x".into()),
+            RunValueError::Unwritable,
+            RunValueError::TooLong(261),
+            RunValueError::WritableByOthers(path()),
+            RunValueError::NotOurs,
+            RunValueError::NoAnswer(NoAnswer::TimedOut),
+        ];
+        let after = [
+            RunValueError::WrittenNotTidied("x".into()),
+            RunValueError::DeletedNotTidied("x".into()),
+            RunValueError::Failed(NoAnswer::TimedOut),
+            RunValueError::Unconfirmed(NoAnswer::TimedOut),
+            RunValueError::NotAsAsked,
+        ];
+        for error in before.iter().chain(&after) {
+            assert_eq!(run_value(Lang::En, error), error.to_string());
+            assert!(korean(&run_value(Lang::Ko, error)), "{error:?}");
+        }
+        for error in &after {
+            let said = run_value(Lang::Ko, error);
+            assert!(!said.contains("바꾸지 않았습니다") && !said.contains("지우지 않았습니다"), "{said}");
+        }
+    }
+
+    #[test]
+    fn the_engine_reasons_of_windows_keep_their_english_and_have_korean_words() {
+        let folder = || PathBuf::from("/e");
+        let file = || PathBuf::from("/e/herdr-core.exe");
+        let placed = |why: NotPlaced| EngineError::NotPlaced { folder: folder(), why };
+        let put = "Installing the engine failed: the engine could not be put into /e: ";
+        let said: [(EngineError, String); 9] = [
+            (EngineError::NoOwnFolder, "Installing the engine failed: `LOCALAPPDATA` does not name a folder, so there is no place for the engine.".into()),
+            (EngineError::NoWindowsTar, "Installing the engine failed: Windows' own `tar.exe` (the one in %SystemRoot%\\System32) was not found on PATH.".into()),
+            (
+                EngineError::OtherBuild { url: "u".into(), stated: "a".into(), built_in: "b".into() },
+                "The engine's release list (u) cannot be used: the SHA-256 it states for the Windows build (a) is not the one this tenawa was built with (b).".into(),
+            ),
+            (EngineError::Incomplete, "The engine build could not be unpacked: the download holds no complete engine: herdr-core.exe and conpty\\conpty.dll are not both in it. Nothing was installed.".into()),
+            (placed(NotPlaced::Taken(file())), format!("{put}/e/herdr-core.exe is there already and was left as it is: move it somewhere else, then run `tenawa setup` again.")),
+            (placed(NotPlaced::Differs(file())), format!("{put}/e/herdr-core.exe is there already, is not the file of the build and was left as it is: move it somewhere else, then run `tenawa setup` again.")),
+            (placed(NotPlaced::WritableByOthers(folder())), format!("{put}another account of this computer may write /e, so the engine was not put there: take that right away, then run `tenawa setup` again.")),
+            (placed(NotPlaced::AccessUnknown { path: folder(), problem: "no".into() }), format!("{put}it cannot be told who may write /e (no), so the engine was not put there.")),
+            (placed(NotPlaced::System("disk full".into())), format!("{put}disk full.")),
+        ];
+        for (error, english) in &said {
+            assert_eq!(&engine(Lang::En, error), english);
+            let korean_words = engine(Lang::Ko, error);
+            assert!(korean(&korean_words), "{korean_words}");
+        }
+    }
+
+    #[test]
+    fn an_engine_that_was_put_there_and_does_not_answer_is_said_to_be_there() {
+        let program = PathBuf::from("/e/herdr-core.exe");
+        let problem = EngineError::NoAnswer { program: program.clone(), problem: "slow".into() };
+        let error = EngineError::Placed { program, problem: Box::new(problem.clone()), placed: Vec::new() };
+        assert_eq!(
+            engine(Lang::En, &error),
+            format!(
+                "The engine is at /e/herdr-core.exe: its download passed the SHA-256 check and it was put there, but asking it for its version did not end well. {problem} It stays there. Run `tenawa setup` again: it looks at that engine and downloads nothing."
+            )
+        );
+        let said = engine(Lang::Ko, &error);
+        assert!(
+            korean(&said) && said.contains("/e/herdr-core.exe") && said.contains("그대로 두었습니다"),
+            "{said}"
+        );
+        assert!(
+            said.contains("아무것도 내려받지 않습니다") && !said.contains("설치하지 않았습니다"),
+            "{said}"
+        );
+    }
+
+    #[test]
     fn every_reason_the_library_gives_is_said_in_korean_too() {
         let io = || std::io::Error::other("disk full");
         let path = || PathBuf::from("/h/x");
@@ -515,12 +784,19 @@ mod tests {
             NoAddress::NotInstalled("tailscale"),
             NoAddress::PortNotFixed,
             NoAddress::TailscaleNotReady("stopped".into()),
+            NoAddress::TailscaleNotRunning("Stopped".into()),
+            NoAddress::MayBeOn {
+                command: Some("no".into()),
+                status: "no".into(),
+                by_hand: "tailscale".into(),
+            },
             NoAddress::TailscaleBusy,
             NoAddress::TailscaleRefused("no".into()),
             NoAddress::CloudflareNeedsHostname,
             NoAddress::NotAHostName("x".into()),
             NoAddress::CloudflareNotReady("no".into()),
             NoAddress::CloudflareRefused("no".into()),
+            NoAddress::CloudflareNotOnWindows,
             NoAddress::CloudflareElsewhere("6ff4".into()),
             NoAddress::Files("disk full".into()),
             NoAddress::Unusable("https://localhost".into()),
@@ -528,7 +804,7 @@ mod tests {
             NoAddress::AfterTurnedOn {
                 reason: Box::new(NoAddress::TailscaleBusy),
                 funnel: OffAgain::StillOn {
-                    problem: "Tailscale is stopped.".into(),
+                    problem: OffFailure::NotTurnedOff("Tailscale is stopped.".into()),
                     by_hand: "tailscale funnel off".into(),
                 },
             },
@@ -538,16 +814,19 @@ mod tests {
             let said = no_address(Lang::Ko, reason);
             assert!(korean(&said) && !said.ends_with('.'), "{reason:?}: {said}");
         }
+        // The Korean of a funnel that was turned off again, as it stands.
+        let off = no_address(Lang::Ko, &tunnels[15]);
+        assert!(off.ends_with("준비 명령이 방금 켠 funnel 은 다시 껐습니다"), "{off}");
         // The Korean of a funnel turned off again says both things in Korean. What the tool
         // said stands in it without the period it ended with, in either language.
-        let said = no_address(Lang::Ko, &tunnels[13]);
+        let said = no_address(Lang::Ko, &tunnels[16]);
         assert!(
             said.contains("다른 것을 내보내고")
                 && said.contains("다시 끄지 못했습니다 (Tailscale is stopped). 아직"),
             "{said}"
         );
         assert!(said.contains("`tailscale funnel off`"), "{said}");
-        let said = no_address(Lang::En, &tunnels[13]);
+        let said = no_address(Lang::En, &tunnels[16]);
         assert!(
             said.contains("could not be turned off again (Tailscale is stopped): it may still"),
             "{said}"
@@ -565,6 +844,9 @@ mod tests {
                 entry: "tenawa.tunnel".into(),
                 problem: LoaderProblem::NotFound("launchctl"),
             },
+            OffFailure::StillThere,
+            OffFailure::NotConfirmed("stopped".into()),
+            OffFailure::TailscaleNotRunning("Stopped".into()),
         ];
         for why in &failures {
             assert_eq!(off_failure(Lang::En, why), why.to_string());
@@ -577,7 +859,11 @@ mod tests {
         // tunnel's entry could not be taken away, it may be.
         assert_eq!(still_on(Lang::En, &failures[2]), "is still on");
         assert_eq!(still_on(Lang::Ko, &failures[2]), "아직 켜져 있");
-        for why in [&failures[0], &failures[1], &failures[3], &failures[4]] {
+        // (The command ended well and the funnel is still served: seen to be on.)
+        assert_eq!(still_on(Lang::En, &OffFailure::StillThere), "is still on");
+        let unconfirmed = OffFailure::NotConfirmed("stopped".into());
+        let not_running = OffFailure::TailscaleNotRunning("Stopped".into());
+        for why in [&failures[0], &failures[1], &failures[3], &failures[4], &unconfirmed, &not_running] {
             assert_eq!(still_on(Lang::En, why), "may still be on", "{why:?}");
             assert_eq!(still_on(Lang::Ko, why), "아직 켜져 있을 수 있", "{why:?}");
         }
@@ -659,10 +945,18 @@ mod tests {
             PurgeError::IsLink(path()),
             PurgeError::HasParentParts(path()),
             PurgeError::NotAFolder(path()),
+            PurgeError::InsideEngine { folder: path(), engines: path() },
         ];
         for error in &purges {
             assert_eq!(purge(Lang::En, error), error.to_string());
             assert!(purge(Lang::Ko, error).contains("아무것도 지우지 않았습니다"), "{error:?}");
+            let korean = purge(Lang::Ko, error);
+            assert!(!korean.contains("lies inside") && !korean.contains("Nothing was deleted"), "{korean}");
+            if matches!(error, PurgeError::IsLink(_)) {
+                let kind =
+                    if cfg!(windows) { "다른 폴더로 이어지는 연결" } else { "심볼릭 링크" };
+                assert!(korean.contains(kind), "{korean}");
+            }
         }
         assert_eq!(
             purge(Lang::Ko, &PurgeError::Io { path: path(), source: io() }),
@@ -813,7 +1107,10 @@ mod tests {
         // Clauses without a period at their end.
         let clauses = [
             NoAddress::RecordUnreadable(record()),
-            NoAddress::OldFunnel { problem: "stopped.".into(), by_hand: FUNNEL_OFF.into() },
+            NoAddress::OldFunnel {
+                problem: OffFailure::NotTurnedOff("stopped.".into()),
+                by_hand: FUNNEL_OFF.into(),
+            },
         ];
         for reason in &clauses {
             assert_eq!(no_address(Lang::En, reason), ended(&reason.to_string()), "{reason:?}");

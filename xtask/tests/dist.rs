@@ -25,13 +25,20 @@ use std::thread;
 #[allow(dead_code)]
 mod public;
 
-/// The builds tenawa ships. Every install path must know exactly these.
+/// The builds for macOS and Linux. The install script, the Homebrew formula
+/// and the release workflow know exactly these.
 const TARGETS: [&str; 4] = [
     "aarch64-apple-darwin",
     "x86_64-apple-darwin",
     "aarch64-unknown-linux-musl",
     "x86_64-unknown-linux-musl",
 ];
+
+/// The build for Windows. It goes to npm alone.
+const WINDOWS_TARGET: &str = "x86_64-pc-windows-msvc";
+
+/// The builds the npm packages are made of: `TARGETS`, then Windows.
+const NPM_TARGETS: [&str; 5] = [TARGETS[0], TARGETS[1], TARGETS[2], TARGETS[3], WINDOWS_TARGET];
 
 /// The workspace version: the one the built program reports.
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -45,6 +52,11 @@ fn root() -> PathBuf {
 
 fn archive(target: &str) -> String {
     format!("tenawa-{target}.tar.gz")
+}
+
+/// The name the program has inside the archive of a build.
+fn program_name(target: &str) -> &'static str {
+    if target == WINDOWS_TARGET { "tenawa.exe" } else { "tenawa" }
 }
 
 /// The build for the computer running the tests.
@@ -273,7 +285,7 @@ fn reported_version(scratch: &Scratch, installed: &Path) -> String {
 fn the_archive_holds_the_program_and_both_notices_and_matches_its_checksum() {
     let scratch = Scratch::new();
     let fake = scratch.executable("built/tenawa", FAKE_PROGRAM);
-    for target in TARGETS {
+    for target in NPM_TARGETS {
         let output = scratch.pack(target, &fake, "out");
         assert!(output.status.success(), "{target}: {}", text(&output.stderr));
 
@@ -287,15 +299,18 @@ fn the_archive_holds_the_program_and_both_notices_and_matches_its_checksum() {
             text(&listing.stdout).lines().filter(|line| !line.ends_with('/')).map(str::to_string).collect();
         files.sort();
         let inside = |file: &str| format!("tenawa-{target}/{file}");
-        assert_eq!(files, [inside("LICENSE"), inside("THIRD-PARTY-NOTICES.md"), inside("tenawa")]);
+        assert_eq!(
+            files,
+            [inside("LICENSE"), inside("THIRD-PARTY-NOTICES.md"), inside(program_name(target))]
+        );
     }
 
     // The combined list repeats each archive's own checksum file.
     let output = scratch.script("checksums.sh", &[scratch.path("out").to_str().unwrap()]);
     assert!(output.status.success(), "{}", text(&output.stderr));
     let sums = fs::read_to_string(scratch.path("out/SHA256SUMS")).unwrap();
-    assert_eq!(sums.lines().count(), TARGETS.len());
-    for target in TARGETS {
+    assert_eq!(sums.lines().count(), NPM_TARGETS.len());
+    for target in NPM_TARGETS {
         let own =
             fs::read_to_string(scratch.path("out").join(format!("{}.sha256", archive(target)))).unwrap();
         assert!(sums.contains(own.trim()), "{target}: {own} is not in\n{sums}");
@@ -308,7 +323,7 @@ fn the_archive_holds_the_program_and_both_notices_and_matches_its_checksum() {
 fn packing_refuses_a_build_tenawa_does_not_ship() {
     let scratch = Scratch::new();
     let fake = scratch.executable("built/tenawa", FAKE_PROGRAM);
-    let output = scratch.pack("x86_64-pc-windows-msvc", &fake, "out");
+    let output = scratch.pack("aarch64-pc-windows-msvc", &fake, "out");
     assert_eq!(output.status.code(), Some(2));
     assert!(text(&output.stderr).contains("is not a build tenawa ships"), "{}", text(&output.stderr));
     assert!(!scratch.path("out").exists());
@@ -318,7 +333,7 @@ fn packing_refuses_a_build_tenawa_does_not_ship() {
 fn the_combined_list_refuses_a_changed_or_a_missing_archive() {
     let scratch = Scratch::new();
     let fake = scratch.executable("built/tenawa", FAKE_PROGRAM);
-    for target in TARGETS {
+    for target in NPM_TARGETS {
         assert!(scratch.pack(target, &fake, "out").status.success());
     }
     let out = scratch.path("out");
@@ -335,6 +350,15 @@ fn the_combined_list_refuses_a_changed_or_a_missing_archive() {
     let output = scratch.script("checksums.sh", &[out.to_str().unwrap()]);
     assert!(!output.status.success());
     assert!(text(&output.stderr).contains("is missing"), "{}", text(&output.stderr));
+    assert!(!out.join("SHA256SUMS").exists());
+
+    // The Windows build is one of them.
+    assert!(scratch.pack(TARGETS[1], &fake, "out").status.success());
+    fs::remove_file(out.join(archive(WINDOWS_TARGET))).unwrap();
+    let output = scratch.script("checksums.sh", &[out.to_str().unwrap()]);
+    assert!(!output.status.success());
+    let complained = text(&output.stderr);
+    assert!(complained.contains(&archive(WINDOWS_TARGET)), "{complained}");
     assert!(!out.join("SHA256SUMS").exists());
 }
 
@@ -489,7 +513,12 @@ fn a_wrong_checksum_stops_before_unpacking_and_installs_nothing() {
 #[test]
 fn a_system_without_a_build_gets_a_sentence_before_anything_is_downloaded() {
     for (system, processor, sentence) in [
-        ("MINGW64_NT-10.0-19045", "x86_64", "tenawa does not run on Windows yet"),
+        (
+            "MINGW64_NT-10.0-19045",
+            "x86_64",
+            "This script is for macOS and Linux. How tenawa gets onto Windows, if it does yet, is in the \
+             README: https://github.com/Rayul0325/tenawa.",
+        ),
         ("FreeBSD", "amd64", "no build for the operating system 'FreeBSD'"),
         ("Linux", "riscv64", "no build for the processor 'riscv64'"),
     ] {
@@ -506,6 +535,10 @@ fn a_system_without_a_build_gets_a_sentence_before_anything_is_downloaded() {
         assert_eq!(output.status.code(), Some(1), "{system}: {complained}");
         assert!(complained.contains(sentence), "{system}: {complained}");
         assert!(complained.contains("Nothing was installed."), "{system}: {complained}");
+        // Nothing is promised that may not be there: no command of a package manager is named.
+        for command in ["npm ", "npx ", "bun ", "brew ", "cargo "] {
+            assert!(!complained.contains(command), "{system}: names `{command}`: {complained}");
+        }
         assert_eq!(server.requests(), Vec::<String>::new(), "{system}: nothing was asked for");
         assert!(!install_dir.exists(), "{system}: no install folder was made");
     }
@@ -700,7 +733,7 @@ fn without_an_address_or_with_a_wrong_option_it_says_so() {
 fn the_formula_command_fills_the_template_from_the_checksum_file() {
     let scratch = Scratch::new();
     let fake = scratch.executable("built/tenawa", FAKE_PROGRAM);
-    for target in TARGETS {
+    for target in NPM_TARGETS {
         assert!(scratch.pack(target, &fake, "out").status.success());
     }
     let out = scratch.path("out");
@@ -724,38 +757,1081 @@ fn the_formula_command_fills_the_template_from_the_checksum_file() {
     let written = fs::read_to_string(&formula_file).unwrap();
     assert!(!written.contains("__"), "no placeholder is left:\n{written}");
     assert!(written.contains("version \"9.8.7\""), "{written}");
+    // The list has a line for the Windows build, which the formula passes over.
+    assert_eq!(sums.lines().count(), NPM_TARGETS.len());
     for line in sums.lines() {
         let (sum, name) = line.split_once("  ").unwrap();
-        assert!(
-            written.contains(&format!("url \"https://example.invalid/releases/download/v9.8.7/{name}\""))
-        );
-        assert!(written.contains(&format!("sha256 \"{sum}\"")), "{name}");
+        let url = format!("url \"https://example.invalid/releases/download/v9.8.7/{name}\"");
+        let sum = format!("sha256 \"{sum}\"");
+        let in_formula = name != archive(WINDOWS_TARGET);
+        assert_eq!(written.contains(&url), in_formula, "{name}:\n{written}");
+        assert_eq!(written.contains(&sum), in_formula, "{name}:\n{written}");
     }
     if let Some(ruby) = optional_program("ruby") {
         let checked = scratch.command(ruby).arg("-c").arg(&formula_file).output().unwrap();
         assert!(checked.status.success(), "the formula is not Ruby: {}", text(&checked.stderr));
     }
 
-    // A checksum file without one of the builds writes no formula.
+    // A checksum file without one of the four builds of the formula writes none.
     fs::remove_file(&formula_file).unwrap();
     let fewer = scratch.path("fewer");
-    fs::write(&fewer, sums.lines().skip(1).collect::<Vec<_>>().join("\n")).unwrap();
-    let output = formula(&fewer);
-    assert!(!output.status.success());
-    assert!(text(&output.stderr).contains("has no line for"), "{}", text(&output.stderr));
-    assert!(!formula_file.exists());
+    for target in TARGETS {
+        let left: Vec<&str> = sums.lines().filter(|line| !line.ends_with(&archive(target))).collect();
+        assert_eq!(left.len(), NPM_TARGETS.len() - 1, "{target}");
+        fs::write(&fewer, left.join("\n")).unwrap();
+        let output = formula(&fewer);
+        assert!(!output.status.success(), "{target}");
+        let complained = text(&output.stderr);
+        assert!(complained.contains("has no line for"), "{target}: {complained}");
+        assert!(complained.contains(&archive(target)), "{complained}");
+        assert!(!formula_file.exists(), "{target}");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The release page
+// ---------------------------------------------------------------------------
+
+/// The one `sh` block that holds `holding`, in the section of the release steps whose heading
+/// starts with `heading`, or `None` in the public tree, which has neither the internal documents
+/// nor that file.
+fn owner_step(heading: &str, holding: &str) -> Option<String> {
+    if !root().join("docs").is_dir() {
+        let _ = writeln!(std::io::stderr(), "SKIPPED: the owner's release steps are not in this tree");
+        return None;
+    }
+    let steps = fs::read_to_string(root().join("dist/RELEASING.md")).unwrap();
+    let section = steps
+        .split("\n## ")
+        .find(|part| part.starts_with(heading))
+        .unwrap_or_else(|| panic!("a section `{heading}`"));
+    let blocks: Vec<&str> = section
+        .split("```sh\n")
+        .skip(1)
+        .map(|rest| rest.split("```").next().unwrap())
+        .filter(|block| block.contains(holding))
+        .collect();
+    assert_eq!(blocks.len(), 1, "{heading} one block with `{holding}`");
+    Some(blocks[0].to_string())
+}
+
+/// The step that makes the release page, run as it is written, with a stand-in for `gh`.
+#[test]
+fn the_release_page_step_uploads_the_macos_and_linux_files_and_nothing_of_windows() {
+    let Some(block) = owner_step("Step 3:", "gh release create") else { return };
+
+    let scratch = Scratch::new();
+    let fake = scratch.executable("built/tenawa", FAKE_PROGRAM);
+    for target in NPM_TARGETS {
+        assert!(scratch.pack(target, &fake, "cwd/release-9.8.7").status.success());
+    }
+    let release = scratch.path("cwd/release-9.8.7");
+    assert!(scratch.script("checksums.sh", &[release.to_str().unwrap()]).status.success());
+    scratch.executable("fakebin/gh", "#!/bin/sh\nprintf '%s\\n' \"$@\" >>\"$HOME/gh-was-told\"\n");
+    let output = scratch
+        .command("/bin/sh")
+        .args(["-e", "-c", &block])
+        .env("VERSION", "9.8.7")
+        .env("REPO", "someone/something")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", text(&output.stderr));
+
+    let told = fs::read_to_string(scratch.path("home/gh-was-told")).unwrap();
+    // Every argument that is a file, by its name.
+    let mut uploaded: Vec<String> = told
+        .lines()
+        .filter(|word| scratch.path("cwd").join(word).is_file())
+        .map(|word| Path::new(word).file_name().unwrap().to_string_lossy().into_owned())
+        .collect();
+    uploaded.sort();
+    let mut expected = vec!["SHA256SUMS".to_string()];
+    for target in TARGETS {
+        expected.extend([archive(target), format!("{}.sha256", archive(target))]);
+    }
+    expected.sort();
+    assert_eq!(uploaded, expected, "{told}");
+    let sums = fs::read_to_string(scratch.path("cwd/page-9.8.7/SHA256SUMS")).unwrap();
+    assert_eq!(sums.lines().count(), TARGETS.len(), "{sums}");
+    assert!(!sums.contains("-windows-"), "{sums}");
+}
+
+/// The release folder as it is when the packages are to be published: assembled into
+/// `cwd/npm-<version>`, with a stand-in for `npm` that writes down what it was asked and from
+/// which folder, "packs" a folder into the file it is asked for (but not the folder `$UNPACKED`)
+/// and writes down every file it is told to publish that is there; a stand-in for `node` that
+/// answers for `dist/npm/verify.js` with the exit codes of `$VERIFY`, one per call, the last one
+/// again and again, says `$SAYS`, and takes `$LOOK` seconds of the clock (its look at the files,
+/// `--assembled`, ends with `$FILES` and is no look at the registry); and a `date` and a
+/// `sleep` that keep that clock without waiting. A wait that does not end by itself is stopped at
+/// the 200th sleep.
+fn ready_to_publish(node: &Path) -> Scratch {
+    let scratch = Scratch::new();
+    let fake = scratch.executable("built/tenawa", FAKE_PROGRAM);
+    for target in NPM_TARGETS {
+        assert!(scratch.pack(target, &fake, "archives").status.success());
+    }
+    let archives = scratch.path("archives");
+    assert!(scratch.script("checksums.sh", &[archives.to_str().unwrap()]).status.success());
+    let out = scratch.path(&format!("cwd/npm-{VERSION}"));
+    let output = assemble(&scratch, node, &archives, &out);
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    scratch.executable(
+        "fakebin/npm",
+        "#!/bin/sh\necho \"$(basename \"$PWD\") $*\" >>\"$HOME/npm-was-told\"\n\
+         if [ \"$1\" = pack ]; then\n\
+         if [ \"$(basename \"$PWD\")\" = \"$UNPACKED\" ]; then exit 1; fi\n\
+         : >\"$3/$(basename \"$PWD\")-$VERSION.tgz\"\n\
+         fi\n\
+         if [ \"$1\" = publish ] && [ -f \"$2\" ]; then echo \"$2\" >>\"$HOME/published\"; fi\n",
+    );
+    // The commands run the release helper by its path in the checkout.
+    std::os::unix::fs::symlink(root().join("dist"), scratch.path("cwd/dist")).unwrap();
+    scratch.executable(
+        "fakebin/node",
+        &format!(
+            "#!/bin/sh\nif [ \"$1\" = dist/npm/verify.js ]; then\n\
+             case \"$*\" in *--assembled*) echo \"files $*\" >>\"$HOME/npm-was-told\"; exit \"$FILES\" ;; esac\n\
+             echo \"verify $*\" >>\"$HOME/npm-was-told\"\n\
+             n=$(grep -c '^verify ' \"$HOME/npm-was-told\")\n\
+             now=$(cat \"$HOME/clock\")\necho $((now + LOOK)) >\"$HOME/clock\"\n\
+             printf '%s\\n' \"$SAYS\"\n\
+             set -- $VERIFY\n\
+             while [ \"$n\" -gt 1 ] && [ \"$#\" -gt 1 ]; do shift; n=$((n - 1)); done\n\
+             exit \"$1\"\nfi\nexec '{}' \"$@\"\n",
+            node.display()
+        ),
+    );
+    scratch.executable(
+        "fakebin/sleep",
+        "#!/bin/sh\necho . >>\"$HOME/sleeps\"\n\
+         now=$(cat \"$HOME/clock\")\necho $((now + $1)) >\"$HOME/clock\"\n\
+         if [ \"$(wc -l <\"$HOME/sleeps\")\" -ge 200 ]; then kill \"$PPID\"; fi\n",
+    );
+    scratch.executable("fakebin/date", "#!/bin/sh\ncat \"$HOME/clock\"\n");
+    fs::create_dir_all(scratch.path("work")).unwrap();
+    fs::write(scratch.path("work/npmrc"), "").unwrap();
+    scratch
+}
+
+/// What one run of the publishing commands did.
+struct Published {
+    /// Every `npm` call (the folder, then the arguments) and every call of `verify.js`
+    /// (`verify`, then the arguments), in order.
+    told: Vec<String>,
+    /// The files `npm publish` was given, in order.
+    files: Vec<String>,
+    said: String,
+    sleeps: usize,
+}
+
+impl Published {
+    /// The folders `npm publish` was run in, in order.
+    fn folders(&self) -> Vec<&str> {
+        self.told
+            .iter()
+            .filter(|line| line.split(' ').nth(1) == Some("publish"))
+            .map(|line| line.split(' ').next().unwrap())
+            .collect()
+    }
+
+    fn looks(&self) -> usize {
+        self.told.iter().filter(|line| line.starts_with("verify ")).count()
+    }
+}
+
+/// What `verify.js` says last when the launcher may be published.
+const MAY_PUBLISH: &str = "The launcher may be published.";
+
+/// Runs the publishing commands as they are written, in `shell`. `told` changes what the
+/// stand-ins do (see [`ready_to_publish`]); with `AGAIN` the files of the run before stay.
+fn publish_as_written(scratch: &Scratch, shell: &Path, block: &str, told: &[(&str, &str)]) -> Published {
+    for record in ["home/npm-was-told", "home/sleeps", "home/published"] {
+        fs::write(scratch.path(record), "").unwrap();
+    }
+    fs::write(scratch.path("home/clock"), "1000000\n").unwrap();
+    if !told.iter().any(|(name, _)| *name == "AGAIN") {
+        let _ = fs::remove_dir_all(scratch.path(&format!("work/tgz-{VERSION}")));
+    }
+    let mut command = scratch.command(shell);
+    if shell.ends_with("zsh") {
+        command.arg("-f");
+    }
+    let output = command
+        .args(["-c", block])
+        .env("VERSION", VERSION)
+        .env("WORK", scratch.path("work"))
+        .envs([("VERIFY", "0"), ("UNPACKED", ""), ("SAYS", MAY_PUBLISH), ("LOOK", "0"), ("FILES", "0")])
+        .envs(told.iter().copied())
+        // Were the real npm ever reached, it would find no registry and no login.
+        .env("npm_config_registry", "http://127.0.0.1:9/")
+        .output()
+        .unwrap();
+    let lines = |record: &str| -> Vec<String> {
+        fs::read_to_string(scratch.path(record)).unwrap().lines().map(str::to_string).collect()
+    };
+    let told = lines("home/npm-was-told");
+    let said = format!("{}{}", text(&output.stdout), text(&output.stderr));
+    assert!(told.iter().any(|line| line.starts_with("tenawa login")), "{}: {told:?}{said}", shell.display());
+    Published { told, files: lines("home/published"), said, sleeps: lines("home/sleeps").len() }
+}
+
+#[test]
+fn the_launcher_is_published_only_after_verify_says_so() {
+    let Some(block) = owner_step("Step 7:", "npm login") else { return };
+    let Some(node) = optional_program("node") else { return };
+    // Typed into zsh, a comment is not a comment.
+    assert!(!block.replace("$#", "").contains('#'), "the publishing block holds a `#`:\n{block}");
+    let packages = ["darwin-arm64", "darwin-x64", "linux-arm64", "linux-x64", "win32-x64"]
+        .map(|name| format!("tenawa-{name}"));
+    let scratch = ready_to_publish(&node);
+    let tarballs = scratch.path(&format!("work/tgz-{VERSION}"));
+    let file = |name: &str| format!("{}/{name}-{VERSION}.tgz", tarballs.display());
+    let mut shells = vec![PathBuf::from("/bin/sh")];
+    shells.extend(["bash", "zsh", "dash"].into_iter().filter_map(optional_program));
+    let mut every: Vec<&str> = packages.iter().map(String::as_str).collect();
+    every.push("tenawa");
+    let files: Vec<String> = every.iter().map(|one| file(one)).collect();
+    let packed = |run: &Published| -> Vec<String> {
+        run.told
+            .iter()
+            .filter(|line| line.split(' ').nth(1) == Some("pack"))
+            .map(|line| line.split(' ').next().unwrap().to_string())
+            .collect()
+    };
+
+    for shell in &shells {
+        let name = shell.display();
+        let run_with = |told: &[(&str, &str)]| publish_as_written(&scratch, shell, &block, told);
+        let held_back = |run: &Published, looks: usize, why: &str| {
+            assert!(!run.folders().contains(&"tenawa"), "{name}: {why}: {}", run.said);
+            assert_eq!(run.looks(), looks, "{name}: {why}: {}", run.said);
+        };
+        // At once, and after two looks that say "not yet".
+        for (verify, looks) in [("0", 1), ("2 2 0", 3)] {
+            let run = run_with(&[("VERIFY", verify)]);
+            assert_eq!(run.folders(), every, "{name}: {}", run.said);
+            // The files that are published are the ones that were packed.
+            assert_eq!(run.files, files, "{name}");
+            assert_eq!(packed(&run), every, "{name}");
+            assert_eq!((run.looks(), run.sleeps), (looks, looks - 1), "{name}: {}", run.said);
+            let asked = format!(
+                "verify dist/npm/verify.js --version {VERSION} --tarballs {} --userconfig {}",
+                tarballs.display(),
+                scratch.path("work/npmrc").display()
+            );
+            let look = run.told.iter().position(|line| *line == asked);
+            let look = look.unwrap_or_else(|| panic!("{name}: {:?}", run.told));
+            let publishes = |folder: &str| {
+                run.told.iter().position(|line| line.starts_with(&format!("{folder} publish "))).unwrap()
+            };
+            assert!(packages.iter().all(|package| publishes(package) < look), "{name}: {:?}", run.told);
+            assert!(publishes("tenawa") > look, "{name}: {:?}", run.told);
+            // The files are compared with the folders before anything is published.
+            let files_asked = format!(
+                "files dist/npm/verify.js --version {VERSION} --tarballs {} --assembled npm-{VERSION}",
+                tarballs.display()
+            );
+            let compared = run.told.iter().position(|line| *line == files_asked);
+            let compared = compared.unwrap_or_else(|| panic!("{name}: {:?}", run.told));
+            assert!(every.iter().all(|one| publishes(one) > compared), "{name}: {:?}", run.told);
+        }
+
+        // Never right: the wait ends an hour later by the clock, however long each look takes.
+        // (Sixty looks take long to stand in for: under sh only.)
+        let hours: &[(&str, usize)] =
+            if shell.as_path() == Path::new("/bin/sh") { &[("0", 61), ("240", 13)] } else { &[("240", 13)] };
+        for &(look, looks) in hours {
+            let run = run_with(&[("VERIFY", "2"), ("LOOK", look)]);
+            held_back(&run, looks, "an hour");
+            assert!(
+                run.said.contains("after an hour: the launcher is not published"),
+                "{name}: {}",
+                run.said
+            );
+            assert_eq!(run.sleeps, looks - 1, "{name}: a minute between two looks");
+        }
+
+        // Refused for good, or a check that did not run to its end: no second look, whatever it
+        // said.
+        for verify in ["1", "3"] {
+            let run = run_with(&[("VERIFY", verify)]);
+            held_back(&run, 1, verify);
+            assert_eq!(run.sleeps, 0, "{name}: {verify}: {}", run.said);
+        }
+        // Exit code 0 is not enough without the sentence as the last line.
+        for says in ["", "The launcher may be published.\nand more", "may be published"] {
+            let run = run_with(&[("SAYS", says)]);
+            held_back(&run, 1, says);
+            assert_eq!(run.sleeps, 0, "{name}: {says}: {}", run.said);
+            assert!(run.said.contains("did not say that the launcher may be published"), "{}", run.said);
+        }
+
+        // A file that could not be written: nothing at all is published.
+        for unpacked in ["tenawa-win32-x64", "tenawa"] {
+            let run = run_with(&[("UNPACKED", unpacked)]);
+            assert_eq!(run.folders(), Vec::<&str>::new(), "{name}: {unpacked}: {}", run.said);
+            assert_eq!(run.looks(), 0, "{name}: {unpacked}");
+        }
+
+        // Files that are not the folders' own: nothing at all is published.
+        let run = run_with(&[("FILES", "1")]);
+        assert_eq!(run.folders(), Vec::<&str>::new(), "{name}: {}", run.said);
+        assert_eq!(run.looks(), 0, "{name}");
+
+        // Another try takes the files that are there and packs none of them again.
+        run_with(&[("VERIFY", "1")]);
+        let again = run_with(&[("AGAIN", "")]);
+        assert_eq!(packed(&again), Vec::<String>::new(), "{name}: {:?}", again.told);
+        assert_eq!(again.files, files, "{name}: {}", again.said);
+        // (One that is not there was never packed, and is now.)
+        fs::remove_file(file("tenawa-linux-x64")).unwrap();
+        let again = run_with(&[("AGAIN", "")]);
+        assert_eq!(packed(&again), ["tenawa-linux-x64"], "{name}: {:?}", again.told);
+    }
+
+    // A list that could not be read is not a list of none: nothing is published.
+    scratch.executable("fakebin/node", "#!/bin/sh\nexit 1\n");
+    for shell in &shells {
+        let run = publish_as_written(&scratch, shell, &block, &[]);
+        assert_eq!(run.folders(), Vec::<&str>::new(), "{}: {}", shell.display(), run.said);
+        assert!(run.said.contains("no platform package was read"), "{}", run.said);
+    }
 }
 
 // ---------------------------------------------------------------------------
 // npm
 // ---------------------------------------------------------------------------
 
-/// The four archives and their combined list: the real program for this
-/// computer, a stand-in for the others.
+/// The assembled packages packed into their files by the real `npm`, and a registry that is a
+/// folder served on this computer: `verify.js` reads from it what the launcher's packages are there.
+struct RegistryCheck {
+    scratch: Scratch,
+    node: PathBuf,
+    npm: PathBuf,
+    server: Server,
+    registry: PathBuf,
+    /// Each platform package and the integrity of its file.
+    built: Vec<(String, String)>,
+}
+
+const PLATFORM_PACKAGES: [&str; 5] = [
+    "tenawa-darwin-arm64",
+    "tenawa-darwin-x64",
+    "tenawa-linux-arm64",
+    "tenawa-linux-x64",
+    "tenawa-win32-x64",
+];
+
+impl RegistryCheck {
+    fn new(node: &Path, npm: &Path) -> RegistryCheck {
+        let scratch = ready_to_publish(node);
+        for (name, real) in [("npm", npm), ("node", node)] {
+            let link = scratch.path(&format!("fakebin/{name}"));
+            fs::remove_file(&link).unwrap();
+            std::os::unix::fs::symlink(real, link).unwrap();
+        }
+        let registry = scratch.path("registry");
+        fs::create_dir_all(&registry).unwrap();
+        fs::create_dir_all(scratch.path("tgz")).unwrap();
+        let server = Server::start(registry.clone());
+        let mut check = RegistryCheck {
+            scratch,
+            node: node.to_path_buf(),
+            npm: npm.to_path_buf(),
+            server,
+            registry,
+            built: Vec::new(),
+        };
+        check.built = PLATFORM_PACKAGES.map(|name| (name.to_string(), check.pack(name))).into();
+        check.pack("tenawa");
+        check
+    }
+
+    /// `npm pack` of the assembled folder `name` into `tgz/`: the integrity of the file.
+    fn pack(&self, name: &str) -> String {
+        let packed = self
+            .with_the_registry(&self.npm)
+            .args(["pack", "--json", "--ignore-scripts", "--pack-destination"])
+            .arg(self.scratch.path("tgz"))
+            .current_dir(self.folder(name))
+            .output()
+            .unwrap();
+        assert!(packed.status.success(), "{}", text(&packed.stderr));
+        let said: Value = serde_json::from_slice(&packed.stdout).unwrap();
+        // npm 12 answers with an object by package name, earlier ones with a list.
+        let one = match &said {
+            Value::Object(by_name) => by_name.values().next().unwrap(),
+            _ => &said[0],
+        };
+        one["integrity"].as_str().unwrap_or_else(|| panic!("{said}")).to_string()
+    }
+
+    fn folder(&self, name: &str) -> PathBuf {
+        self.scratch.path(&format!("cwd/npm-{VERSION}/{name}"))
+    }
+
+    fn file(&self, name: &str) -> PathBuf {
+        self.scratch.path(&format!("tgz/{name}-{VERSION}.tgz"))
+    }
+
+    /// `program` run with this registry and nothing of a person's configuration.
+    fn with_the_registry(&self, program: &Path) -> Command {
+        let mut command = self.scratch.command(program);
+        command
+            .env("npm_config_registry", &self.server.address)
+            .env("npm_config_cache", self.scratch.path("npm-cache"))
+            .env("npm_config_update_notifier", "false")
+            .env("npm_config_fetch_retries", "0");
+        command
+    }
+
+    /// The registry's record of `name`: `version` of this `integrity`, which `latest` names.
+    fn record(name: &str, version: &str, integrity: &str) -> Value {
+        serde_json::json!({
+            "name": name,
+            "dist-tags": { "latest": version },
+            "versions": { version: {
+                "name": name,
+                "version": version,
+                "dist": { "integrity": integrity },
+            } },
+        })
+    }
+
+    fn answers(&self, name: &str, record: &Value) {
+        fs::write(self.registry.join(name), record.to_string()).unwrap();
+    }
+
+    /// The registry holds every package as it was built.
+    fn holds_what_was_built(&self) {
+        for (name, integrity) in &self.built {
+            self.answers(name, &RegistryCheck::record(name, VERSION, integrity));
+        }
+    }
+
+    /// The exit code and the words of `script` (a `verify.js`) told these further things.
+    fn run(&self, script: &Path, more: &[&str]) -> (i32, String) {
+        self.run_as(script, more, &[], &[])
+    }
+
+    /// [`RegistryCheck::run`] with these words for `node` before the script, and these variables.
+    fn run_as(&self, script: &Path, more: &[&str], node: &[&str], env: &[(&str, &str)]) -> (i32, String) {
+        let mut running = self
+            .with_the_registry(&self.node)
+            .args(node)
+            .envs(env.iter().copied())
+            .arg(script)
+            .args(["--version", VERSION, "--tarballs"])
+            .arg(self.scratch.path("tgz"))
+            .args(more)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        // A check that waits without an end is a failure here, not a test that never ends.
+        let started = std::time::Instant::now();
+        while running.try_wait().unwrap().is_none() {
+            if started.elapsed() > std::time::Duration::from_secs(60) {
+                let _ = running.kill();
+                let _ = running.wait();
+                panic!("verify.js did not end within 60 s: {more:?}");
+            }
+            thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let output = running.wait_with_output().unwrap();
+        let said = format!("{}{}", text(&output.stdout), text(&output.stderr));
+        (output.status.code().unwrap_or(-1), said)
+    }
+
+    fn verify_at(&self, registry: &str) -> (i32, String) {
+        self.run(&root().join("dist/npm/verify.js"), &["--registry", registry, "--seconds", "20"])
+    }
+
+    fn verify(&self) -> (i32, String) {
+        self.verify_at(&self.server.address)
+    }
+
+    /// `verify` refuses with `code` and this sentence.
+    #[track_caller]
+    fn refused(&self, code: i32, sentence: &str) {
+        let (came, said) = self.verify();
+        assert_eq!(came, code, "{said}");
+        assert!(said.contains(sentence), "{said}");
+        assert!(!said.contains("may be published"), "{said}");
+    }
+}
+
+#[test]
+fn the_launcher_may_be_published_only_when_the_registry_holds_the_files() {
+    let (Some(node), Some(npm)) = (optional_program("node"), optional_program("npm")) else { return };
+    let check = RegistryCheck::new(&node, &npm);
+    check.holds_what_was_built();
+    let (code, said) = check.verify();
+    assert_eq!(code, 0, "{said}");
+    assert!(said.contains("The 5 platform packages on the registry are the files built here"), "{said}");
+    assert_eq!(said.lines().last(), Some(MAY_PUBLISH), "{said}");
+    // No proxy is set here, and none is spoken of.
+    assert!(!said.contains("proxy"), "{said}");
+    // It only reads: one look for each platform package.
+    let mut asked = check.server.requests();
+    asked.sort();
+    assert_eq!(asked, PLATFORM_PACKAGES.map(|name| format!("/{name}")));
+
+    let windows = "tenawa-win32-x64";
+    let built = check.built.last().unwrap().1.clone();
+    let good = RegistryCheck::record(windows, VERSION, &built);
+    let changed = |change: &dyn Fn(&mut Value)| {
+        let mut record = good.clone();
+        change(&mut record);
+        check.answers(windows, &record);
+    };
+    let spec = format!("{windows}@{VERSION}");
+
+    // Nothing under the name, or not this version yet.
+    fs::remove_file(check.registry.join(windows)).unwrap();
+    check.refused(2, &format!("{spec} is not on the registry"));
+    check.answers(windows, &RegistryCheck::record(windows, "0.0.1", &built));
+    check.refused(2, &format!("{spec} is not on the registry"));
+    // There, and `latest` still names the registry's stub.
+    changed(&|record| record["dist-tags"]["latest"] = Value::from("0.0.0-stage"));
+    check.refused(2, &format!("`latest` of {windows} reads 0.0.0-stage, not {VERSION}"));
+    // A package of this name and version that is not the one built here: a stranger's.
+    check.answers(windows, &RegistryCheck::record(windows, VERSION, "sha512-c3RyYW5nZXI="));
+    check.refused(1, &format!("{spec} on the registry is not the package built here"));
+    // The entry under this version says it is something else.
+    for field in ["name", "version"] {
+        changed(&|record| record["versions"][VERSION][field] = Value::from("another"));
+        check.refused(1, &format!("the registry's record under {spec} is of"));
+    }
+    // The record of another package, and no record at all.
+    changed(&|record| record["name"] = Value::from("another"));
+    check.refused(2, "an answer that is not the record of this package");
+    fs::write(check.registry.join(windows), "not a record").unwrap();
+    check.refused(2, "an answer that is not JSON");
+
+    // One that will never be right decides, whatever else is only late.
+    check.answers(windows, &RegistryCheck::record(windows, VERSION, "sha512-c3RyYW5nZXI="));
+    fs::remove_file(check.registry.join("tenawa-darwin-x64")).unwrap();
+    check.refused(1, "tenawa-darwin-x64");
+
+    // The file is what is compared, not the folder: a file changed after it was published.
+    check.holds_what_was_built();
+    let mut bytes = fs::read(check.file(windows)).unwrap();
+    bytes.push(0);
+    fs::write(check.file(windows), bytes).unwrap();
+    check.refused(1, &format!("{spec} on the registry is not the package built here"));
+}
+
+/// Answers every request with these bytes; `None`: says nothing and keeps the connection.
+fn answering(response: Option<String>) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    thread::spawn(move || {
+        let mut kept = Vec::new();
+        for mut stream in listener.incoming().flatten() {
+            let mut head = Vec::new();
+            let mut byte = [0u8; 1];
+            while !head.ends_with(b"\r\n\r\n") && matches!(stream.read(&mut byte), Ok(1)) {
+                head.push(byte[0]);
+            }
+            match &response {
+                Some(response) => {
+                    let _ = stream.write_all(response.as_bytes());
+                }
+                None => kept.push(stream),
+            }
+        }
+    });
+    address
+}
+
+#[test]
+fn a_registry_that_does_not_answer_is_no_yes() {
+    let (Some(node), Some(npm)) = (optional_program("node"), optional_program("npm")) else { return };
+    let check = RegistryCheck::new(&node, &npm);
+    check.holds_what_was_built();
+    assert_eq!(check.verify().0, 0);
+    // What it said a moment ago counts for nothing: nothing is kept.
+    let none = |address: &str, why: &str| {
+        let (code, said) = check.verify_at(address);
+        assert_eq!(code, 2, "{said}");
+        assert!(said.contains("the registry gave no answer for") && said.contains(why), "{said}");
+        assert!(!said.contains("may be published"), "{said}");
+    };
+    let closed = {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port())
+    };
+    none(&closed, "ECONNREFUSED");
+    // The right words under another status are no answer.
+    let (name, integrity) = &check.built[0];
+    let body = RegistryCheck::record(name, VERSION, integrity).to_string();
+    for status in ["500 Broken", "302 Found\r\nLocation: /elsewhere"] {
+        let response =
+            format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+        none(&answering(Some(response)), &format!("status {}", &status[..3]));
+    }
+    // Cut off before its end.
+    let response = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}", body.len() + 100);
+    none(&answering(Some(response)), "aborted");
+    // Nothing at all, for longer than it waits.
+    let silent = answering(None);
+    let started = std::time::Instant::now();
+    let (code, said) =
+        check.run(&root().join("dist/npm/verify.js"), &["--registry", &silent, "--seconds", "1"]);
+    assert_eq!(code, 2, "{said}");
+    assert!(said.contains("no answer within 1 s"), "{said}");
+    assert!(started.elapsed() < std::time::Duration::from_secs(20), "{:?}", started.elapsed());
+
+    // Only this computer is spoken to in the clear, and the time has to be one.
+    for (more, sentence) in [
+        (["--registry", "http://registry.example"], "is read over https"),
+        (["--registry", "file:///tmp"], "is read over https"),
+        (["--registry", "nowhere"], "is not an address"),
+        (["--seconds", "0"], "--seconds takes a number above 0"),
+        (["--packages", "x"], "usage:"),
+    ] {
+        let (code, said) = check.run(&root().join("dist/npm/verify.js"), &more);
+        assert_eq!(code, 1, "{more:?}: {said}");
+        assert!(said.contains(sentence), "{more:?}: {said}");
+    }
+}
+
+#[test]
+fn an_answer_that_decides_nothing_is_no() {
+    let (Some(node), Some(npm)) = (optional_program("node"), optional_program("npm")) else { return };
+    let check = RegistryCheck::new(&node, &npm);
+    check.holds_what_was_built();
+    let script = root().join("dist/npm/verify.js");
+    let none = |came: (i32, String), why: &str| {
+        let (code, said) = came;
+        assert_eq!(code, 2, "{said}");
+        assert!(said.contains("the registry gave no answer for") && said.contains(why), "{said}");
+        assert!(!said.contains("may be published"), "{said}");
+    };
+    // A switch of protocols, a notice with no answer after it, and nothing at all.
+    let switch = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: x\r\nConnection: Upgrade\r\n\r\n";
+    none(check.verify_at(&answering(Some(switch.to_string()))), "status 101");
+    for response in ["HTTP/1.1 102 Processing\r\n\r\n", "HTTP/1.1 101 Switching Protocols\r\n\r\n", ""] {
+        none(check.verify_at(&answering(Some(response.to_string()))), "");
+    }
+
+    // Each way a request can end, alone (nothing is connected to: `http.get` is replaced).
+    let preload = check.scratch.path("only.js");
+    fs::write(
+        &preload,
+        r#"
+const http = require("node:http");
+const { EventEmitter } = require("node:events");
+http.get = (url, how, respond) => {
+  const request = new EventEmitter();
+  request.destroy = () => {};
+  process.nextTick(() => {
+    if (process.env.ONLY === "close") request.emit("close");
+    if (process.env.ONLY === "cut") {
+      const response = new EventEmitter();
+      respond(response);
+      response.emit("close");
+    }
+  });
+  return request;
+};
+"#,
+    )
+    .unwrap();
+    let preload = preload.display().to_string();
+    let more = ["--registry", check.server.address.as_str(), "--seconds", "3"];
+    for (only, why) in [
+        ("close", "the connection closed without an answer"),
+        ("cut", "the answer was cut off"),
+        ("nothing", "no answer within 3 s"),
+    ] {
+        none(check.run_as(&script, &more, &["--require", &preload], &[("ONLY", only)]), why);
+    }
+
+    // A run that simply runs out of things to wait for has decided nothing: that is no.
+    let undecided = check.scratch.path("undecided.js");
+    fs::write(&undecided, "Promise.all = () => new Promise(() => {});\n").unwrap();
+    let undecided = undecided.display().to_string();
+    let (code, said) =
+        check.run_as(&script, &["--registry", &check.server.address], &["--require", &undecided], &[]);
+    assert_eq!((code, said.as_str()), (1, ""));
+}
+
+#[test]
+fn a_certificate_that_does_not_hold_is_not_looked_at_again() {
+    let (Some(node), Some(npm), Some(openssl)) =
+        (optional_program("node"), optional_program("npm"), optional_program("openssl"))
+    else {
+        return;
+    };
+    let check = RegistryCheck::new(&node, &npm);
+    check.holds_what_was_built();
+    let (key, certificate) = (check.scratch.path("key.pem"), check.scratch.path("cert.pem"));
+    // One made here, for another name than the one it is served under.
+    let made = check
+        .scratch
+        .command(openssl)
+        .args(["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1"])
+        .args(["-subj", "/CN=registry.example", "-addext", "subjectAltName=DNS:registry.example"])
+        .arg("-keyout")
+        .arg(&key)
+        .arg("-out")
+        .arg(&certificate)
+        .output()
+        .unwrap();
+    assert!(made.status.success(), "{}", text(&made.stderr));
+    let server = check.scratch.path("https.js");
+    fs::write(
+        &server,
+        r#"
+const fs = require("node:fs");
+const https = require("node:https");
+const [key, cert] = process.argv.slice(2).map((file) => fs.readFileSync(file));
+https
+  .createServer({ key, cert }, (request, response) => response.end("{}"))
+  .listen(0, "127.0.0.1", function () {
+    console.log(this.address().port);
+  });
+"#,
+    )
+    .unwrap();
+    let mut serving = check
+        .scratch
+        .command(&node)
+        .arg(&server)
+        .args([&key, &certificate])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut port = String::new();
+    std::io::BufRead::read_line(&mut std::io::BufReader::new(serving.stdout.take().unwrap()), &mut port)
+        .unwrap();
+    let address = format!("https://127.0.0.1:{}", port.trim());
+    let certificate = certificate.display().to_string();
+    let results: Vec<(i32, String)> = [
+        // Signed by nobody this computer knows.
+        vec![],
+        // No variable of the environment turns the check off.
+        vec![("NODE_TLS_REJECT_UNAUTHORIZED", "0")],
+        // Known, and for another name.
+        vec![("NODE_EXTRA_CA_CERTS", certificate.as_str())],
+    ]
+    .iter()
+    .map(|env| check.run_as(&root().join("dist/npm/verify.js"), &["--registry", &address], &[], env))
+    .collect();
+    let _ = serving.kill();
+    let _ = serving.wait();
+    for (code, said) in &results {
+        assert_eq!(*code, 1, "{said}");
+        assert!(said.contains("the certificate of the registry was refused"), "{said}");
+        assert!(!said.contains("may be published"), "{said}");
+    }
+    // (The last one got as far as the name: the certificate itself was taken.)
+    assert!(results[2].1.contains("does not match certificate's altnames"), "{}", results[2].1);
+}
+
+#[test]
+fn a_proxy_that_is_set_is_said_to_be_passed_by() {
+    let (Some(node), Some(npm)) = (optional_program("node"), optional_program("npm")) else { return };
+    let check = RegistryCheck::new(&node, &npm);
+    check.holds_what_was_built();
+    let script = root().join("dist/npm/verify.js");
+    let address = check.server.address.clone();
+    let proxy = "http://someone:fake-word@proxy.example:3128";
+    let config = check.scratch.path("proxy-npmrc").display().to_string();
+    let run = |written: &str, env: &[(&str, &str)]| {
+        fs::write(&config, written).unwrap();
+        check.run_as(&script, &["--registry", &address, "--userconfig", &config], &[], env)
+    };
+    let said_of = |came: (i32, String), setting: &str| {
+        let (code, said) = came;
+        assert_eq!(code, 0, "{said}");
+        let line = format!("verify: a proxy is set ({setting}); this look does not go through it");
+        assert!(said.contains(&line), "{said}");
+        // The address may hold a password.
+        assert!(!said.contains("fake-word") && !said.contains("proxy.example"), "{said}");
+    };
+    for variable in [
+        "HTTPS_PROXY",
+        "https_proxy",
+        "HTTP_PROXY",
+        "http_proxy",
+        "npm_config_https_proxy",
+        "npm_config_proxy",
+    ] {
+        said_of(run("", &[(variable, proxy)]), variable);
+    }
+    for key in ["https-proxy", "proxy"] {
+        said_of(run(&format!("fund=false\n{key} = {proxy}\n"), &[]), &format!("{key} in {config}"));
+    }
+    for unset in ["proxy=\n", "https-proxy=null\n", "# proxy=x\nnoproxy=x\n"] {
+        let (code, said) = run(unset, &[]);
+        assert_eq!(code, 0, "{said}");
+        assert!(!said.contains("a proxy is set"), "{unset}: {said}");
+    }
+}
+
+#[test]
+fn a_launcher_that_does_not_name_exactly_the_builds_is_not_published() {
+    let (Some(node), Some(npm)) = (optional_program("node"), optional_program("npm")) else { return };
+    let check = RegistryCheck::new(&node, &npm);
+    check.holds_what_was_built();
+    let manifest = check.folder("tenawa").join("package.json");
+    let written = fs::read_to_string(&manifest).unwrap();
+    let launcher = |change: &dyn Fn(&mut Value), sentence: &str| {
+        let mut launcher: Value = serde_json::from_str(&written).unwrap();
+        change(&mut launcher);
+        fs::write(&manifest, launcher.to_string()).unwrap();
+        check.pack("tenawa");
+        // (`npm pack` names the file after what the manifest says.)
+        let (name, version) = (launcher["name"].as_str().unwrap(), launcher["version"].as_str().unwrap());
+        let written = check.scratch.path(&format!("tgz/{name}-{version}.tgz"));
+        fs::rename(written, check.file("tenawa")).unwrap();
+        check.refused(1, sentence);
+    };
+    let windows = "tenawa-win32-x64";
+    launcher(
+        &|launcher| {
+            launcher["optionalDependencies"].as_object_mut().unwrap().remove(windows);
+        },
+        "the launcher does not name tenawa-win32-x64@",
+    );
+    launcher(
+        &|launcher| launcher["optionalDependencies"][windows] = Value::from("0.0.1"),
+        "the launcher does not name tenawa-win32-x64@",
+    );
+    launcher(
+        &|launcher| launcher["optionalDependencies"]["tenawa-other"] = Value::from(VERSION),
+        "the launcher names tenawa-other, which platforms.js does not",
+    );
+    launcher(&|launcher| launcher["version"] = Value::from("0.0.1"), "holds tenawa 0.0.1, not tenawa");
+    launcher(&|launcher| launcher["name"] = Value::from("tenawb"), "not tenawa");
+    fs::write(&manifest, &written).unwrap();
+
+    // Another table of builds than the one of this checkout.
+    let table = check.folder("tenawa").join("lib/platforms.js");
+    let carried = fs::read_to_string(&table).unwrap();
+    fs::write(&table, format!("{carried}// changed\n")).unwrap();
+    check.pack("tenawa");
+    check.refused(1, "does not carry the platforms.js of this checkout");
+    fs::write(&table, carried).unwrap();
+    check.pack("tenawa");
+    assert_eq!(check.verify().0, 0);
+
+    // A file that is not there.
+    for name in [windows, "tenawa"] {
+        let kept = fs::read(check.file(name)).unwrap();
+        fs::remove_file(check.file(name)).unwrap();
+        check.refused(1, &format!("there is no {}", check.file(name).display()));
+        fs::write(check.file(name), kept).unwrap();
+    }
+
+    // A table that lists nothing, or less than dist/ builds, is no list to compare by.
+    let copy = check.scratch.path("copy");
+    fs::create_dir_all(copy.join("tenawa/lib")).unwrap();
+    fs::copy(root().join("dist/npm/verify.js"), copy.join("verify.js")).unwrap();
+    for (count, sentence) in
+        [(0, "names no platform package"), (4, "names 4 platform packages, and dist/ builds 5")]
+    {
+        let rows: Vec<String> =
+            PLATFORM_PACKAGES[..count].iter().map(|name| format!("{{ package: \"{name}\" }}")).collect();
+        let module = format!("module.exports = {{ PLATFORMS: [{}] }};\n", rows.join(", "));
+        fs::write(copy.join("tenawa/lib/platforms.js"), module).unwrap();
+        let (code, said) = check.run(&copy.join("verify.js"), &["--registry", &check.server.address]);
+        assert_eq!(code, 1, "{count}: {said}");
+        assert!(said.contains(sentence), "{count}: {said}");
+    }
+}
+
+#[test]
+fn a_file_left_from_an_earlier_assembly_is_not_the_one_to_publish() {
+    let (Some(node), Some(npm)) = (optional_program("node"), optional_program("npm")) else { return };
+    let check = RegistryCheck::new(&node, &npm);
+    let assembled = check.scratch.path(&format!("cwd/npm-{VERSION}")).display().to_string();
+    let compare = || {
+        check.run(
+            &root().join("dist/npm/verify.js"),
+            &["--assembled", &assembled, "--registry", &check.server.address],
+        )
+    };
+    let same = || {
+        let (code, said) = compare();
+        assert_eq!(code, 0, "{said}");
+        assert!(said.contains("The 6 files hold the packages assembled in"), "{said}");
+        assert!(!said.contains("may be published"), "{said}");
+    };
+    same();
+    // A Finder's file in a folder is nothing `npm pack` takes.
+    fs::write(check.folder("tenawa-linux-x64").join(".DS_Store"), "x").unwrap();
+    same();
+    let other = |name: &str, inside: &str| {
+        let (code, said) = compare();
+        assert_eq!(code, 1, "{said}");
+        let sentence = format!("{name}-{VERSION}.tgz does not hold what");
+        assert!(said.contains(&sentence) && said.contains(&format!("({inside})")), "{said}");
+        assert!(said.contains("delete "), "{said}");
+    };
+    // The program, the manifest, the launcher: each as this run assembled it, or not.
+    for (name, inside) in [
+        ("tenawa-win32-x64", "bin/tenawa.exe"),
+        ("tenawa-darwin-arm64", "bin/tenawa"),
+        ("tenawa-linux-x64", "package.json"),
+        ("tenawa", "README.md"),
+    ] {
+        let file = check.folder(name).join(inside);
+        let kept = fs::read(&file).unwrap();
+        let mut changed = kept.clone();
+        changed.push(b'\n');
+        fs::write(&file, changed).unwrap();
+        other(name, inside);
+        // Gone from the folder, and still in the file.
+        fs::remove_file(&file).unwrap();
+        other(name, inside);
+        fs::write(&file, kept).unwrap();
+        same();
+    }
+    // In the folder, and not in the file.
+    let added = check.folder("tenawa-darwin-x64").join("bin/another");
+    fs::write(&added, "x").unwrap();
+    other("tenawa-darwin-x64", "bin/another");
+    fs::remove_file(&added).unwrap();
+    // No folder at all.
+    let (code, said) = check.run(&root().join("dist/npm/verify.js"), &["--assembled", "nowhere"]);
+    assert_eq!(code, 1, "{said}");
+    assert!(said.contains("Assemble the packages first"), "{said}");
+    // None of this asks the registry anything.
+    assert_eq!(check.server.requests(), Vec::<String>::new());
+}
+
+/// The bytes of standard base64.
+fn from_base64(words: &str) -> Vec<u8> {
+    const LETTERS: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let (mut bytes, mut held, mut bits) = (Vec::new(), 0u32, 0);
+    for letter in words.chars().filter(|letter| *letter != '=') {
+        held = (held << 6) | LETTERS.find(letter).unwrap() as u32;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            bytes.push((held >> bits) as u8);
+        }
+    }
+    bytes
+}
+
+/// A registry on this computer that takes what `npm publish` sends and gives it back as the
+/// record of the package. It is nothing but that: no login is looked at, and nothing is passed on.
+fn throwaway_registry() -> (String, Arc<Mutex<std::collections::BTreeMap<String, Value>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let held = Arc::new(Mutex::new(std::collections::BTreeMap::<String, Value>::new()));
+    let kept = Arc::clone(&held);
+    thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let mut head = Vec::new();
+            let mut byte = [0u8; 1];
+            while !head.ends_with(b"\r\n\r\n") && matches!(stream.read(&mut byte), Ok(1)) {
+                head.push(byte[0]);
+            }
+            let head = text(&head);
+            let mut words = head.split_whitespace();
+            let (method, path) = (words.next().unwrap_or(""), words.next().unwrap_or(""));
+            let length = head
+                .lines()
+                .filter_map(|line| line.split_once(':'))
+                .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+                .map_or(0, |(_, value)| value.trim().parse().unwrap());
+            let mut body = vec![0u8; length];
+            if stream.read_exact(&mut body).is_err() {
+                continue;
+            }
+            let name = path.trim_start_matches('/').split('?').next().unwrap().to_string();
+            let (status, answer) = if method == "PUT" {
+                kept.lock().unwrap().insert(name, serde_json::from_slice(&body).unwrap());
+                ("201 Created", "{}".to_string())
+            } else {
+                match kept.lock().unwrap().get(&name) {
+                    Some(record) => ("200 OK", record.to_string()),
+                    None => ("404 Not Found", "{}".to_string()),
+                }
+            };
+            let _ = write!(
+                stream,
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\
+                 Connection: close\r\n\r\n{answer}",
+                answer.len()
+            );
+        }
+    });
+    (address, held)
+}
+
+#[test]
+fn publishing_a_file_keeps_the_integrity_of_the_file() {
+    let (Some(node), Some(npm)) = (optional_program("node"), optional_program("npm")) else { return };
+    let check = RegistryCheck::new(&node, &npm);
+    let (registry, held) = throwaway_registry();
+    let config = check.scratch.path("npmrc");
+    let host = registry.trim_start_matches("http:");
+    fs::write(&config, format!("{host}/:_authToken=not-a-real-token\n")).unwrap();
+    for (name, _) in &check.built {
+        let published = check
+            .with_the_registry(&npm)
+            .arg("publish")
+            .arg(check.file(name))
+            .args(["--access", "public", "--ignore-scripts", "--registry", &registry, "--userconfig"])
+            .arg(&config)
+            .current_dir(check.folder(name))
+            .output()
+            .unwrap();
+        assert!(published.status.success(), "{name}: {}", text(&published.stderr));
+    }
+    for (name, integrity) in &check.built {
+        let record = held.lock().unwrap()[name].clone();
+        assert_eq!(record["versions"][VERSION]["dist"]["integrity"], Value::from(integrity.clone()));
+        let attached = record["_attachments"].as_object().unwrap().values().next().unwrap();
+        assert_eq!(from_base64(attached["data"].as_str().unwrap()), fs::read(check.file(name)).unwrap());
+    }
+    let (code, said) = check.verify_at(&registry);
+    assert_eq!(code, 0, "{said}");
+}
+
+/// The last version published without a Windows package.
+const LAST_VERSION_WITHOUT_WINDOWS: &str = "0.2.1";
+
+/// The READMEs go into the npm package as they are, so what they say of Windows has to be true
+/// of the version that carries them. Up to `LAST_VERSION_WITHOUT_WINDOWS` there is no Windows
+/// package; a later version of a launcher that names one has one.
+#[test]
+fn the_readmes_say_there_is_no_windows_package_until_a_version_carries_one() {
+    let number = |version: &str| -> Vec<u32> {
+        version.split(['-', '+']).next().unwrap().split('.').map(|part| part.parse().unwrap()).collect()
+    };
+    let table = fs::read_to_string(root().join("dist/npm/tenawa/lib/platforms.js")).unwrap();
+    let published_with_windows =
+        table.contains("os: \"win32\"") && number(VERSION) > number(LAST_VERSION_WITHOUT_WINDOWS);
+    // Each README says it in two places.
+    for (file, none) in [
+        ("README.md", "There is no package for Windows."),
+        ("README.md", "There is no Windows package or install script"),
+        ("README.ko.md", "윈도우용 꾸러미는 없습니다."),
+        ("README.ko.md", "윈도우용 꾸러미와 설치 스크립트는 없습니다"),
+    ] {
+        let said = fs::read_to_string(root().join(file)).unwrap().contains(none);
+        assert_eq!(
+            said, !published_with_windows,
+            "{file} and the npm packages of {VERSION} disagree about Windows (the sentence `{none}`)"
+        );
+    }
+}
+
+/// The five archives and their combined list: the real program for this
+/// computer, a stand-in for the others (Windows too).
 fn release_folder(scratch: &Scratch) -> PathBuf {
     let fake = scratch.executable("built/tenawa", FAKE_PROGRAM);
     let archives = scratch.path("archives");
-    for target in TARGETS.into_iter().filter(|target| *target != host_target()) {
+    for target in NPM_TARGETS.into_iter().filter(|target| *target != host_target()) {
         assert!(scratch.pack(target, &fake, "archives").status.success());
     }
     for file in [archive(host_target()), format!("{}.sha256", archive(host_target()))] {
@@ -797,7 +1873,7 @@ fn the_npm_packages_are_assembled_and_the_launcher_runs_the_program() {
     assert_eq!(main["version"], VERSION);
     assert_eq!(main["bin"]["tenawa"], "bin/tenawa.js");
     assert!(main.get("private").is_none(), "the assembled package can be published");
-    assert_eq!(main["optionalDependencies"].as_object().unwrap().len(), TARGETS.len());
+    assert_eq!(main["optionalDependencies"].as_object().unwrap().len(), NPM_TARGETS.len());
     assert!(main.get("os").is_none() && main.get("cpu").is_none(), "the launcher installs anywhere");
     for file in ["LICENSE", "THIRD-PARTY-NOTICES.md", "README.md", "bin/tenawa.js", "lib/platforms.js"] {
         assert!(modules.join("tenawa").join(file).is_file(), "{file}");
@@ -811,7 +1887,11 @@ fn the_npm_packages_are_assembled_and_the_launcher_runs_the_program() {
         assert_eq!(manifest["license"], "Apache-2.0");
         let (os, cpu) = (manifest["os"][0].as_str().unwrap(), manifest["cpu"][0].as_str().unwrap());
         assert_eq!(*package, format!("tenawa-{os}-{cpu}"));
-        assert_eq!(fs::metadata(folder.join("bin/tenawa")).unwrap().permissions().mode() & 0o777, 0o755);
+        // Windows alone needs the ending of the file name.
+        let (inside, other) =
+            if os == "win32" { ("bin/tenawa.exe", "bin/tenawa") } else { ("bin/tenawa", "bin/tenawa.exe") };
+        assert_eq!(fs::metadata(folder.join(inside)).unwrap().permissions().mode() & 0o777, 0o755);
+        assert!(!folder.join(other).exists(), "{package}/{other}");
         for file in ["LICENSE", "THIRD-PARTY-NOTICES.md"] {
             assert!(folder.join(file).is_file(), "{package}/{file}");
         }
@@ -864,8 +1944,10 @@ fn the_launcher_picks_the_package_by_platform_and_explains_the_rest() {
     ] {
         assert_eq!(locate(platform, arch)["path"], format!("/found/{package}/bin/tenawa"));
     }
+    assert_eq!(locate("win32", "x64")["path"], "/found/tenawa-win32-x64/bin/tenawa.exe");
     for (platform, arch, sentence) in [
-        ("win32", "x64", "has no npm package for Windows yet"),
+        ("win32", "arm64", "no build for this computer (win32 arm64)"),
+        ("win32", "ia32", "no build for this computer (win32 ia32)"),
         ("freebsd", "x64", "no build for this computer (freebsd x64)"),
         ("linux", "riscv64", "no build for this computer (linux riscv64)"),
         ("darwin", "ia32", "no build for this computer (darwin ia32)"),
@@ -874,10 +1956,131 @@ fn the_launcher_picks_the_package_by_platform_and_explains_the_rest() {
         assert!(found.get("path").is_none(), "{platform} {arch}");
         assert!(found["message"].as_str().unwrap().contains(sentence), "{found}");
     }
-    // What Windows has is what the README says: the service, the commands that read, hide and unhide.
-    let windows = locate("win32", "x64")["message"].as_str().unwrap().to_string();
-    for part in ["tenawa serve", "the commands that read", "hide and unhide"] {
-        assert!(windows.contains(part), "the Windows sentence lacks `{part}`: {windows}");
+    // A Windows computer without a build is told the way that works there.
+    let windows = locate("win32", "arm64")["message"].as_str().unwrap().to_string();
+    assert!(windows.contains("Inside WSL, npm installs the Linux build"), "{windows}");
+    assert!(windows.contains("The build for Windows is for x64 only."), "{windows}");
+    let other = locate("freebsd", "x64")["message"].as_str().unwrap().to_string();
+    assert!(!other.contains("WSL"), "{other}");
+}
+
+/// Run before the launcher (`node -r`): says which computer this is, puts a
+/// stand-in in the place of the program, sends the launcher the signals of
+/// Ctrl+C, Ctrl+Break, a closing window and `kill`, prints what the stand-in
+/// was asked to do and ends it with exit code 7.
+const PRETEND: &str = r#"
+const childProcess = require("node:child_process");
+const { EventEmitter } = require("node:events");
+Object.defineProperty(process, "platform", { value: process.env.PRETEND_PLATFORM });
+Object.defineProperty(process, "arch", { value: "x64" });
+childProcess.spawn = () => {
+  const child = new EventEmitter();
+  const killed = [];
+  child.kill = (signal) => killed.push(signal);
+  setImmediate(() => {
+    const listening = [];
+    for (const signal of ["SIGINT", "SIGBREAK", "SIGTERM", "SIGHUP"]) {
+      if (process.listenerCount(signal) > 0) {
+        listening.push(signal);
+        process.emit(signal, signal);
+      }
+    }
+    console.log(JSON.stringify({ listening, killed }));
+    child.emit("exit", 7, null);
+  });
+  return child;
+};
+"#;
+
+/// Runs the launcher as on `platform`, with stand-ins (see `PRETEND`), and
+/// returns what it printed. The launcher passes the exit code 7 on.
+fn launched_as_on(node: &Path, platform: &str) -> Value {
+    let scratch = Scratch::new();
+    let modules = scratch.path("node_modules");
+    for part in ["bin/tenawa.js", "lib/platforms.js"] {
+        let to = modules.join("tenawa").join(part);
+        fs::create_dir_all(to.parent().unwrap()).unwrap();
+        fs::copy(root().join("dist/npm/tenawa").join(part), to).unwrap();
+    }
+    // Both names, so that these tests are about signals and not about which file is picked.
+    let placed = modules.join(format!("tenawa-{platform}-x64/bin"));
+    fs::create_dir_all(&placed).unwrap();
+    for program in ["tenawa", "tenawa.exe"] {
+        fs::write(placed.join(program), "").unwrap();
+    }
+    let pretend = scratch.path("pretend.js");
+    fs::write(&pretend, PRETEND).unwrap();
+    let output = scratch
+        .command(node)
+        .env("PRETEND_PLATFORM", platform)
+        .arg("-r")
+        .arg(pretend)
+        .arg(modules.join("tenawa/bin/tenawa.js"))
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(7), "{platform}: {}", text(&output.stderr));
+    serde_json::from_str(&text(&output.stdout)).unwrap()
+}
+
+#[test]
+fn on_windows_the_launcher_waits_through_ctrl_c_and_passes_no_signal_on() {
+    let Some(node) = optional_program("node") else { return };
+    let said = launched_as_on(&node, "win32");
+    // It listens, so that Node does not end it, and it kills nothing.
+    assert_eq!(said["listening"], serde_json::json!(["SIGINT", "SIGBREAK", "SIGHUP"]), "{said}");
+    assert_eq!(said["killed"], serde_json::json!([]), "{said}");
+}
+
+#[test]
+fn on_macos_and_linux_the_launcher_passes_its_signals_on_to_the_program() {
+    let Some(node) = optional_program("node") else { return };
+    for platform in ["darwin", "linux"] {
+        let said = launched_as_on(&node, platform);
+        let signals = serde_json::json!(["SIGINT", "SIGTERM", "SIGHUP"]);
+        assert_eq!(said["listening"], signals, "{said}");
+        assert_eq!(said["killed"], signals, "{said}");
+    }
+}
+
+#[test]
+fn a_missing_package_names_its_causes_and_no_command_of_the_launcher() {
+    let Some(node) = optional_program("node") else { return };
+    let scratch = Scratch::new();
+    let script = "const { locateProgram } = require(process.argv[1]); \
+                  const [platform] = process.argv.slice(2); \
+                  console.log(locateProgram(platform, 'x64', () => { throw new Error('not there'); }).message);";
+    let missing = |platform: &str| {
+        let output = scratch
+            .command(&node)
+            .args(["-e", script])
+            .arg(root().join("dist/npm/tenawa/lib/platforms.js"))
+            .arg(platform)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", text(&output.stderr));
+        text(&output.stdout)
+    };
+    let windows = missing("win32");
+    for part in ["tenawa-win32-x64 is missing", "--omit=optional", "registry"] {
+        assert!(windows.contains(part), "the message lacks `{part}`: {windows}");
+    }
+    // The words for macOS and Linux are the ones they were.
+    let linux = missing("linux");
+    assert!(linux.contains("--omit=optional") && !linux.contains("registry"), "{linux}");
+
+    // Without its program the launcher can run no command, so the advice must not go through
+    // it: apart from these words, `tenawa` is not in the message.
+    for (message, package) in [(windows, "tenawa-win32-x64"), (linux, "tenawa-linux-x64")] {
+        let mut rest = message.clone();
+        for words in [
+            "tenawa is installed without its program",
+            package,
+            "Install tenawa again",
+            "npm install -g tenawa",
+        ] {
+            rest = rest.replace(words, "");
+        }
+        assert!(!rest.contains("tenawa"), "the advice goes through the launcher: {message}");
     }
 }
 
@@ -886,14 +2089,14 @@ fn assembling_refuses_an_archive_that_does_not_match_the_checksums() {
     let Some(node) = optional_program("node") else { return };
     let scratch = Scratch::new();
     let fake = scratch.executable("built/tenawa", FAKE_PROGRAM);
-    for target in TARGETS {
+    for target in NPM_TARGETS {
         assert!(scratch.pack(target, &fake, "archives").status.success());
     }
     let archives = scratch.path("archives");
     assert!(scratch.script("checksums.sh", &[archives.to_str().unwrap()]).status.success());
     // The last build is changed after the list was written.
     let other = scratch.executable("built/other", "#!/bin/sh\necho changed\n");
-    assert!(scratch.pack(TARGETS[3], &other, "archives").status.success());
+    assert!(scratch.pack(WINDOWS_TARGET, &other, "archives").status.success());
 
     let out = scratch.path("packages");
     let output = assemble(&scratch, &node, &archives, &out);
@@ -902,31 +2105,262 @@ fn assembling_refuses_an_archive_that_does_not_match_the_checksums() {
     assert!(!out.exists(), "nothing was written");
 }
 
+#[test]
+fn assembling_refuses_a_release_without_the_windows_build() {
+    let Some(node) = optional_program("node") else { return };
+    let scratch = Scratch::new();
+    let archives = release_folder(&scratch);
+    // The list still has its line; the archive is gone.
+    fs::remove_file(archives.join(archive(WINDOWS_TARGET))).unwrap();
+    let out = scratch.path("packages");
+    let output = assemble(&scratch, &node, &archives, &out);
+    assert_eq!(output.status.code(), Some(1));
+    let complained = text(&output.stderr);
+    assert!(complained.contains(&archive(WINDOWS_TARGET)), "{complained}");
+    assert!(complained.contains("is missing"), "{complained}");
+    assert!(!out.exists(), "nothing was written");
+}
+
 // ---------------------------------------------------------------------------
 // One list of builds, and a workflow that only builds
 // ---------------------------------------------------------------------------
 
-#[test]
-fn every_install_path_names_the_same_four_builds() {
-    for file in [
-        "dist/pack.sh",
-        "dist/checksums.sh",
-        "dist/homebrew/tenawa.rb",
-        "dist/npm/tenawa/lib/platforms.js",
-        "xtask/src/formula.rs",
-        ".github/workflows/release.yml",
-    ] {
-        let content = fs::read_to_string(root().join(file)).unwrap();
-        for target in TARGETS {
-            assert!(content.contains(target), "{file} does not name {target}");
+/// `file` names every one of `builds` and no other build.
+fn assert_names_exactly(file: &str, builds: &[&str]) {
+    let content = fs::read_to_string(root().join(file)).unwrap();
+    for target in builds {
+        assert!(content.contains(target), "{file} does not name {target}");
+    }
+    // Every Rust target name in the file is one of them.
+    for word in content.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-')) {
+        let word = word.strip_prefix("tenawa-").unwrap_or(word);
+        if word.ends_with("-apple-darwin") || word.contains("-linux-") || word.contains("-windows-") {
+            assert!(builds.contains(&word), "{file} names {word}, which is not a build it may name");
         }
-        // No fifth build: every Rust target name in the file is one of the four.
-        for word in content.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-')) {
-            let word = word.strip_prefix("tenawa-").unwrap_or(word);
-            if word.ends_with("-apple-darwin") || word.contains("-linux-") || word.contains("-windows-") {
-                assert!(TARGETS.contains(&word), "{file} names {word}, which is not a build tenawa ships");
+    }
+}
+
+#[test]
+fn the_formula_names_exactly_four_builds() {
+    for file in ["dist/homebrew/tenawa.rb", "xtask/src/formula.rs"] {
+        assert_names_exactly(file, &TARGETS);
+    }
+}
+
+#[test]
+fn the_release_workflow_builds_the_four_builds_and_the_windows_build() {
+    assert_names_exactly(".github/workflows/release.yml", &NPM_TARGETS);
+}
+
+/// The lines of a workflow without comment lines, each trimmed.
+fn workflow_lines(file: &str) -> Vec<String> {
+    fs::read_to_string(root().join(file))
+        .unwrap()
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.starts_with('#'))
+        .map(str::to_string)
+        .collect()
+}
+
+/// Where `wanted` is in `lines`, as a whole line.
+fn at(file: &str, lines: &[String], wanted: &str) -> usize {
+    lines.iter().position(|line| line == wanted).unwrap_or_else(|| panic!("{file}: no line `{wanted}`"))
+}
+
+#[test]
+fn both_windows_builds_carry_the_c_runtime_inside() {
+    for file in [".github/workflows/release.yml", ".github/workflows/windows-build.yml"] {
+        let lines = workflow_lines(file);
+        at(file, &lines, r#"CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: "-C target-feature=+crt-static""#);
+    }
+}
+
+/// The lines of one job of a workflow, indented as written, comment and empty lines left out.
+fn job_lines(file: &str, job: &str) -> Vec<String> {
+    let workflow = fs::read_to_string(root().join(file)).unwrap();
+    let mut lines = workflow
+        .lines()
+        .filter(|line| !line.trim().is_empty() && !line.trim_start().starts_with('#'))
+        .skip_while(|line| *line != format!("  {job}:"));
+    assert!(lines.next().is_some(), "{file}: no job `{job}`");
+    lines.take_while(|line| line.starts_with("    ")).map(str::to_string).collect()
+}
+
+/// The step `name` of those lines, trimmed: what stands before its `run:` line (the keys that say
+/// when and how it runs) and the script after it.
+fn step(lines: &[String], name: &str) -> (Vec<String>, Vec<String>) {
+    let lines: Vec<&str> = lines.iter().map(|line| line.trim()).collect();
+    let start = lines
+        .iter()
+        .position(|line| *line == format!("- name: {name}"))
+        .unwrap_or_else(|| panic!("no step `{name}`"));
+    let body: Vec<String> = lines[start + 1..]
+        .iter()
+        .take_while(|line| !line.starts_with("- "))
+        .map(|line| line.to_string())
+        .collect();
+    let run = body.iter().position(|line| line == "run: |").unwrap_or_else(|| panic!("{name}: no `run: |`"));
+    (body[..run].to_vec(), body[run + 1..].to_vec())
+}
+
+const IMPORTS_STEP: &str = "The built program imports no Visual C++ runtime";
+const VERSION_STEP: &str = "The built program reports the version";
+const CHECKSUMS_STEP: &str = "Check every archive against its checksum and list them together";
+const RELEASE: &str = ".github/workflows/release.yml";
+const WINDOWS_BUILD: &str = ".github/workflows/windows-build.yml";
+
+/// The script that reads what the built program imports. Every line: an `exit 0` put anywhere
+/// in front of the checks would leave each of them in place and none of them run.
+fn imports_script(program: &str) -> Vec<String> {
+    [
+        r#"$vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe""#,
+        r#"$dumpbin = & $vswhere -latest -products * -find 'VC\Tools\MSVC\**\bin\Hostx64\x64\dumpbin.exe' | Select-Object -First 1"#,
+        r#"if (-not $dumpbin) { Write-Output "::error::dumpbin was not found"; exit 1 }"#,
+        r#"$said = & $dumpbin /nologo /dependents "PROGRAM""#,
+        r#"if ($LASTEXITCODE -ne 0) { Write-Output "::error::dumpbin ended with $LASTEXITCODE"; exit 1 }"#,
+        r#"$names = @($said | ForEach-Object { $_.Trim() } | Where-Object { $_ -match '^\S+\.dll$' })"#,
+        r#"$names | ForEach-Object { Write-Output "imports: $_" }"#,
+        // A list that was not read must not pass as a list without the runtime.
+        r#"if ($names -notcontains 'KERNEL32.dll') { Write-Output "::error::the import list was not read"; exit 1 }"#,
+        r#"$runtime = @($names | Where-Object { $_ -match '^(VCRUNTIME|MSVCP)' })"#,
+        r#"if ($runtime.Count -gt 0) { Write-Output "::error::the program imports $($runtime -join ', ')"; exit 1 }"#,
+    ]
+    .iter()
+    .map(|line| line.replace("PROGRAM", program))
+    .collect()
+}
+
+#[test]
+fn both_windows_builds_refuse_a_program_that_imports_the_c_runtime() {
+    for (file, program) in
+        [(RELEASE, r"target\$env:TARGET\release\tenawa.exe"), (WINDOWS_BUILD, r"target\release\tenawa.exe")]
+    {
+        let lines = job_lines(file, "build");
+        assert_eq!(step(&lines, IMPORTS_STEP).1, imports_script(program), "{file}");
+        // It reads the program that was built, before anything is made of it.
+        let at = |wanted: &dyn Fn(&str) -> bool| lines.iter().position(|line| wanted(line.trim()));
+        let built = at(&|line| line.starts_with("run: cargo build ")).expect("a build");
+        let read = at(&|line| line == format!("- name: {IMPORTS_STEP}")).expect("the step");
+        let kept = at(&|line| line.contains("sh dist/pack.sh") || line.contains("upload-artifact"))
+            .expect("the program is kept");
+        assert!(built < read && read < kept, "{file}: the step is between the build and what keeps it");
+    }
+}
+
+#[test]
+fn the_windows_steps_of_the_release_build_run_on_the_windows_build() {
+    let lines = job_lines(RELEASE, "build");
+    let only_windows = "if: runner.os == 'Windows'";
+    assert_eq!(step(&lines, IMPORTS_STEP).0, [only_windows, "shell: pwsh"], "the import check");
+    assert_eq!(step(&lines, VERSION_STEP).0, [only_windows], "the version of the Windows program");
+}
+
+#[test]
+fn the_import_check_of_the_windows_build_always_runs() {
+    let lines = job_lines(WINDOWS_BUILD, "build");
+    assert_eq!(step(&lines, IMPORTS_STEP).0, ["shell: pwsh"], "{WINDOWS_BUILD}");
+    for line in workflow_lines(WINDOWS_BUILD) {
+        assert!(!line.trim_start_matches("- ").starts_with("if:"), "{WINDOWS_BUILD}: `{line}`");
+    }
+}
+
+/// What the release build does on Windows that it does not need to say elsewhere.
+#[test]
+fn the_release_workflow_can_build_on_windows() {
+    let lines = workflow_lines(RELEASE);
+    // The install script refuses on Windows, so that step is left out there.
+    let row = at(RELEASE, &lines, "- target: x86_64-pc-windows-msvc");
+    assert_eq!(lines[row + 1..row + 4], ["os: windows-latest", "runs_here: false", "suffix: .exe"]);
+    // jq on Windows may end a line with CRLF.
+    assert!(
+        lines.iter().any(|line| line.starts_with("actual=") && line.ends_with(r#"| tr -d '\r')""#)),
+        "{RELEASE}: the version that is compared keeps a CR"
+    );
+    at(RELEASE, &lines, r#"run: sh dist/pack.sh "$TARGET" "target/$TARGET/release/tenawa$SUFFIX" out"#);
+    assert_eq!(
+        step(&job_lines(RELEASE, "build"), VERSION_STEP).1,
+        [
+            r#"reported="$("target/$TARGET/release/tenawa.exe" --version)""#,
+            r#"if [ "$reported" != "tenawa $VERSION" ]; then"#,
+            r#"echo "::error::the built program reports '$reported', not 'tenawa $VERSION'""#,
+            "exit 1",
+            "fi",
+        ]
+    );
+}
+
+// What makes the release build red, from the builds to the files it keeps.
+
+#[test]
+fn the_release_collect_fails_when_the_checksum_script_fails() {
+    // The script of the step is these two lines under the shell GitHub runs them with (`bash -e`),
+    // which ends at the first one that fails.
+    let collect = job_lines(RELEASE, "collect");
+    assert_eq!(step(&collect, CHECKSUMS_STEP).1, ["sh dist/checksums.sh out", "cat out/SHA256SUMS"]);
+    for line in &collect {
+        let line = line.trim().trim_start_matches("- ");
+        assert!(!line.starts_with("shell:") && !line.starts_with("defaults:"), "collect: `{line}`");
+    }
+    let workflow = fs::read_to_string(root().join(RELEASE)).unwrap();
+    assert!(!workflow.lines().any(|line| line.starts_with("defaults:")), "a shell for every job");
+}
+
+#[test]
+fn the_release_collect_runs_only_when_every_build_passed() {
+    let collect = job_lines(RELEASE, "collect");
+    assert!(collect.iter().any(|line| line == "    needs: build"), "collect waits for the builds");
+    for line in &collect {
+        assert!(!line.trim().trim_start_matches("- ").starts_with("if:"), "collect: `{}`", line.trim());
+    }
+}
+
+#[test]
+fn a_failed_step_or_job_of_the_release_build_does_not_count_as_passed() {
+    for line in workflow_lines(RELEASE) {
+        assert!(!line.contains("continue-on-error"), "{RELEASE}: `{line}`");
+    }
+}
+
+#[test]
+fn no_command_of_the_release_build_swallows_a_failure() {
+    for line in job_lines(RELEASE, "build") {
+        let line = line.trim();
+        for swallows in ["||", "set +e", "; true", "exit 0"] {
+            assert!(!line.contains(swallows), "{RELEASE}: `{line}` holds `{swallows}`");
+        }
+        if let Some(shell) = line.trim_start_matches("- ").strip_prefix("shell:") {
+            assert!(["bash", "pwsh"].contains(&shell.trim()), "{RELEASE}: `{line}` may drop `-e`");
+        }
+    }
+}
+
+#[test]
+fn no_step_of_the_release_build_runs_after_a_failure() {
+    for line in job_lines(RELEASE, "build") {
+        let line = line.trim().trim_start_matches("- ");
+        if line.starts_with("if:") {
+            for status in ["always(", "failure(", "cancelled("] {
+                assert!(!line.contains(status), "{RELEASE}: `{line}`");
             }
         }
+    }
+}
+
+#[test]
+fn the_install_script_has_exactly_the_four_builds() {
+    // It writes no whole name: it joins a processor to one of two systems.
+    let script = fs::read_to_string(root().join("dist/install.sh")).unwrap();
+    for part in ["apple-darwin", "unknown-linux-musl"] {
+        assert!(script.contains(part), "dist/install.sh has no {part}");
+    }
+    assert!(!script.contains("-windows-"), "dist/install.sh names a Windows build");
+}
+
+#[test]
+fn the_npm_path_names_the_four_builds_and_the_windows_build() {
+    for file in ["dist/pack.sh", "dist/checksums.sh", "dist/npm/tenawa/lib/platforms.js"] {
+        assert_names_exactly(file, &NPM_TARGETS);
     }
 }
 
@@ -1087,6 +2521,16 @@ fn the_windows_build_workflow_starts_by_hand_builds_on_one_windows_computer_and_
 /// The four computers GitHub hands out that `first-run.yml` may name.
 const FIRST_RUN_RUNNERS: [&str; 4] = ["ubuntu-latest", "ubuntu-24.04-arm", "macos-latest", "macos-15-intel"];
 
+/// The computers `npm-try.yml` installs on: those four and Windows. `first-run.yml`, which runs
+/// the real setup, stays on the four.
+const NPM_TRY_RUNNERS: [&str; 5] = [
+    FIRST_RUN_RUNNERS[0],
+    FIRST_RUN_RUNNERS[1],
+    FIRST_RUN_RUNNERS[2],
+    FIRST_RUN_RUNNERS[3],
+    "windows-latest",
+];
+
 #[test]
 fn the_first_run_workflow_picks_among_four_named_computers_and_every_job_has_a_time_limit() {
     let file = ".github/workflows/first-run.yml";
@@ -1226,7 +2670,7 @@ fn the_first_run_workflow_picks_among_four_named_computers_and_every_job_has_a_t
 /// must say `tenawa <version>`, nothing sets up, serves or starts anything, and the bun step can
 /// never be red.
 #[test]
-fn the_npm_try_workflow_starts_by_hand_installs_from_the_registry_on_four_named_computers_and_publishes_nothing()
+fn the_npm_try_workflow_starts_by_hand_installs_from_the_registry_on_five_named_computers_and_publishes_nothing()
  {
     let file = ".github/workflows/npm-try.yml";
     let mut forbidden: Vec<&str> =
@@ -1301,7 +2745,7 @@ fn the_npm_try_workflow_starts_by_hand_installs_from_the_registry_on_four_named_
         "{file} fetches an action or the source"
     );
 
-    // Exactly the four computers of the first run, in one matrix of the one key `os`, and no other
+    // Exactly the computers of `NPM_TRY_RUNNERS`, in one matrix of the one key `os`, and no other
     // name of a computer anywhere.
     let matrix = under(line_of("matrix:"));
     let matrix_keys: Vec<&str> =
@@ -1309,15 +2753,15 @@ fn the_npm_try_workflow_starts_by_hand_installs_from_the_registry_on_four_named_
     assert_eq!(matrix_keys, ["os:"], "{file}: the matrix has the one key `os`");
     let mut named: Vec<&str> = matrix.iter().filter_map(|line| line.trim().strip_prefix("- ")).collect();
     named.sort_unstable();
-    let mut expected = FIRST_RUN_RUNNERS.to_vec();
+    let mut expected = NPM_TRY_RUNNERS.to_vec();
     expected.sort_unstable();
-    assert_eq!(named, expected, "{file}: the matrix names the four computers of the first run");
+    assert_eq!(named, expected, "{file}: the matrix names the five computers");
     for word in text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.')) {
         assert!(word != "self-hosted", "{file} names a self-hosted runner");
         if word.starts_with("ubuntu-") || word.starts_with("macos-") || word.starts_with("windows-") {
             assert!(
-                FIRST_RUN_RUNNERS.contains(&word),
-                "{file} names the computer `{word}`, not one of the four"
+                NPM_TRY_RUNNERS.contains(&word),
+                "{file} names the computer `{word}`, not one of the five"
             );
         }
     }
@@ -1351,7 +2795,7 @@ fn the_npm_try_workflow_starts_by_hand_installs_from_the_registry_on_four_named_
             job.trim()
         );
     }
-    assert_eq!(counted, 1, "{file}: one job, run on the four computers by the matrix");
+    assert_eq!(counted, 1, "{file}: one job, run on the five computers by the matrix");
 
     // The three steps, in order: the refusal of a version that is not one, the install with npm
     // and the check of the program, and bun (written down, never red).
@@ -1436,6 +2880,15 @@ fn the_npm_try_workflow_starts_by_hand_installs_from_the_registry_on_four_named_
         }
     }
     assert!(install.contains("\"tenawa@$version\""), "{file}: the package that is installed");
+    // Every step is bash, on Windows too, where npm puts its commands elsewhere.
+    assert!(text.contains("\n    defaults:\n      run:\n        shell: bash\n"), "{file}: bash");
+    for (body, wanted) in [
+        (&install, "modules=\"$prefix/node_modules\""),
+        (&install, "program=\"$prefix/tenawa.cmd\""),
+        (&bun, "bun=\"$bunfolder/bun.cmd\""),
+    ] {
+        assert!(body.contains(wanted), "{file}: no `{wanted}` for Windows");
+    }
     assert!(
         text.matches("https://").count() == text.matches("https://registry.npmjs.org/").count(),
         "{file}: an address other than the registry"
@@ -3943,10 +5396,11 @@ fn the_windows_job_runs_the_real_service_and_demands_the_lines_of_its_tests() {
     // too are two limits of 90 s at the worst). The eight tests of the start of the engine
     // (`crates/tenawa-engine/tests/windows_start.rs`) and the seventeen fact tests (`windows_facts.rs` beside it, run
     // one after the other, 150 s for the facts of each) are weighed the same although their longest waits are shorter:
-    // 70 x 3.5 = 245 minutes. A cold build and the steps before the tests take up to 30 more, and the step that runs
-    // the suites of the six crates is budgeted 20 (the whole job took 8 and 7 minutes on 2026-12-22): 295. The floor is
-    // 298 (three minutes of what the sum does not know), and the limit of the job is 308, ten more than the floor, so
-    // that a run that is red from end to end still ends with a summary instead of being cut off.
+    // With the five tests of setup and uninstall (`windows_setup.rs`): 75 x 3.5 = 262.5 minutes. A cold build and the
+    // steps before the tests take up to 30 more, and the step that runs the suites of the six crates is budgeted 20
+    // (the whole job took 8 and 7 minutes on 2026-12-22): 313. The floor is 316 (three minutes of what the sum does not
+    // know), and the limit of the job is 326, ten more than the floor, so that a run that is red from end to end still
+    // ends with a summary instead of being cut off.
     const FACT_TESTS: u32 = 17;
     const SUITE_MINUTES: u32 = 20;
     let facts = fs::read_to_string(root().join("crates/tenawa-engine/tests/windows_facts.rs")).unwrap();
@@ -3960,9 +5414,11 @@ fn the_windows_job_runs_the_real_service_and_demands_the_lines_of_its_tests() {
         .and_then(|seconds| seconds.parse().ok())
         .expect("the limit of the facts of one test");
     assert!(shared + 60 <= 210, "a fact test may take {shared} s and its engine, more than 3.5 minutes");
-    const PLANNED_TESTS: u32 = 45 + 8 + FACT_TESTS;
+    let setup = fs::read_to_string(root().join("crates/tenawa/tests/windows_setup.rs")).unwrap();
+    assert_eq!(test_functions(&setup).len(), 5, "a test of setup was added or left");
+    const PLANNED_TESTS: u32 = 45 + 8 + 5 + FACT_TESTS;
     let worst_minutes = (PLANNED_TESTS * 7).div_ceil(2) + 30 + SUITE_MINUTES;
-    assert_eq!(worst_minutes, 295, "the arithmetic of the time of the Windows job changed");
+    assert_eq!(worst_minutes, 313, "the arithmetic of the time of the Windows job changed");
     let limit: u32 = windows
         .lines()
         .find_map(|line| line.trim().strip_prefix("timeout-minutes:"))
@@ -3981,6 +5437,186 @@ fn the_windows_job_runs_the_real_service_and_demands_the_lines_of_its_tests() {
         !code.contains("TENAWA_DATA_DIR") && !code.contains("LOCALAPPDATA") && !code.contains("temp_dir()"),
         "a test names a folder of its own: the folders are the space's"
     );
+}
+
+/// Setup, uninstall and the outside address on Windows: the job runs their tests (the built program's before any
+/// test that leaves an engine up), counts every test of the Windows files by name, demands the lines that
+/// `windows_setup.rs` says, the library tests of the outside address and of `--purge` by name, and at least as many
+/// tests of each module as ran when they were added.
+#[test]
+fn the_windows_job_runs_counts_and_demands_the_tests_of_setup_and_uninstall() {
+    // Lowering a floor is a change of two files.
+    const MODULE_FLOORS: [(&str, u32); 14] = [
+        ("boundary::tests", 1),
+        ("cli::address::tests", 6),
+        ("cli::connect::on_windows", 3),
+        ("cli::doctor::tests", 18),
+        ("cli::said::tests", 8),
+        ("cli::setup::outside::tests", 2),
+        ("cli::setup::windows::tests", 52),
+        ("cli::status::tests", 16),
+        ("cli::uninstall::placed_tests", 1),
+        ("cli::uninstall::purge_on_windows", 10),
+        ("cli::uninstall::windows::tests", 6),
+        ("engine::windows::tests", 32),
+        ("remove::tests", 1),
+        ("upkeep::installers_folder_line", 2),
+    ];
+    // The library tests that are counted by name, each with the file it is in.
+    const LIBRARY_NAMES: [(&str, &[&str]); 6] = [
+        ("crates/tenawa/src/cli/address.rs", &["a_tunnel_left_running_is_told_on_windows_alone"]),
+        (
+            "crates/tenawa/src/cli/connect.rs",
+            &[
+                "with_a_recorded_address_and_no_service_it_says_how_to_start_the_service_on_windows",
+                "with_a_recorded_address_that_is_not_plain_it_names_the_command_that_writes_one",
+                "on_a_computer_that_is_not_windows_the_start_it_names_is_that_systems",
+            ],
+        ),
+        (
+            "crates/tenawa/src/cli/setup/windows.rs",
+            &[
+                "the_record_says_what_this_run_placed_also_when_the_engine_then_does_not_answer",
+                "a_later_run_drops_the_lines_that_no_longer_hold",
+                "a_run_that_cannot_record_what_it_placed_stops_before_the_settings",
+                "a_cloudflare_tunnel_is_refused_with_its_reason_before_anything",
+                "a_refused_address_value_lists_no_cloudflare_tunnel_on_windows",
+                "an_elevated_window_is_refused_before_an_address_is_written",
+                "at_a_windows_terminal_the_outside_address_is_asked_and_no_cloudflare_tunnel_is_named",
+                "on_windows_setup_looks_for_tailscale_and_knows_that_no_cloudflare_tunnel_is_set_up",
+                "setup_turns_the_funnel_on_connect_has_the_address_and_uninstall_takes_it_back",
+                "the_download_is_said_before_it_begins_and_only_when_there_is_one",
+                "the_first_screen_says_whether_tailscale_was_found",
+                "the_role_and_capture_are_not_asked_and_the_address_is",
+                "a_new_window_that_will_not_find_tenawa_is_told_by_setup_and_doctor",
+                "nothing_is_said_where_a_new_window_finds_tenawa_or_it_cannot_be_told",
+                "an_entry_that_cannot_be_compared_silences_only_where_it_could_be_the_folder",
+            ],
+        ),
+        (
+            "crates/tenawa/src/cli/uninstall.rs",
+            &[
+                "an_engine_that_setup_placed_is_said_with_and_without_purge",
+                "nothing_is_said_of_who_placed_an_engine_without_the_lines_or_without_that_engine",
+                "what_is_said_of_an_engine_setup_placed_is_what_is_true_of_each_system",
+                "a_funnel_that_is_not_seen_to_be_off_stops_the_purge_and_goes_with_the_next_one",
+                "nothing_is_deleted_when_a_line_of_the_record_cannot_be_understood",
+                "nothing_is_deleted_when_the_service_could_not_be_stopped",
+                "nothing_is_deleted_when_what_the_value_holds_is_not_known",
+                "nothing_is_deleted_while_a_funnel_line_is_recorded_and_not_known_to_be_off",
+                "nothing_is_deleted_while_a_service_of_a_window_holds_the_lock",
+                "nothing_is_deleted_while_a_value_that_is_not_setups_stands_under_the_name",
+                "with_the_service_stopped_and_the_value_gone_both_folders_go",
+            ],
+        ),
+        (
+            "crates/tenawa/src/cli/doctor.rs",
+            &[
+                "on_windows_an_outside_address_tenawa_cannot_use_is_sent_to_the_address_command",
+                "on_windows_the_entrance_line_says_where_it_stands_and_who_can_reach_it",
+                "on_windows_the_next_step_is_the_one_of_other_systems_and_offers_no_cloudflare_tunnel",
+                "a_folder_of_npm_that_no_path_holds_is_a_question_mark_line_and_nothing_to_fix",
+            ],
+        ),
+        (
+            "crates/tenawa/src/cli/setup/outside.rs",
+            &[
+                "on_windows_a_cloudflare_address_of_the_settings_is_said_to_be_nobodys_to_run_here",
+                "on_windows_no_cloudflare_tunnel_is_offered_and_a_missing_tailscale_has_its_usual_folder",
+            ],
+        ),
+    ];
+    const LINES: &str = "SETUP|SETUP-AGAIN|SETUP-ENGINE-ENVIRONMENT|SETUP-FOLDER|SETUP-HIGH|SETUP-NO-ENGINE|UNINSTALL|UNINSTALL-PURGE";
+    let (_, windows) = check_jobs();
+    let read = |file: &str| fs::read_to_string(root().join(file)).unwrap();
+    let block = |start: &str| {
+        let from = windows.find(start).unwrap_or_else(|| panic!("the job has no `{start}`"));
+        windows[from..from + windows[from..].find("\n          }").unwrap()].to_string()
+    };
+    for needed in [
+        "cargo test --no-fail-fast -p tenawa --lib -- cli::setup::windows cli::uninstall cli::said cli::doctor cli::status upkeep::installers_folder_line cli::setup::outside cli::address cli::connect 2>&1 | Tee-Object",
+        "cargo test --no-fail-fast -p tenawa-setup --lib 2>&1 | Tee-Object",
+        "cargo test --no-fail-fast -p tenawa-setup --test windows_run_value --test windows_purge 2>&1 | Tee-Object",
+        "cargo test --no-fail-fast -p tenawa-setup --test windows_address --test windows_tailscale -- --test-threads=1 2>&1 | Tee-Object",
+        "cargo test --no-fail-fast -p tenawa --test windows_setup -- --test-threads=1 --show-output 2>&1 | Tee-Object",
+        "$lineNames += $setupNames\n",
+        &format!("if ($line -match '^({LINES})=') {{"),
+        "if ($ran -lt $moduleFloors[$module]) { $modulesShort += $module }",
+        "if ($modulesShort.Count -gt 0) { throw",
+    ] {
+        assert!(windows.contains(needed), "the Windows job does not contain `{needed}`");
+    }
+    let setup_run = windows.find("--test windows_setup ").unwrap();
+    assert!(setup_run < windows.find("--test windows_serve ").unwrap(), "windows_setup runs after an engine");
+    let written: Vec<String> =
+        block("$moduleFloors = [ordered]@{").lines().skip(1).map(|line| line.trim().to_string()).collect();
+    let pinned: Vec<String> =
+        MODULE_FLOORS.iter().map(|(module, floor)| format!("'{module}' = {floor}")).collect();
+    assert_eq!(written, pinned, "the floors of the job are not the pinned ones");
+
+    let from = windows.find("$names = @(").expect("the counted names");
+    let counted = &windows[from..from + windows[from..].find("\n          )").unwrap()];
+    for file in [
+        "crates/tenawa/tests/windows_setup.rs",
+        "crates/tenawa-setup/tests/windows_run_value.rs",
+        "crates/tenawa-setup/tests/windows_purge.rs",
+        "crates/tenawa-setup/tests/windows_address.rs",
+        "crates/tenawa-setup/tests/windows_tailscale.rs",
+    ] {
+        let text = read(file);
+        let tests = test_functions(&text);
+        assert!(!tests.is_empty(), "no test was found in {file}");
+        for (name, _) in tests {
+            let at = text.find(&format!("fn {name}(")).unwrap();
+            let unix_only = text[..at]
+                .lines()
+                .rev()
+                .map(str::trim)
+                .skip_while(|line| line.is_empty() || *line == "async")
+                .take_while(|line| line.starts_with("#[") || line.starts_with("//"))
+                .any(|line| line == "#[cfg(unix)]");
+            assert_eq!(
+                counted.contains(&format!("'{name}'")),
+                !unix_only,
+                "`{name}` of {file}: the job names the tests that run on Windows, and those"
+            );
+        }
+    }
+
+    for (file, names) in LIBRARY_NAMES {
+        let text = read(file);
+        for name in names {
+            assert!(text.contains(&format!("fn {name}(")), "{file} has no test `{name}`");
+            assert!(counted.contains(&format!("'{name}'")), "the job does not count `{name}` of {file}");
+        }
+    }
+
+    let demanded = block("$demanded = @{");
+    let names = windows.find("$setupNames = @(").expect("the tests whose lines are looked for");
+    let setup_names = &windows[names..names + windows[names..].find("\n          )").unwrap()];
+    for (name, body) in test_functions(&read("crates/tenawa/tests/windows_setup.rs")) {
+        assert!(
+            setup_names.contains(&format!("'{name}'")),
+            "the job does not look for the lines of `{name}`"
+        );
+        let row = demanded
+            .lines()
+            .find_map(|line| line.trim().strip_prefix(&format!("'{name}' = @(")))
+            .unwrap_or_else(|| panic!("`{name}` has no demanded line"));
+        for line in row.split('\'').skip(1).step_by(2) {
+            let held = match line {
+                "RIG=built" => body.contains("rig_must_be_built()"),
+                line => body.contains(&format!("println!(\"{line}\")")),
+            };
+            assert!(held, "`{name}` does not say `{line}`");
+        }
+        for said in body.split("println!(\"").skip(1).map(|rest| rest.split('"').next().unwrap()) {
+            assert!(
+                row.contains(&format!("'{said}'")),
+                "`{name}` says `{said}`, which the job does not demand"
+            );
+        }
+    }
 }
 
 /// The counting step demands, for each test of the real service, a fixed text; a test that ran to `ok` without it fails
@@ -5505,6 +7141,110 @@ fn every_markdown_file_and_every_top_level_entry_is_named_as_published_or_left_o
         assert!(
             tracked.iter().any(|tracked| tracked == path),
             "{path} is named as published but not tracked"
+        );
+    }
+}
+
+/// The Windows job runs the tests of the service without a window (decision 0119) and counts them by name: every
+/// test of the stop request and of the waits that runs on Windows, and every test of the real program. Each of the
+/// last says one fixed line after its assertions held, which the job collects, shows and demands. A test added to
+/// one of the three files without the job following fails here.
+#[test]
+fn the_windows_job_runs_counts_and_demands_the_tests_of_the_service_without_a_window() {
+    let (_, windows) = check_jobs();
+    let list_of = |marker: &str| {
+        let from = windows.find(marker).unwrap_or_else(|| panic!("the job has no `{marker}`"));
+        windows[from..from + windows[from..].find("\n          )").unwrap()].to_string()
+    };
+    for step in [
+        "cargo test --no-fail-fast -p tenawa --lib -- service_body::stop_request cli::background_wait 2>&1 | Tee-Object -FilePath $log -Append",
+        "cargo test --no-fail-fast -p tenawa --test windows_detached -- --test-threads=1 --show-output 2>&1 | Tee-Object -FilePath $log -Append",
+    ] {
+        assert!(windows.contains(step), "no step of the Windows job runs `{step}`");
+    }
+    let names = list_of("$names = @(");
+    let read = |file: &str| fs::read_to_string(root().join(file)).unwrap();
+
+    // The tests of the two modules: the ones for Unix only never run there and are not named.
+    for file in
+        ["crates/tenawa/src/service_body_stop_tests.rs", "crates/tenawa/src/cli/background_wait_tests.rs"]
+    {
+        let text = read(file);
+        let tests = test_functions(&text);
+        assert!(!tests.is_empty(), "no test was found in {file}");
+        for (name, _) in tests {
+            let at = text.find(&format!("fn {name}(")).unwrap();
+            let unix_only = text[..at]
+                .lines()
+                .rev()
+                .map(str::trim)
+                .skip_while(|line| line.is_empty() || *line == "async")
+                .take_while(|line| line.starts_with("#[") || line.starts_with("//"))
+                .any(|line| line == "#[cfg(unix)]");
+            assert_eq!(
+                names.contains(&format!("'{name}'")),
+                !unix_only,
+                "`{name}` of {file}: the job names the tests that run on Windows, and those"
+            );
+        }
+    }
+
+    // The tests of the real program, with the line each one says.
+    let said: [(&str, &str); 8] = [
+        (
+            "the_pipes_of_the_caller_come_to_their_end_while_the_detached_service_lives",
+            "DETACHED-PIPES=ended service=alive",
+        ),
+        ("the_detached_service_does_not_share_the_console_of_its_starter", "DETACHED-CONSOLE=own"),
+        ("the_log_of_a_detached_service_is_the_accounts_alone", "DETACHED-LOG=account-and-system protected"),
+        (
+            "a_second_start_leaves_the_service_that_runs_and_stop_ends_it",
+            "DETACHED-STOP=ended second-stop=nothing",
+        ),
+        ("stop_where_nothing_ever_ran_ends_well_and_makes_nothing", "STOP-NOTHING=ok nothing-made"),
+        (
+            "a_service_that_runs_in_a_window_is_not_stopped_by_the_stop_request",
+            "STOP-WINDOW=refused service=alive",
+        ),
+        ("a_service_that_does_not_start_is_said_with_what_it_said", "DETACH-FAILED=said"),
+        ("detach_at_a_high_integrity_level_is_refused_and_makes_nothing", "DETACH-HIGH=refused nothing-made"),
+    ];
+    let detach_names = list_of("$detachNames = @(");
+    let demanded_from = windows.find("$demanded = @{").expect("the table of the demanded lines");
+    let demanded =
+        &windows[demanded_from..demanded_from + windows[demanded_from..].find("\n          }").unwrap()];
+    assert!(
+        windows.contains(" + @($startNames) + @($detachNames)\n"),
+        "the names of the service without a window are not among the ones whose lines are looked for"
+    );
+    let words: Vec<&str> = said.iter().map(|(_, line)| line.split('=').next().unwrap()).collect();
+    let collected = format!("if ($line -match '^({})=') {{", words.join("|"));
+    assert!(windows.contains(&collected), "the job does not collect the lines: `{collected}`");
+    let text = read("crates/tenawa/tests/windows_detached.rs");
+    let tests = test_functions(&text);
+    assert_eq!(
+        tests.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>(),
+        said.iter().map(|(name, _)| *name).collect::<Vec<_>>(),
+        "the tests of windows_detached.rs are not the eight that the job names, in that order"
+    );
+    for ((name, line), (_, body)) in said.iter().zip(&tests) {
+        assert!(names.contains(&format!("'{name}'")), "the job does not count `{name}`");
+        assert!(
+            detach_names.contains(&format!("'{name}'")),
+            "the job does not look for the line of `{name}`"
+        );
+        // A test that uses the rig says `RIG=built` first; the one of the high level does not use it.
+        let rig = body.contains("rig_must_be_built()") || body.contains("start_piped()");
+        let lines = if rig { format!("'RIG=built', '{line}'") } else { format!("'{line}'") };
+        assert!(
+            demanded.contains(&format!("'{name}' = @({lines})")),
+            "the job does not demand {lines} of `{name}`"
+        );
+        let printed = format!("println!(\"{line}\")");
+        assert_eq!(body.matches(&printed).count(), 1, "`{name}` does not say `{line}` exactly once");
+        assert!(
+            body.rfind("assert").is_none_or(|last| last < body.find(&printed).unwrap()),
+            "`{name}` asserts after it said its line"
         );
     }
 }

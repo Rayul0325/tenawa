@@ -111,6 +111,8 @@ pub struct Direct {
     /// (the path, the direction, the number of the transfer, and whether it
     /// carried the join key).
     pub streams: Mutex<Vec<Value>>,
+    /// How many messages were given up at the limit of the line.
+    pub gave_up: std::sync::atomic::AtomicUsize,
 }
 
 impl Direct {
@@ -129,6 +131,7 @@ impl Direct {
             reply_instead: Mutex::new(None),
             answered: Mutex::new(Vec::new()),
             streams: Mutex::new(Vec::new()),
+            gave_up: std::sync::atomic::AtomicUsize::new(0),
         })
     }
 
@@ -222,7 +225,14 @@ impl Transport for Direct {
             }
             // Cut while the message was with the main computer: it had
             // arrived, and the answer is lost.
+            // The answer first: a test moves the stopped clock by more than the hub holds a question and more
+            // than the line waits for it in one step, and then both are due at once. In real time the answer
+            // is there long before the limit. (Picked at random, the limit won one time in three, and the
+            // computer was taken to have lost its line.) The real client looks at its limit first, so there a
+            // tie is a lost answer: that order is set on purpose by the test of tenawa-link's `link.rs` whose
+            // name begins `a_call_handed_out`.
             tokio::select! {
+                biased;
                 answer = entrance.receive(packet) => {
                     if self.cut.load(Ordering::SeqCst) {
                         Err(TransportError::Cut)
@@ -231,7 +241,10 @@ impl Transport for Direct {
                         Ok(answer)
                     }
                 }
-                () = tokio::time::sleep(limit) => Err(TransportError::Silent),
+                () = tokio::time::sleep(limit) => {
+                    self.gave_up.fetch_add(1, Ordering::SeqCst);
+                    Err(TransportError::Silent)
+                }
                 () = self.until_cut() => Err(TransportError::Cut),
             }
         })
@@ -285,6 +298,7 @@ impl Transport for Direct {
                 Ok(())
             };
             tokio::select! {
+                biased;
                 done = pumping => done,
                 () = self.limit_of_a_stream(limit) => Err(TransportError::Silent),
                 () = self.until_of_a_stream(until) => Err(refused(408)),

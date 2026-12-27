@@ -21,7 +21,7 @@
 
 use std::fmt::Write as _;
 use std::io;
-use tenawa_core::descriptor::{Ace, Descriptor, Who};
+use tenawa_core::descriptor::{Ace, Caller, Descriptor, Who, read_descriptor_on_itself};
 
 /// What is read from an open folder or file.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -89,6 +89,42 @@ pub(crate) fn judge(facts: &Facts) -> Verdict {
         Who::Administrators => Verdict::Refuse(Refusal::AdministratorsOwnWithAWiderList),
         Who::System | Who::Other => Verdict::Refuse(Refusal::OwnedByAnother),
     }
+}
+
+/// The rights that let their holder change what a file or folder is: write or add in it
+/// (`FILE_WRITE_DATA`/`ADD_FILE`, `FILE_APPEND_DATA`/`ADD_SUBDIRECTORY`), delete it or something
+/// in it (`DELETE`, `FILE_DELETE_CHILD`), change its list or its owner (`WRITE_DAC`,
+/// `WRITE_OWNER`), and the two generic rights that stand for them (`GENERIC_WRITE`,
+/// `GENERIC_ALL`).
+const WRITING: u32 = 0x2 | 0x4 | 0x40 | 0x0001_0000 | 0x0004_0000 | 0x0008_0000 | 0x4000_0000 | 0x1000_0000;
+
+/// Whether an account other than this one, the system and the Administrators group may write what
+/// the descriptor is of. This is not the rule of the store's own files ([`judge`]): others may read
+/// (a program folder is often open for that). `None` when an entry is of a kind that is not read,
+/// so that it cannot be told. Without an access list everybody may; an owner that is somebody else
+/// may always give itself the right. A deny entry takes nothing back here (it errs towards "yes",
+/// so a "yes" means "may be able to").
+pub(crate) fn writable_by_others(descriptor: &Descriptor) -> Option<bool> {
+    if !descriptor.has_access_list || descriptor.owner == Who::Other {
+        return Some(true);
+    }
+    let others = || descriptor.entries.iter().filter(|ace| ace.who == Who::Other);
+    if others().any(|ace| ace.allow && ace.mask & WRITING != 0) {
+        return Some(true);
+    }
+    // (An entry of a kind the reader does not know reads as "does not allow", with no mask.)
+    if others().any(|ace| !ace.allow && ace.mask == 0) {
+        return None;
+    }
+    Some(false)
+}
+
+/// [`writable_by_others`] of a descriptor's bytes, as they apply to the object itself: entries
+/// that only what is made inside inherits are not looked at (what is made there has its own list,
+/// which is judged when it is asked about), and Windows' installer service is the system
+/// ([`read_descriptor_on_itself`]).
+pub(crate) fn writable_by_others_of(bytes: &[u8], caller: &Caller) -> Result<Option<bool>, String> {
+    Ok(writable_by_others(&read_descriptor_on_itself(bytes, caller)?))
 }
 
 fn kind(who: Who) -> &'static str {
@@ -262,6 +298,7 @@ pub(crate) fn sddl(account: &str, folder: bool) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tenawa_core::descriptor::{SID_ADMINISTRATORS, SID_SYSTEM, read_descriptor};
 
     fn ace(who: Who, inherited: bool) -> Ace {
         Ace { who, allow: true, inherited, mask: tenawa_core::descriptor::FILE_ALL_ACCESS }
@@ -284,6 +321,142 @@ mod tests {
         let mut facts = mine();
         change(&mut facts);
         facts
+    }
+
+    #[test]
+    fn others_may_write_only_where_an_entry_or_the_owner_says_so() {
+        let other = |mask: u32| Ace { who: Who::Other, allow: true, inherited: false, mask };
+        let with_entry = |ace: Ace| with(|facts| facts.descriptor.entries.push(ace)).descriptor;
+        assert_eq!(writable_by_others(&mine().descriptor), Some(false));
+        // Reading and running (`FILE_GENERIC_READ | FILE_GENERIC_EXECUTE`) is not writing.
+        assert_eq!(writable_by_others(&with_entry(other(0x0012_00a9))), Some(false));
+        for bit in [0x2, 0x4, 0x40, 0x1_0000, 0x4_0000, 0x8_0000, 0x4000_0000, 0x1000_0000] {
+            assert_eq!(writable_by_others(&with_entry(other(bit))), Some(true), "{bit:#x}");
+        }
+        for who in [Who::Me, Who::System, Who::Administrators] {
+            let facts = with(|facts| facts.descriptor.owner = who);
+            assert_eq!(writable_by_others(&facts.descriptor), Some(false), "{who:?}");
+        }
+        let owned = with(|facts| facts.descriptor.owner = Who::Other);
+        assert_eq!(writable_by_others(&owned.descriptor), Some(true));
+        let open_to_all = with(|facts| {
+            facts.descriptor.has_access_list = false;
+            facts.descriptor.entries.clear();
+        });
+        assert_eq!(writable_by_others(&open_to_all.descriptor), Some(true));
+        let unread = Ace { allow: false, ..other(0) };
+        assert_eq!(writable_by_others(&with_entry(unread)), None);
+    }
+
+    // ---- who else can write, asked of the bytes a folder of Windows has
+
+    const ME: [u8; 28] =
+        [1, 5, 0, 0, 0, 0, 0, 5, 21, 0, 0, 0, 11, 0, 0, 0, 22, 0, 0, 0, 33, 0, 0, 0, 244, 1, 0, 0];
+    /// `S-1-5-32-545`, the ordinary users of the computer.
+    const USERS: [u8; 16] = [1, 2, 0, 0, 0, 0, 0, 5, 32, 0, 0, 0, 33, 2, 0, 0];
+    /// `S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464`.
+    const INSTALLER: [u8; 32] = [
+        1, 6, 0, 0, 0, 0, 0, 5, 80, 0, 0, 0, 181, 137, 251, 56, 25, 132, 194, 203, 92, 108, 35, 109, 87, 0,
+        119, 110, 192, 2, 100, 135,
+    ];
+    /// Another service account: the same but for the last number.
+    const OTHER_SERVICE: [u8; 32] = [
+        1, 6, 0, 0, 0, 0, 0, 5, 80, 0, 0, 0, 181, 137, 251, 56, 25, 132, 194, 203, 92, 108, 35, 109, 87, 0,
+        119, 110, 193, 2, 100, 135,
+    ];
+    // The flags of an entry.
+    const OBJECTS: u8 = 0x01;
+    const CONTAINERS: u8 = 0x02;
+    const INHERIT_ONLY: u8 = 0x08;
+    const INHERITED: u8 = 0x10;
+    const FULL: u32 = 0x001f_01ff;
+
+    /// The bytes of a self-relative descriptor: an owner, and a list of allowing entries (flags,
+    /// mask, SID).
+    fn bytes(owner: &[u8], entries: &[(u8, u32, &[u8])]) -> Vec<u8> {
+        let mut list = Vec::new();
+        for (flags, mask, sid) in entries {
+            list.extend_from_slice(&[0, *flags]);
+            list.extend_from_slice(&u16::try_from(8 + sid.len()).unwrap().to_le_bytes());
+            list.extend_from_slice(&mask.to_le_bytes());
+            list.extend_from_slice(sid);
+        }
+        let mut acl = vec![2, 0];
+        acl.extend_from_slice(&u16::try_from(8 + list.len()).unwrap().to_le_bytes());
+        acl.extend_from_slice(&u16::try_from(entries.len()).unwrap().to_le_bytes());
+        acl.extend_from_slice(&[0, 0]);
+        acl.extend_from_slice(&list);
+        // Revision 1; self-relative with a list; the owner after the header, then the list.
+        let mut all = vec![1, 0, 0x04, 0x80];
+        all.extend_from_slice(&20u32.to_le_bytes());
+        all.extend_from_slice(&[0; 8]);
+        all.extend_from_slice(&(20 + u32::try_from(owner.len()).unwrap()).to_le_bytes());
+        all.extend_from_slice(owner);
+        all.extend_from_slice(&acl);
+        all
+    }
+
+    fn others(owner: &[u8], entries: &[(u8, u32, &[u8])]) -> Option<bool> {
+        let caller = Caller { sid: ME.to_vec(), elevated: false };
+        writable_by_others_of(&bytes(owner, entries), &caller).unwrap()
+    }
+
+    #[test]
+    fn an_entry_that_only_what_is_made_inside_inherits_gives_nothing_on_the_folder() {
+        let only_inside = OBJECTS | CONTAINERS | INHERIT_ONLY;
+        assert_eq!(
+            others(&SID_ADMINISTRATORS, &[(0, FULL, &SID_SYSTEM), (only_inside, FULL, &USERS)]),
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn users_with_a_right_to_write_on_the_folder_itself_are_others_that_can_write() {
+        // As `ProgramData` has it: to add files and folders, inherited by folders, on this one too.
+        assert_eq!(
+            others(&SID_ADMINISTRATORS, &[(0, FULL, &SID_SYSTEM), (CONTAINERS, 0x6, &USERS)]),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn the_installer_service_of_windows_counts_as_the_system_as_holder_and_as_owner() {
+        // An entry of it, and then it as the owner too: as the folders of installed programs.
+        let holds: &[(u8, u32, &[u8])] = &[(INHERITED, FULL, &INSTALLER), (INHERITED, FULL, &SID_SYSTEM)];
+        assert_eq!(others(&SID_ADMINISTRATORS, holds), Some(false));
+        assert_eq!(others(&INSTALLER, holds), Some(false));
+    }
+
+    // ---- the reading of tenawa's own files is not loosened by that of the question above
+
+    /// The verdict of the store's own rule on the bytes of a protected folder of this account.
+    fn own_rule(entries: &[(u8, u32, &[u8])]) -> Verdict {
+        let mut bytes = bytes(&ME, entries);
+        // `SE_DACL_PROTECTED` (0x1000 of the control word).
+        bytes[3] |= 0x10;
+        let caller = Caller { sid: ME.to_vec(), elevated: false };
+        let descriptor = read_descriptor(&bytes, &caller).unwrap();
+        judge(&Facts { descriptor, reparse_point: false })
+    }
+
+    #[test]
+    fn a_folder_of_tenawas_whose_only_wide_entry_is_for_what_is_made_inside_is_still_wide() {
+        let only_inside = OBJECTS | CONTAINERS | INHERIT_ONLY;
+        assert_eq!(
+            own_rule(&[(0, FULL, &SID_SYSTEM), (0, FULL, &ME), (only_inside, FULL, &USERS)]),
+            Verdict::MineButWide(Wide::TheList)
+        );
+    }
+
+    #[test]
+    fn for_tenawas_own_files_the_installer_service_is_somebody_else() {
+        assert_eq!(own_rule(&[(0, FULL, &INSTALLER), (0, FULL, &ME)]), Verdict::MineButWide(Wide::TheList));
+    }
+
+    #[test]
+    fn another_service_account_is_somebody_else() {
+        assert_eq!(others(&SID_ADMINISTRATORS, &[(0, FULL, &OTHER_SERVICE)]), Some(true));
+        assert_eq!(others(&OTHER_SERVICE, &[(0, FULL, &SID_SYSTEM)]), Some(true));
     }
 
     #[test]

@@ -64,6 +64,14 @@ pub const SID_SYSTEM: [u8; 12] = [1, 1, 0, 0, 0, 0, 0, 5, 18, 0, 0, 0];
 /// `S-1-5-32-544` as the bytes of a SID.
 pub const SID_ADMINISTRATORS: [u8; 16] = [1, 2, 0, 0, 0, 0, 0, 5, 32, 0, 0, 0, 32, 2, 0, 0];
 
+/// `S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464`, the account of Windows' own
+/// installer service (`TrustedInstaller`) as the bytes of a SID. It is the same on every
+/// computer. Only [`read_descriptor_on_itself`] knows it.
+pub const SID_TRUSTED_INSTALLER: [u8; 32] = [
+    1, 6, 0, 0, 0, 0, 0, 5, 80, 0, 0, 0, 181, 137, 251, 56, 25, 132, 194, 203, 92, 108, 35, 109, 87, 0, 119,
+    110, 192, 2, 100, 135,
+];
+
 /// The caller: its account's SID and whether it runs elevated.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Caller {
@@ -73,6 +81,9 @@ pub struct Caller {
 
 /// `AceFlags` bit of an entry that was inherited.
 const INHERITED_ACE: u8 = 0x10;
+/// `AceFlags` bit of an entry that does not apply to the object that has it, only to what is made
+/// inside it (`INHERIT_ONLY_ACE`).
+const INHERIT_ONLY_ACE: u8 = 0x08;
 
 /// The length in bytes of the SID that starts `bytes`, or `None` when it is cut short or is not a
 /// SID of revision 1.
@@ -110,6 +121,23 @@ fn u32_at(bytes: &[u8], at: usize) -> Option<usize> {
 /// gives for the owner and the access list), seen from `caller`. `Err` says what could not be
 /// read; the caller refuses.
 pub fn read_descriptor(descriptor: &[u8], caller: &Caller) -> Result<Descriptor, String> {
+    read(descriptor, 0, |sid| who_is(sid, caller))
+}
+
+/// [`read_descriptor`] for the question who can write the object itself: the entries that only
+/// what is made inside it inherits are left out, and Windows' installer service
+/// ([`SID_TRUSTED_INSTALLER`], that one SID) counts as [`Who::System`], as an owner and in an
+/// entry. It is the system's own: who can act as it can replace the system's files already. Not
+/// for the rules of tenawa's own files and pipe, which name SYSTEM alone.
+pub fn read_descriptor_on_itself(descriptor: &[u8], caller: &Caller) -> Result<Descriptor, String> {
+    read(descriptor, INHERIT_ONLY_ACE, |sid| {
+        if sid == SID_TRUSTED_INSTALLER { Who::System } else { who_is(sid, caller) }
+    })
+}
+
+/// The reading behind both: an entry with a flag of `left_out` is not listed, and `who` says whose
+/// a SID is.
+fn read(descriptor: &[u8], left_out: u8, who_is: impl Fn(&[u8]) -> Who) -> Result<Descriptor, String> {
     const SE_DACL_PRESENT: usize = 0x0004;
     const SE_DACL_PROTECTED: usize = 0x1000;
     const SE_SELF_RELATIVE: usize = 0x8000;
@@ -134,7 +162,7 @@ pub fn read_descriptor(descriptor: &[u8], caller: &Caller) -> Result<Descriptor,
     }
     let owner_sid =
         descriptor.get(owner_at..).and_then(|rest| sid_length(rest).map(|length| &rest[..length]));
-    let owner = who_is(owner_sid.ok_or_else(|| "the owner is not a SID".to_string())?, caller);
+    let owner = who_is(owner_sid.ok_or_else(|| "the owner is not a SID".to_string())?);
     let has_access_list = control & SE_DACL_PRESENT != 0 && dacl_at != 0;
     let protected = control & SE_DACL_PROTECTED != 0;
     let mut entries = Vec::new();
@@ -154,13 +182,16 @@ pub fn read_descriptor(descriptor: &[u8], caller: &Caller) -> Result<Descriptor,
             let sid =
                 acl.get(at + 8..at + size).and_then(|rest| sid_length(rest).map(|length| &rest[..length]));
             let (who, allow) = match (kind, sid) {
-                (0, Some(sid)) => (who_is(sid, caller), true),
-                (1, Some(sid)) => (who_is(sid, caller), false),
+                (0, Some(sid)) => (who_is(sid), true),
+                (1, Some(sid)) => (who_is(sid), false),
                 _ => (Who::Other, false),
             };
             let mask =
                 if kind <= 1 { u32_at(acl, at + 4).and_then(|mask| u32::try_from(mask).ok()) } else { None };
-            entries.push(Ace { who, allow, inherited: flags & INHERITED_ACE != 0, mask: mask.unwrap_or(0) });
+            if flags & left_out == 0 {
+                let inherited = flags & INHERITED_ACE != 0;
+                entries.push(Ace { who, allow, inherited, mask: mask.unwrap_or(0) });
+            }
             at += size;
         }
     }

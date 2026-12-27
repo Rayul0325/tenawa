@@ -66,6 +66,13 @@
 //!   ([`LoaderProblem::RecordUnreadable`]): "the record does not say so" is
 //!   then not what was found.
 //!
+//! **Windows** has no entry file and no service manager: the service is
+//! started at sign-in by a value of the account's `Run` key, written and taken
+//! away by [`crate::run_value`] (its states and errors are its own). Here
+//! [`register`] and the unregistering of the service answer "not supported",
+//! and the tunnel has no entry at all, so taking it away finds nothing and
+//! succeeds.
+//!
 //! There are two entries: the tenawa service ([`EntryKind::Service`]) and,
 //! for an outside address made with Cloudflare, the tunnel
 //! ([`EntryKind::Tunnel`]).
@@ -103,6 +110,16 @@ pub const SERVICE_ENV_KEYS: [&str; 9] = [
     "HC_SESSION",
     "HC_SOCKET",
 ];
+
+/// The variables of [`SERVICE_ENV_KEYS`] (without `SHELL`) that are set: the
+/// ones that send tenawa or the engine to other folders or another session. A
+/// Windows `Run` value carries no variables, so a service started at sign-in
+/// would not see one that is set only in the window setup runs in: setup
+/// refuses there and names them. (A name is matched as spelled here, which is
+/// how tenawa reads it.)
+pub fn set_service_variables(place: &Place<'_>) -> Vec<&'static str> {
+    SERVICE_ENV_KEYS.into_iter().filter(|key| *key != "SHELL" && place.var(key).is_some()).collect()
+}
 
 /// Which entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -222,7 +239,8 @@ pub fn entry_name(os: Os, kind: EntryKind) -> String {
         (Os::Linux, EntryKind::Service) => SYSTEMD_UNIT.to_string(),
         (Os::MacOs, EntryKind::Tunnel) => format!("{PROGRAM}.tunnel"),
         (Os::Linux, EntryKind::Tunnel) => format!("{PROGRAM}-tunnel.service"),
-        // Windows has no entry yet (it will be a scheduled task): names only.
+        // Windows: the service's is the name of its `Run` value; no tunnel
+        // entry is ever made.
         (Os::Windows, EntryKind::Service) => PROGRAM.to_string(),
         (Os::Windows, EntryKind::Tunnel) => format!("{PROGRAM}-tunnel"),
     }
@@ -236,8 +254,7 @@ pub fn entry_file(place: &Place<'_>, kind: EntryKind) -> PathBuf {
     match place.platform.os {
         Os::MacOs => place.home.join("Library").join("LaunchAgents").join(format!("{name}.plist")),
         Os::Linux => place.home.join(".config").join("systemd").join("user").join(name),
-        // No file stands for an entry on Windows (it will be a scheduled
-        // task): a path that only names it.
+        // No file stands for an entry on Windows: a path that only names it.
         Os::Windows => place.home.join(name),
     }
 }
@@ -412,6 +429,11 @@ fn un_unit_word(inside: &str) -> Option<String> {
 /// manager.
 pub fn registered_service_program(place: &Place<'_>) -> Option<PathBuf> {
     let os = place.platform.os;
+    // Windows: there is no file; `reg.exe` is asked (and only asked) whether
+    // the value still holds what setup wrote.
+    if os == Os::Windows {
+        return crate::run_value::program_of_our_value(place);
+    }
     if !matches!(made::was_loaded(place, EntryKind::Service.word()), Ok(true)) {
         return None;
     }
@@ -594,6 +616,10 @@ pub fn unregister(place: &Place<'_>, kind: EntryKind) -> Result<Unregistered, Au
     let existed = fs::symlink_metadata(&file).is_ok();
     let not_unloaded = |problem: LoaderProblem| AutoStartError::NotUnloaded { entry: name.clone(), problem };
     let mut never_loaded = false;
+    // No tunnel entry is ever made on Windows: there is nothing to take away.
+    if os == Os::Windows && kind == EntryKind::Tunnel {
+        return Ok(Unregistered { file, existed: false, unloaded: false, never_loaded: false });
+    }
     let unloaded = match os {
         Os::Windows => return Err(AutoStartError::Unsupported),
         Os::MacOs => {
@@ -675,7 +701,8 @@ pub fn undo_commands(place: &Place<'_>, kind: EntryKind) -> Vec<String> {
             format!("systemctl --user disable --now {}", entry_name(Os::Linux, kind)),
             format!("rm {file}"),
         ],
-        // Nothing is registered on Windows, so there is nothing to undo.
+        // The service's `Run` value; no tunnel entry is ever made.
+        Os::Windows if kind == EntryKind::Service => vec![crate::run_value::delete_command()],
         Os::Windows => Vec::new(),
     }
 }

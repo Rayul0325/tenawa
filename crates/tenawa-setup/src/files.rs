@@ -52,9 +52,9 @@ pub(crate) fn write_atomic(target: &Path, bytes: &[u8], mode: u32) -> io::Result
     written
 }
 
-/// The answer of everything that makes an owner-only file or folder on
-/// Windows: how that is done there (an access list, not permission bits) is
-/// not decided, so nothing is made that others might reach.
+/// The answer of what would make an owner-only folder for the engine's
+/// installation on Windows: that is not built yet, so nothing is made. (tenawa's
+/// own files are made by [`write_own_file`] and its neighbours.)
 #[cfg(windows)]
 fn owner_only_not_yet() -> io::Error {
     io::Error::new(
@@ -80,18 +80,13 @@ pub(crate) fn private_dirs(recursive: bool) -> io::Result<fs::DirBuilder> {
     }
 }
 
-/// Options for creating a file only the owner may use.
+/// Options for creating a file only the owner may use (the lock of the setup
+/// record on Unix; on Windows that file is made as the store makes its own).
+#[cfg(unix)]
 pub(crate) fn private_file_options() -> io::Result<fs::OpenOptions> {
-    #[cfg(unix)]
-    {
-        let mut options = fs::OpenOptions::new();
-        options.mode(0o600);
-        Ok(options)
-    }
-    #[cfg(windows)]
-    {
-        Err(owner_only_not_yet())
-    }
+    let mut options = fs::OpenOptions::new();
+    options.mode(0o600);
+    Ok(options)
 }
 
 /// Delete a file. Whether it was there.
@@ -101,4 +96,43 @@ pub(crate) fn remove_file_if_present(path: &Path) -> io::Result<bool> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
         Err(error) => Err(error),
     }
+}
+
+// ---- tenawa's own files in this crate (the setup record and its lock)
+
+/// Replace a file of tenawa's own, so that only this account can use it.
+#[cfg(unix)]
+pub(crate) fn write_own_file(target: &Path, bytes: &[u8]) -> io::Result<()> {
+    write_atomic(target, bytes, 0o600)
+}
+
+/// Replace a file of tenawa's own, so that only this account can use it: by the store's writer
+/// (an owner and a list of its own, decision 0101).
+#[cfg(windows)]
+pub(crate) fn write_own_file(target: &Path, bytes: &[u8]) -> io::Result<()> {
+    tenawa_store::write_private_file(target, bytes)
+}
+
+/// Make one folder of tenawa's own (the one above it is there).
+#[cfg(unix)]
+pub(crate) fn create_own_folder(folder: &Path) -> io::Result<()> {
+    private_dirs(false)?.create(folder)
+}
+
+/// Make one folder of tenawa's own, as the store makes its folders.
+#[cfg(windows)]
+pub(crate) fn create_own_folder(folder: &Path) -> io::Result<()> {
+    tenawa_store::ensure_private_folder(folder)
+}
+
+/// Open (or make) a lock file of tenawa's own.
+#[cfg(unix)]
+pub(crate) fn own_lock_file(path: &Path) -> io::Result<std::fs::File> {
+    private_file_options()?.write(true).create(true).truncate(false).open(path)
+}
+
+/// Open (or make) a lock file of tenawa's own.
+#[cfg(windows)]
+pub(crate) fn own_lock_file(path: &Path) -> io::Result<std::fs::File> {
+    tenawa_store::open_private_lock_file(path)
 }

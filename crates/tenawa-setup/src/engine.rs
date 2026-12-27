@@ -108,10 +108,15 @@
 //! that install rests on the SHA-256 alone as well. On Linux no signature
 //! is checked, and every install rests on the SHA-256 alone
 //! ([`Signature::NoneOnLinux`]).
+//!
+//! # Windows
+//!
+//! Windows has its own steps, in `engine_windows.rs` (decision 0121): a zip, the SHA-256 built into
+//! tenawa, Windows' own `tar`, the folder of the engine's installer for Windows, and no signature.
 
 use crate::boundary::{FetchError, RunError, is_program};
 use crate::files::private_dirs;
-use crate::made;
+use crate::made::{self, PlacedAs, PlacedEntry};
 use crate::place::{Os, Place};
 use sha2::{Digest, Sha256};
 use std::fs;
@@ -120,9 +125,10 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tenawa_core::EngineStart;
 use tenawa_core::engine::{
-    INSTALLED_PROGRAMS, MIN_VERSION, PROGRAM, PROGRAM_BINARY, TESTED_VERSION, compare_versions,
-    version_supported,
+    INSTALLED_PROGRAMS, MIN_VERSION, PROGRAM, PROGRAM_BINARY, TESTED_VERSION, TESTED_WINDOWS_SHA256,
+    compare_versions, version_supported,
 };
+use tenawa_engine::WINDOWS_PROGRAM;
 
 /// Where the engine's releases are.
 pub const RELEASES_URL: &str = "https://releases.herdr.dev";
@@ -131,6 +137,9 @@ pub const RELEASES_URL: &str = "https://releases.herdr.dev";
 pub const RELEASES_ENV: &str = "HERDR_RELEASES_URL";
 /// The engine's program file as the installer names it; `hc` is a link to it.
 const INSTALLED_NAME: &str = PROGRAM_BINARY;
+/// Placing the engine on Windows.
+#[path = "engine_windows.rs"]
+mod windows;
 /// What the installer names the program file while it puts it in place.
 const BEING_PLACED: &str = "herdr-core.new";
 /// The folder in tenawa's data folder where a build is checked and unpacked.
@@ -138,10 +147,12 @@ pub(crate) const STAGE_DIR: &str = "engine-install";
 /// In it: the build as it was downloaded, the folder it is unpacked into,
 /// and the empty folder the app bundle's install command runs in.
 const ARCHIVE: &str = "hc.tar.gz";
+/// The build of Windows in the same folder ([`windows`]).
+const WINDOWS_ARCHIVE: &str = "hc.zip";
 const UNPACKED_DIR: &str = "unpacked";
 const WORK_DIR: &str = "work";
 /// What the folder holds, as files and as folders.
-pub(crate) const STAGE_FILES: [&str; 1] = [ARCHIVE];
+pub(crate) const STAGE_FILES: [&str; 2] = [ARCHIVE, WINDOWS_ARCHIVE];
 pub(crate) const STAGE_FOLDERS: [&str; 2] = [UNPACKED_DIR, WORK_DIR];
 /// The argument with which the engine program installs its app bundle.
 const INSTALL_BUNDLE: &str = "--hc-install-bundle";
@@ -187,13 +198,16 @@ pub struct EngineThere {
     /// Whether this run installed the build's app bundle (with the build's
     /// own `--hc-install-bundle`) rather than the plain program.
     pub app_bundle: bool,
+    /// What this run created when it installed the engine (empty when it installed nothing).
+    pub placed: Vec<PlacedEntry>,
 }
 
 /// What setup found out about the signature of an engine build before it
 /// installed it. See the module documentation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Signature {
-    /// No signature was checked: nothing was installed.
+    /// No signature was checked: nothing was installed. (On Windows also what an install gives: no
+    /// signature is checked there, the SHA-256 built into tenawa fixes the bytes, decision 0121.)
     NotChecked,
     /// Linux: a build was installed and no signature was checked. The
     /// engine's installer checks signatures on macOS only, and there is
@@ -217,6 +231,38 @@ impl EngineThere {
     /// The folder the engine program is in.
     pub fn folder(&self) -> &Path {
         self.program.parent().unwrap_or(Path::new("/"))
+    }
+}
+
+/// Why a file or folder of the engine was not put into its installer's folder on Windows. Every path is the
+/// one the thing has in the end, never a name it has while it is written.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum NotPlaced {
+    /// Something is there under that name.
+    #[error("{} is there already and was left as it is: move it somewhere else, then run `tenawa setup` again", .0.display())]
+    Taken(PathBuf),
+    /// Something is there under that name and it is not the build's file.
+    #[error(
+        "{} is there already, is not the file of the build and was left as it is: move it somewhere else, then run `tenawa setup` again",
+        .0.display()
+    )]
+    Differs(PathBuf),
+    #[error(
+        "another account of this computer may write {}, so the engine was not put there: take that right away, then run `tenawa setup` again",
+        .0.display()
+    )]
+    WritableByOthers(PathBuf),
+    /// Who may write it could not be told; `problem` is what the system said.
+    #[error("it cannot be told who may write {} ({problem}), so the engine was not put there", .path.display())]
+    AccessUnknown { path: PathBuf, problem: String },
+    /// What the system said of a step that failed.
+    #[error("{0}")]
+    System(String),
+}
+
+impl From<io::Error> for NotPlaced {
+    fn from(error: io::Error) -> NotPlaced {
+        NotPlaced::System(error.to_string())
     }
 }
 
@@ -275,6 +321,35 @@ pub enum EngineError {
     Bundle(String),
     #[error("Installing the engine failed: {0}.")]
     Install(String),
+    /// Windows: nothing says where the folder of the engine's installer is.
+    #[error(
+        "Installing the engine failed: `LOCALAPPDATA` does not name a folder, so there is no place for the engine."
+    )]
+    NoOwnFolder,
+    /// Windows: the `tar.exe` of Windows itself is not on `PATH`.
+    #[error(
+        "Installing the engine failed: Windows' own `tar.exe` (the one in %SystemRoot%\\System32) was not found on PATH."
+    )]
+    NoWindowsTar,
+    /// Windows: the release list states another build than the one tenawa was built with.
+    #[error(
+        "The engine's release list ({url}) cannot be used: the SHA-256 it states for the Windows build ({stated}) is not the one this tenawa was built with ({built_in})."
+    )]
+    OtherBuild { url: String, stated: String, built_in: String },
+    /// Windows: what was unpacked is not a whole engine.
+    #[error(
+        "The engine build could not be unpacked: the download holds no complete engine: herdr-core.exe and conpty\\conpty.dll are not both in it. Nothing was installed."
+    )]
+    Incomplete,
+    /// Windows: the engine could not be put into its installer's folder.
+    #[error("Installing the engine failed: the engine could not be put into {}: {why}.", .folder.display())]
+    NotPlaced { folder: PathBuf, why: NotPlaced },
+    /// The engine **was** put in place, and asking it for its version did not end well. Nothing is taken back.
+    #[error(
+        "The engine is at {}: its download passed the SHA-256 check and it was put there, but asking it for its version did not end well. {problem} It stays there. Run `tenawa setup` again: it looks at that engine and downloads nothing.",
+        .program.display()
+    )]
+    Placed { program: PathBuf, problem: Box<EngineError>, placed: Vec<PlacedEntry> },
     #[error("Installing the engine finished, but there is no engine at {}.", .0.display())]
     NothingInstalled(PathBuf),
 }
@@ -301,6 +376,15 @@ impl EngineError {
     }
 }
 
+/// Windows: why an engine that is not there could not be put there, as far as it can be told before anything
+/// is downloaded. `None` on the other systems.
+pub fn engine_cannot_be_placed(place: &Place<'_>) -> Option<EngineError> {
+    match place.platform.os {
+        Os::Windows => windows::cannot_place(place),
+        Os::MacOs | Os::Linux => None,
+    }
+}
+
 /// The folder the engine's installer installs into.
 pub fn install_dir(place: &Place<'_>) -> PathBuf {
     tenawa_core::engine::install_dir(&place.home)
@@ -311,6 +395,11 @@ pub fn install_dir(place: &Place<'_>) -> PathBuf {
 /// the engine's installer installs into, in that order. What is found is
 /// not known to work: only [`ensure_engine`] asks it for its version.
 pub fn engine_there(place: &Place<'_>) -> Option<PathBuf> {
+    // Windows: the program on the PATH, else the one in the folder of the
+    // engine's installer: the search of the service (decision 0121).
+    if place.platform.os == Os::Windows {
+        return windows::there(place);
+    }
     // An engine that is installed but not on this PATH is an engine all
     // the same: installing would put another one over it, which is not
     // tenawa's to do.
@@ -320,19 +409,91 @@ pub fn engine_there(place: &Place<'_>) -> Option<PathBuf> {
     })
 }
 
+/// What is at `path` now, as the setup record would write it. `None` when nothing is there, or it cannot
+/// be read.
+fn what_is_at(path: &Path) -> Option<PlacedAs> {
+    let kind = fs::symlink_metadata(path).ok()?.file_type();
+    // Only a regular file is opened, also behind a link: opening a pipe waits for a writer, and a device
+    // may never end. (`metadata` follows a link and opens nothing.)
+    let held = || {
+        if !fs::metadata(path).ok()?.is_file() {
+            return None;
+        }
+        fs::read(path).ok().map(|bytes| sha256_hex(&bytes))
+    };
+    if kind.is_symlink() {
+        let to = fs::read_link(path).ok()?.to_str()?.to_string();
+        // (Only a file behind the link is read: a folder or nothing gives no value.)
+        Some(PlacedAs::Link { to, sha256: held()? })
+    } else if kind.is_dir() {
+        Some(PlacedAs::Folder)
+    } else if kind.is_file() {
+        Some(PlacedAs::File { sha256: held()? })
+    } else {
+        None
+    }
+}
+
+/// The entries of `paths` as they are now.
+fn placed_now(paths: &[PathBuf]) -> Vec<PlacedEntry> {
+    paths
+        .iter()
+        .filter_map(|path| what_is_at(path).map(|was| PlacedEntry { path: path.clone(), was }))
+        .collect()
+}
+
+fn holds(entry: &PlacedEntry) -> bool {
+    what_is_at(&entry.path).as_ref() == Some(&entry.was)
+}
+
+/// Of what setup created, what is still exactly as it was created. Nothing at all unless the engine's
+/// program is among it: an engine that was replaced, updated or taken away is not setup's to speak of.
+pub fn still_placed(recorded: &[PlacedEntry], os: Os) -> Vec<PlacedEntry> {
+    let program = if os == Os::Windows { WINDOWS_PROGRAM } else { PROGRAM_BINARY };
+    let still: Vec<PlacedEntry> = recorded.iter().filter(|entry| holds(entry)).cloned().collect();
+    let has_program = still.iter().any(|entry| {
+        entry.was != PlacedAs::Folder && entry.path.file_name().is_some_and(|name| name == program)
+    });
+    if has_program { still } else { Vec::new() }
+}
+
+/// Drop the lines of the setup record for what is gone or changed since setup created it. A record that
+/// cannot be read or written is left as it is: the lines only ever help to say something, and each is
+/// looked at again before anything is said.
+pub fn drop_stale_placed(place: &Place<'_>) {
+    let stale: Vec<PathBuf> = made::engine_placed(place)
+        .into_iter()
+        .filter(|entry| !holds(entry))
+        .map(|entry| entry.path)
+        .collect();
+    let _ = made::forget_engine_placed(place, &stale);
+}
+
+/// The name the engine's program is looked for by on the `PATH`.
+fn engine_name(place: &Place<'_>) -> &'static str {
+    if place.platform.os == Os::Windows { WINDOWS_PROGRAM } else { PROGRAM }
+}
+
 /// Make sure there is an engine tenawa works with: use the one that is
 /// there, or install the tested version. See the module documentation.
 pub fn ensure_engine(place: &Place<'_>) -> Result<EngineThere, EngineError> {
     if let Some(program) = engine_there(place) {
+        if place.platform.os == Os::Windows {
+            windows::clear_leftover(place);
+        }
         let version = ask_version(place, &program)?;
         return Ok(EngineThere {
             program,
             version,
             installed: false,
-            on_path: place.find(PROGRAM).is_some(),
+            on_path: place.find(engine_name(place)).is_some(),
             signature: Signature::NotChecked,
             app_bundle: false,
+            placed: Vec::new(),
         });
+    }
+    if place.platform.os == Os::Windows {
+        return windows::install_and_ask(place, TESTED_WINDOWS_SHA256);
     }
     let folder = install_dir(place);
     let installed = install(place, &folder)?;
@@ -342,7 +503,12 @@ pub fn ensure_engine(place: &Place<'_>) -> Result<EngineThere, EngineError> {
         .find(|path| is_program(path))
         .ok_or_else(|| EngineError::NothingInstalled(folder.join(PROGRAM)))?;
     // What was just installed is no engine somebody had: it is said as such.
-    let version = ask_version(place, &program).map_err(|error| EngineError::Install(error.to_string()))?;
+    let placed = placed_now(&installed.created);
+    let version = ask_version(place, &program).map_err(|error| EngineError::Placed {
+        program: program.clone(),
+        problem: Box::new(error),
+        placed: placed.clone(),
+    })?;
     let on_path = place.find(PROGRAM).is_some();
     Ok(EngineThere {
         program,
@@ -351,6 +517,7 @@ pub fn ensure_engine(place: &Place<'_>) -> Result<EngineThere, EngineError> {
         on_path,
         signature: installed.signature,
         app_bundle: installed.layout == Layout::AppBundle,
+        placed,
     })
 }
 
@@ -428,6 +595,8 @@ fn find_build<'a>(list: &'a serde_json::Value, target: &str) -> Option<(&'a str,
 struct Installed {
     signature: Signature,
     layout: Layout,
+    /// The files, links and folders that were not there before this run and are now.
+    created: Vec<PathBuf>,
 }
 
 /// How a build is put in place on a fresh install, as the engine's
@@ -573,7 +742,12 @@ fn put_in_place(
         return Err(EngineError::DoesNotRun(asked.said()));
     }
 
-    // Only now is anything put in place.
+    // Only now is anything put in place. What is not there yet is what this run may create; of those,
+    // what is there afterwards is listed (`placed_now` passes over what is not).
+    let not_there = |path: &PathBuf| fs::symlink_metadata(path).is_err();
+    let mut missing = made::missing_folders(folder);
+    missing.extend(INSTALLED_PROGRAMS.map(|name| folder.join(name)));
+    missing.retain(not_there);
     fs::create_dir_all(folder)
         .map_err(|error| EngineError::Install(format!("{} could not be made: {error}", folder.display())))?;
     match layout {
@@ -599,7 +773,7 @@ fn put_in_place(
         Layout::Plain => place_program(&program, folder)?,
     }
     link_hc(place, folder)?;
-    Ok(Installed { signature, layout })
+    Ok(Installed { signature, layout, created: missing })
 }
 
 /// Copy `program` into `folder` the way the engine's installer does: as
@@ -670,20 +844,31 @@ fn link_hc(place: &Place<'_>, folder: &Path) -> Result<(), EngineError> {
         .map_err(|error| EngineError::Install(format!("{} could not be made: {error}", link.display())))
 }
 
-/// The Herdr app, when it is on this computer: below the place's
-/// `apps_root` or in the home.
+/// What is known about the Herdr app on this computer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HerdrApp {
+    /// It is there.
+    Found(PathBuf),
+    /// Its places were looked at, and it is in none of them.
+    NotFound,
+    /// Windows: where the app would be is not known, so nothing was looked
+    /// at. Nothing may be said about whether it is there.
+    NotLookedFor,
+}
+
+/// Look for the Herdr app: below the place's `apps_root` or in the home.
 ///
 /// - macOS: `Herdr.app` in `/Applications` or `~/Applications`.
 /// - Linux: a desktop entry `herdr.desktop` in `/usr/share/applications`,
 ///   `/usr/local/share/applications` or `~/.local/share/applications`.
-pub fn herdr_app(place: &Place<'_>) -> Option<PathBuf> {
-    match place.platform.os {
+/// - Windows: not looked for.
+pub fn look_for_herdr_app(place: &Place<'_>) -> HerdrApp {
+    let found = match place.platform.os {
         Os::MacOs => [place.apps_root.join("Applications"), place.home.join("Applications")]
             .into_iter()
             .map(|folder| folder.join("Herdr.app"))
             .find(|app| app.is_dir()),
-        // The Herdr app on Windows is not looked for yet.
-        Os::Windows => None,
+        Os::Windows => return HerdrApp::NotLookedFor,
         Os::Linux => [
             place.apps_root.join("usr").join("share").join("applications"),
             place.apps_root.join("usr").join("local").join("share").join("applications"),
@@ -692,6 +877,16 @@ pub fn herdr_app(place: &Place<'_>) -> Option<PathBuf> {
         .into_iter()
         .map(|folder| folder.join("herdr.desktop"))
         .find(|entry| entry.is_file()),
+    };
+    found.map_or(HerdrApp::NotFound, HerdrApp::Found)
+}
+
+/// The Herdr app, when it was found ([`look_for_herdr_app`], which also tells
+/// "not there" from "not looked for").
+pub fn herdr_app(place: &Place<'_>) -> Option<PathBuf> {
+    match look_for_herdr_app(place) {
+        HerdrApp::Found(app) => Some(app),
+        HerdrApp::NotFound | HerdrApp::NotLookedFor => None,
     }
 }
 

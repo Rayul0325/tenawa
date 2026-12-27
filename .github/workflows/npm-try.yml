@@ -6,7 +6,7 @@ name: npm-try
 # bun, which is only written down (a bun that cannot be put in place or cannot
 # install the package is a line in the step summary, not a red job).
 #
-# It runs only when someone presses the button, on the four computers GitHub
+# It runs only when someone presses the button, on the five computers GitHub
 # hands out for one run and throws away: no computer of anybody's is touched.
 # It reads the registry and nothing else: it installs a package into a folder
 # under the temporary folder of the run, and calls the installed program by its
@@ -24,7 +24,7 @@ name: npm-try
 # but `contents: read`, a word of publishing or of secrets, a command of the
 # package manager other than `install` and `--version`, a way to run a fetched
 # command (`npx`, `bunx`, `bun x`, `exec`, `eval`, `node -e`, `${IFS}`), a
-# computer that is not one of the four named below, a job without a time limit
+# computer that is not one of the five named below, a job without a time limit
 # of 10 minutes at most, a step that uses an action, or a use of the input
 # anywhere but its one environment variable. They pin the one place where a
 # failure may be ignored: `continue-on-error` is there once, on the bun step,
@@ -55,8 +55,12 @@ jobs:
           - ubuntu-24.04-arm
           - macos-latest
           - macos-15-intel
+          - windows-latest
     runs-on: ${{ matrix.os }}
     timeout-minutes: 10
+    defaults:
+      run:
+        shell: bash
     steps:
       - name: Refuse a version that is not made of digits, letters, dots and hyphens
         env:
@@ -87,9 +91,17 @@ jobs:
             echo "- npm: FAILED, the install of tenawa@$VERSION from the registry did not end with exit code 0 ($RUNNER_OS $RUNNER_ARCH)" >> "$GITHUB_STEP_SUMMARY"
             exit 1
           fi
+          # On Windows npm puts the command right in the prefix, and the packages
+          # not under lib/.
+          if [ "$RUNNER_OS" = Windows ]; then
+            modules="$prefix/node_modules"
+            program="$prefix/tenawa.cmd"
+          else
+            modules="$prefix/lib/node_modules"
+            program="$prefix/bin/tenawa"
+          fi
           echo "packages that were placed next to the launcher:"
-          ls -1 "$prefix/lib/node_modules/tenawa/node_modules" || true
-          program="$prefix/bin/tenawa"
+          ls -1 "$modules/tenawa/node_modules" || true
           if ! got="$("$program" --version)"; then
             echo "FAILED: $program --version did not end with exit code 0" >&2
             echo "- npm: FAILED, the installed program did not end with exit code 0 ($RUNNER_OS $RUNNER_ARCH)" >> "$GITHUB_STEP_SUMMARY"
@@ -120,7 +132,11 @@ jobs:
             note "bun: not seen, bun could not be put in place"
             exit 0
           fi
-          bun="$bunfolder/bin/bun"
+          if [ "$RUNNER_OS" = Windows ]; then
+            bun="$bunfolder/bun.cmd"
+          else
+            bun="$bunfolder/bin/bun"
+          fi
           if ! "$bun" --version; then
             note "bun: not seen, the bun that was put in place does not answer"
             exit 0

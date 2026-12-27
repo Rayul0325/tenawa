@@ -28,6 +28,24 @@ use tenawa_testkit::EngineSpace;
 /// How long a test waits for something that should happen promptly.
 pub const PATIENCE: Duration = Duration::from_secs(20);
 
+/// How long a connect is tried again while this computer has no local port to give.
+const PORTS_COME_BACK: Duration = Duration::from_secs(2);
+
+/// `connect`, tried again while it answers that no local address can be given (`AddrNotAvailable`: seen when
+/// several full checks ran side by side, 2026-12-26). Nothing was sent then, so the service saw nothing of the
+/// try. Every other error, and this one after [`PORTS_COME_BACK`], is the answer.
+pub fn with_a_port<T>(mut connect: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
+    let until = Instant::now() + PORTS_COME_BACK;
+    loop {
+        match connect() {
+            Err(error) if error.kind() == std::io::ErrorKind::AddrNotAvailable && Instant::now() < until => {
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            answer => return answer,
+        }
+    }
+}
+
 /// The outside address the tests configure. Nothing ever connects to it.
 pub const OUTSIDE: &str = "https://tenawa.test";
 
@@ -149,7 +167,7 @@ impl Http {
 
     /// Send raw bytes and read everything that comes back.
     pub fn raw(&self, bytes: &[u8]) -> Vec<u8> {
-        let mut stream = TcpStream::connect_timeout(&self.address, PATIENCE).unwrap();
+        let mut stream = with_a_port(|| TcpStream::connect_timeout(&self.address, PATIENCE)).unwrap();
         stream.set_read_timeout(Some(PATIENCE)).unwrap();
         stream.set_write_timeout(Some(PATIENCE)).unwrap();
         // The service may answer and hang up before everything is sent.

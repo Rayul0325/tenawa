@@ -674,3 +674,26 @@ fn only_so_many_connections_are_served_at_once() {
     waiting.read_to_end(&mut answer).unwrap();
     assert_eq!(parse(&answer).unwrap().status, 200, "{}", String::from_utf8_lossy(&answer));
 }
+
+#[test]
+fn a_connect_is_tried_again_only_while_there_is_no_local_port_and_only_so_long() {
+    use std::io::{Error, ErrorKind};
+    let tried = |fails: u32, kind: ErrorKind| {
+        let mut calls = 0;
+        let answer = remote_support::with_a_port(|| {
+            calls += 1;
+            assert!(calls < 100, "it is tried without end");
+            if calls > fails { Ok(()) } else { Err(Error::from(kind)) }
+        });
+        (answer.map_err(|error| error.kind()), calls)
+    };
+    assert_eq!(tried(2, ErrorKind::AddrNotAvailable), (Ok(()), 3));
+    assert_eq!(tried(1, ErrorKind::ConnectionRefused), (Err(ErrorKind::ConnectionRefused), 1));
+    let began = std::time::Instant::now();
+    assert_eq!(tried(99, ErrorKind::AddrNotAvailable).0, Err(ErrorKind::AddrNotAvailable));
+    let took = began.elapsed();
+    assert!(
+        took >= std::time::Duration::from_secs(2) && took < std::time::Duration::from_secs(8),
+        "{took:?}"
+    );
+}

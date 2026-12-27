@@ -2763,7 +2763,7 @@ impl SetupBench {
         self.stand_in(
             "tailscale",
             &format!(
-                "case \"$*\" in\n  'funnel status --json') /bin/cat '{}' ;;\n  'funnel --bg 8362') : > '{}' ;;\n  'funnel --https=443 off') /bin/rm -f '{}' ;;\n  *) echo \"unexpected: $*\" >&2; exit 64 ;;\nesac\n",
+                "case \"$*\" in\n  'status --json') echo '{{\"BackendState\":\"Running\"}}' ;;\n  'funnel status --json') /bin/cat '{}' ;;\n  'funnel --bg 8362') : > '{}' ;;\n  'funnel --https=443 --set-path=/ off') /bin/rm -f '{}' ;;\n  *) echo \"unexpected: $*\" >&2; exit 64 ;;\nesac\n",
                 self.serving().display(),
                 on.display(),
                 on.display()

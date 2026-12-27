@@ -227,10 +227,10 @@ pub(crate) fn still_there_sentence(lang: Lang, place: &Place<'_>, problem: &Shel
     match (problem, lang) {
         // No file is named: which files hold the line is what the record says.
         (ShellFileError::RecordUnreadable(_), Lang::En) => format!(
-            "{why}. Make that file readable and run `{PROGRAM} capture off` again, or remove the line that holds `{marker}` from your start-up files yourself."
+            "{why}. Put that file right and run `{PROGRAM} capture off` again, or remove the line that holds `{marker}` from your start-up files yourself."
         ),
         (ShellFileError::RecordUnreadable(_), Lang::Ko) => format!(
-            "{why}. 그 파일을 읽을 수 있게 한 뒤 `{PROGRAM} capture off` 를 다시 실행하거나, 시작 파일에서 `{marker}` 가 들어 있는 줄을 직접 지우세요."
+            "{why}. 그 파일을 바로잡은 뒤 `{PROGRAM} capture off` 를 다시 실행하거나, 시작 파일에서 `{marker}` 가 들어 있는 줄을 직접 지우세요."
         ),
         (ShellFileError::NotRewritten { .. }, Lang::En) => format!(
             "{why}: it still holds the capture line. Remove the line that holds `{marker}` from {file} yourself."

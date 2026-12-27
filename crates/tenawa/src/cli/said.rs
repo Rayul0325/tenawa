@@ -34,6 +34,7 @@ fn unreadable_why(why: &UnreadableWhy) -> String {
     match why {
         UnreadableWhy::NotText => "글이 아닌 바이트가 들어 있습니다".to_string(),
         UnreadableWhy::System(said) => said.clone(),
+        UnreadableWhy::Line(number) => format!("{number}번째 줄을 알아들을 수 없습니다"),
     }
 }
 
@@ -89,6 +90,16 @@ pub(crate) fn no_address(lang: Lang, reason: &NoAddress) -> String {
             "원격 입구에 고정 포트가 없어 (설정의 `[remote] port = 0`) 넘겨 줄 곳이 없습니다".to_string()
         }
         (Lang::Ko, NoAddress::TailscaleNotReady(said)) => format!("Tailscale 에 물어볼 수 없었습니다: {said}"),
+        (Lang::Ko, NoAddress::TailscaleNotRunning(state)) => {
+            format!("Tailscale 이 실행 중이 아닙니다 (상태 `{state}`). 켜고 로그인한 뒤 다시 실행하세요")
+        }
+        (Lang::Ko, NoAddress::MayBeOn { command, status, by_hand }) => {
+            let command = command.as_ref().map(|said| format!(" (명령: {})", ended(said))).unwrap_or_default();
+            format!(
+                "Tailscale 이 Funnel 을 켰는지 알 수 없습니다{command}: 그 뒤에 물어볼 수 없었습니다 ({}). 그 funnel 은 준비 기록에 적어 두었으므로 나중에 `tenawa setup` 이나 `tenawa uninstall` 이 정리합니다. 확인: `tailscale funnel status`. 직접 끄려면: `{by_hand}`",
+                ended(status)
+            )
+        }
         (Lang::Ko, NoAddress::TailscaleBusy) => {
             "Tailscale 이 이 컴퓨터의 443 포트로 이미 다른 것을 내보내고 있습니다. tenawa 는 그것을 바꾸지 않습니다"
                 .to_string()
@@ -113,7 +124,7 @@ pub(crate) fn no_address(lang: Lang, reason: &NoAddress) -> String {
         }
         (Lang::Ko, NoAddress::OldFunnel { problem, by_hand }) => format!(
             "준비 명령은 새 funnel 을 켜기 전에 이전에 켠 자기 funnel 을 끄려고 `{by_hand}` 를 실행했지만 실패했습니다 ({}). 그래서 아무것도 켜지 않았고, 준비 기록에는 그 funnel 이 그대로 적혀 있습니다. 그 명령을 직접 실행한 뒤 준비 명령을 다시 실행하세요",
-            ended(problem)
+            ended(&why_not_off(lang, problem))
         ),
     };
     ended(&said).to_string()
@@ -217,8 +228,16 @@ fn off_again(lang: Lang, funnel: &OffAgain) -> String {
         (Lang::Ko, OffAgain::Off) => "준비 명령이 방금 켠 funnel 은 다시 껐습니다.".to_string(),
         (Lang::Ko, OffAgain::StillOn { problem, by_hand }) => format!(
             "준비 명령이 방금 켠 funnel 을 다시 끄지 못했습니다 ({}). 아직 켜져 있을 수 있고 준비 기록에 남아 있으므로, 나중에 `tenawa setup` 이나 `tenawa uninstall` 이 끕니다. 직접 끄려면: `{by_hand}`.",
-            ended(problem)
+            ended(&why_not_off(lang, problem))
         ),
+    }
+}
+
+/// Why a funnel is not off: the tool's own words where its command said why.
+fn why_not_off(lang: Lang, why: &OffFailure) -> String {
+    match why {
+        OffFailure::NotTurnedOff(said) => said.clone(),
+        other => off_failure(lang, other),
     }
 }
 
@@ -232,6 +251,13 @@ pub(crate) fn off_failure(lang: Lang, why: &OffFailure) -> String {
         (Lang::Ko, OffFailure::NotTurnedOff(said)) => {
             format!("Tailscale 이 Funnel 을 끄지 않았습니다: {said}")
         }
+        (Lang::Ko, OffFailure::StillThere) => {
+            "`tailscale` 은 정상으로 끝났지만 funnel 이 그대로 있습니다".to_string()
+        }
+        (Lang::Ko, OffFailure::NotConfirmed(why)) => format!("funnel 이 꺼졌는지 알 수 없습니다: {why}"),
+        (Lang::Ko, OffFailure::TailscaleNotRunning(state)) => format!(
+            "Tailscale 이 실행 중이 아닙니다 (상태 `{state}`). 그때는 funnel 이 설정되어 있어도 보이지 않습니다"
+        ),
         (Lang::Ko, OffFailure::EntryNotUnloaded { entry, problem }) => {
             format!(
                 "자동 시작 등록 `{entry}` 을 내리지 못해 ({}) 그대로 두었습니다",
@@ -254,7 +280,7 @@ pub(crate) fn off_failure(lang: Lang, why: &OffFailure) -> String {
 /// unloaded and whose file is left, [`OffFailure::EntryFileLeft`], is off:
 /// the sentences say that in words of their own.)
 pub(crate) fn still_on(lang: Lang, why: &OffFailure) -> &'static str {
-    match (matches!(why, OffFailure::NotTurnedOff(_)), lang) {
+    match (matches!(why, OffFailure::NotTurnedOff(_) | OffFailure::StillThere), lang) {
         (true, Lang::En) => "is still on",
         (false, Lang::En) => "may still be on",
         (true, Lang::Ko) => "아직 켜져 있",
@@ -515,6 +541,12 @@ mod tests {
             NoAddress::NotInstalled("tailscale"),
             NoAddress::PortNotFixed,
             NoAddress::TailscaleNotReady("stopped".into()),
+            NoAddress::TailscaleNotRunning("Stopped".into()),
+            NoAddress::MayBeOn {
+                command: Some("no".into()),
+                status: "no".into(),
+                by_hand: "tailscale".into(),
+            },
             NoAddress::TailscaleBusy,
             NoAddress::TailscaleRefused("no".into()),
             NoAddress::CloudflareNeedsHostname,
@@ -528,7 +560,7 @@ mod tests {
             NoAddress::AfterTurnedOn {
                 reason: Box::new(NoAddress::TailscaleBusy),
                 funnel: OffAgain::StillOn {
-                    problem: "Tailscale is stopped.".into(),
+                    problem: OffFailure::NotTurnedOff("Tailscale is stopped.".into()),
                     by_hand: "tailscale funnel off".into(),
                 },
             },
@@ -540,14 +572,14 @@ mod tests {
         }
         // The Korean of a funnel turned off again says both things in Korean. What the tool
         // said stands in it without the period it ended with, in either language.
-        let said = no_address(Lang::Ko, &tunnels[13]);
+        let said = no_address(Lang::Ko, &tunnels[15]);
         assert!(
             said.contains("다른 것을 내보내고")
                 && said.contains("다시 끄지 못했습니다 (Tailscale is stopped). 아직"),
             "{said}"
         );
         assert!(said.contains("`tailscale funnel off`"), "{said}");
-        let said = no_address(Lang::En, &tunnels[13]);
+        let said = no_address(Lang::En, &tunnels[15]);
         assert!(
             said.contains("could not be turned off again (Tailscale is stopped): it may still"),
             "{said}"
@@ -565,6 +597,9 @@ mod tests {
                 entry: "tenawa.tunnel".into(),
                 problem: LoaderProblem::NotFound("launchctl"),
             },
+            OffFailure::StillThere,
+            OffFailure::NotConfirmed("stopped".into()),
+            OffFailure::TailscaleNotRunning("Stopped".into()),
         ];
         for why in &failures {
             assert_eq!(off_failure(Lang::En, why), why.to_string());
@@ -577,7 +612,11 @@ mod tests {
         // tunnel's entry could not be taken away, it may be.
         assert_eq!(still_on(Lang::En, &failures[2]), "is still on");
         assert_eq!(still_on(Lang::Ko, &failures[2]), "아직 켜져 있");
-        for why in [&failures[0], &failures[1], &failures[3], &failures[4]] {
+        // (The command ended well and the funnel is still served: seen to be on.)
+        assert_eq!(still_on(Lang::En, &OffFailure::StillThere), "is still on");
+        let unconfirmed = OffFailure::NotConfirmed("stopped".into());
+        let not_running = OffFailure::TailscaleNotRunning("Stopped".into());
+        for why in [&failures[0], &failures[1], &failures[3], &failures[4], &unconfirmed, &not_running] {
             assert_eq!(still_on(Lang::En, why), "may still be on", "{why:?}");
             assert_eq!(still_on(Lang::Ko, why), "아직 켜져 있을 수 있", "{why:?}");
         }
@@ -813,7 +852,10 @@ mod tests {
         // Clauses without a period at their end.
         let clauses = [
             NoAddress::RecordUnreadable(record()),
-            NoAddress::OldFunnel { problem: "stopped.".into(), by_hand: FUNNEL_OFF.into() },
+            NoAddress::OldFunnel {
+                problem: OffFailure::NotTurnedOff("stopped.".into()),
+                by_hand: FUNNEL_OFF.into(),
+            },
         ];
         for reason in &clauses {
             assert_eq!(no_address(Lang::En, reason), ended(&reason.to_string()), "{reason:?}");

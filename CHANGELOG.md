@@ -6,6 +6,17 @@ What changed in tenawa, newest version first. A version gets its own section whe
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-27
+
+A release that fixes two faults of 0.2.0 on macOS and Linux: an outside address could stay public while tenawa said it was off, and a setup record that a person had edited could be read as if setup had done less than it did.
+
+### Fixed
+
+- **If you had a path of your own on the same HTTPS port as tenawa's funnel, and with 0.2.0 ran `tenawa uninstall` or `setup --address none` or changed the port: look at `tailscale funnel status`.** With Tailscale 1.52 to 1.88 (read in its source) the off command of 0.2.0 then took nothing and ended well: tenawa said the funnel was off and forgot it while the address stayed public. If `/` there goes to the port tenawa uses or used before (8362 unless you changed it), switch it off with `tailscale funnel --https=443 --set-path=/ off`. With 1.90 and later the same command took every path of the port, yours too: add yours again. The command now names the path, `/` included, and so do those tenawa prints.
+- **What tenawa records and says about its funnel is what Tailscale serves, not what a command answered.** When the command that turned the funnel on failed or ran out of time after having turned it on, 0.2.0 said it was not turned on and recorded nothing. tenawa now reads Tailscale's configuration again after turning on and after turning off: what is on is recorded and said to be on; off is said only when it is gone; when it cannot be told, that is said, the record is kept and a later `setup` or `uninstall` settles it. When Tailscale is signed out or stopped, which looks the same as "nothing is served", no record is forgotten.
+- **A line of the setup record that cannot be understood is no longer passed over.** A line that begins with a word tenawa knows but has lost its tab, or has a value that cannot be understood, was skipped in silence, so what it stood for read as not turned on by setup. Now the record counts as unreadable: `setup`, `uninstall` and `uninstall --purge` change and forget nothing, and say which file and which line to put right.
+- **A setup record that an editor saved with a byte order mark is read in full.** Before, the entry in its first line was not read, so something setup had turned on could be taken for not recorded: with the funnel's line there, `uninstall` left the funnel on and said setup had not turned it on, and `uninstall --purge` then deleted the record.
+
 ## [0.2.0] - 2026-12-22
 
 A release of what the first uses of 0.1.0 and the first looks at real agents and chat apps showed: first questions of agents that say nothing are now found from the screen, the first steps after installing from npm say more, and the call history can say why a start failed. It is on npm for macOS and Linux as before; there is still no package for Windows, no install script, no Homebrew formula and no crate on crates.io, and the macOS programs are not signed.

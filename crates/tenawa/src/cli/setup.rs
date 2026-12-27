@@ -691,6 +691,8 @@ fn busy_pointer(lang: Lang, reason: &NoAddress) -> String {
         NoAddress::NotInstalled(_)
         | NoAddress::PortNotFixed
         | NoAddress::TailscaleNotReady(_)
+        | NoAddress::TailscaleNotRunning(_)
+        | NoAddress::MayBeOn { .. }
         | NoAddress::TailscaleRefused(_)
         | NoAddress::CloudflareNeedsHostname
         | NoAddress::NotAHostName(_)
@@ -2302,17 +2304,7 @@ fn address_step(
                     pointer.push_str(&said::shared_lines(lang, &shared));
                 }
             }
-            let reason = said::no_address(lang, &reason);
-            let mut problem = match lang {
-                Lang::En => format!(
-                    "{} did not make the outside address: {reason}.{pointer} Fix that and run setup again, or give `--address none` to go on without one.",
-                    maker_word(tool)
-                ),
-                Lang::Ko => format!(
-                    "{} 가 바깥 주소를 만들지 못했습니다: {reason}.{pointer} 고친 뒤 setup 을 다시 실행하거나, 바깥 주소 없이 하려면 `--address none` 을 주세요.",
-                    maker_word(tool)
-                ),
-            };
+            let mut problem = not_made_sentence(lang, tool, &reason, &pointer);
             // What happened to the tunnel of before is said all the same.
             for remark in &old.remarks {
                 problem.push_str(&format!(" {remark}"));
@@ -2331,6 +2323,28 @@ fn address_step(
     // There is an address now: "none" is no longer the answer that was given.
     forget_no_address(place);
     made_said(lang, port, &made, old.remarks)
+}
+
+/// The failed step: no address, and why (`pointer`: what else there is to say). That none was
+/// made is claimed only where it is known: not when whether the funnel is on could not be seen.
+fn not_made_sentence(lang: Lang, tool: AddressSource, reason: &NoAddress, pointer: &str) -> String {
+    let maker = maker_word(tool);
+    let unknown = matches!(reason, NoAddress::MayBeOn { .. });
+    let reason = said::no_address(lang, reason);
+    match (lang, unknown) {
+        (Lang::En, false) => format!(
+            "{maker} did not make the outside address: {reason}.{pointer} Fix that and run setup again, or give `--address none` to go on without one."
+        ),
+        (Lang::Ko, false) => format!(
+            "{maker} 가 바깥 주소를 만들지 못했습니다: {reason}.{pointer} 고친 뒤 setup 을 다시 실행하거나, 바깥 주소 없이 하려면 `--address none` 을 주세요."
+        ),
+        (Lang::En, true) => format!(
+            "{maker} may or may not have made the outside address: {reason}. Run setup again once Tailscale answers."
+        ),
+        (Lang::Ko, true) => format!(
+            "{maker} 가 바깥 주소를 만들었는지 알 수 없습니다: {reason}. Tailscale 이 답하게 된 뒤 setup 을 다시 실행하세요."
+        ),
+    }
 }
 
 /// What is said when the tunnel is on but its address could not be written
@@ -2825,6 +2839,8 @@ mod tests {
             NoAddress::NotInstalled("tailscale"),
             NoAddress::PortNotFixed,
             NoAddress::TailscaleNotReady("stopped".to_string()),
+            NoAddress::TailscaleNotRunning("Stopped".to_string()),
+            NoAddress::MayBeOn { command: None, status: "no".to_string(), by_hand: "tailscale".to_string() },
             NoAddress::TailscaleRefused("no".to_string()),
             NoAddress::CloudflareNeedsHostname,
             NoAddress::NotAHostName("x".to_string()),
@@ -2836,7 +2852,7 @@ mod tests {
             NoAddress::AfterTurnedOn { reason: Box::new(NoAddress::TailscaleBusy), funnel: OffAgain::Off },
             NoAddress::RecordUnreadable(tenawa_setup::Unreadable::because("Permission denied")),
             NoAddress::OldFunnel {
-                problem: "no".to_string(),
+                problem: tenawa_setup::OffFailure::NotTurnedOff("no".to_string()),
                 by_hand: "tailscale funnel --https=443 off".to_string(),
             },
         ];
@@ -2846,6 +2862,8 @@ mod tests {
                 NoAddress::NotInstalled(_)
                 | NoAddress::PortNotFixed
                 | NoAddress::TailscaleNotReady(_)
+                | NoAddress::TailscaleNotRunning(_)
+                | NoAddress::MayBeOn { .. }
                 | NoAddress::TailscaleRefused(_)
                 | NoAddress::CloudflareNeedsHostname
                 | NoAddress::NotAHostName(_)
@@ -4025,6 +4043,24 @@ mod tests {
         // Chosen, of unknown origin, or changed by hand since setup picked it: it stays.
         assert_eq!(decided(None, Some(Own), None, External), (Own, false, None));
         assert_eq!(decided(None, Some(Own), Some(External), External), (Own, false, None));
+    }
+
+    #[test]
+    fn a_funnel_that_could_not_be_looked_at_is_not_said_to_be_missing() {
+        let reason = NoAddress::MayBeOn {
+            command: None,
+            status: "stopped".to_string(),
+            by_hand: "tailscale x".to_string(),
+        };
+        for (lang, claim, unknown) in [
+            (Lang::En, "did not make", "may or may not have made"),
+            (Lang::Ko, "만들지 못했습니다", "만들었는지 알 수 없습니다"),
+        ] {
+            let said = not_made_sentence(lang, AddressSource::Tailscale, &reason, "");
+            assert!(said.contains(unknown) && !said.contains(claim), "{said}");
+            let seen = not_made_sentence(lang, AddressSource::Tailscale, &NoAddress::PortNotFixed, "");
+            assert!(seen.contains(claim), "{seen}");
+        }
     }
 
     #[test]

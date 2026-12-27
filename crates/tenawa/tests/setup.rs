@@ -90,7 +90,7 @@ impl Bench {
         self.stand_in(
             "tailscale",
             &format!(
-                "case \"$*\" in\n  'funnel status --json') if [ -f '{0}' ]; then /bin/cat '{1}'; else echo '{{}}'; fi ;;\n  'funnel --bg 8362') : > '{0}' ;;\n  'funnel --https=443 off') /bin/rm -f '{0}' ;;\n  *) echo \"unexpected: $*\" >&2; exit 64 ;;\nesac\n",
+                "case \"$*\" in\n  'status --json') echo '{{\"BackendState\":\"Running\"}}' ;;\n  'funnel status --json') if [ -f '{0}' ]; then /bin/cat '{1}'; else echo '{{}}'; fi ;;\n  'funnel --bg 8362') : > '{0}' ;;\n  'funnel --https=443 --set-path=/ off') /bin/rm -f '{0}' ;;\n  *) echo \"unexpected: $*\" >&2; exit 64 ;;\nesac\n",
                 on.display(),
                 status.display()
             ),
@@ -282,7 +282,12 @@ fn options_alone_run_setup_to_its_end_with_nobody_there() {
     assert_eq!(bench.loads(), 1, "{calls:?}");
     assert_eq!(
         calls.iter().filter(|call| call.starts_with("tailscale")).collect::<Vec<_>>(),
-        ["tailscale funnel status --json", "tailscale funnel --bg 8362", "tailscale funnel status --json"]
+        [
+            "tailscale funnel status --json",
+            "tailscale status --json",
+            "tailscale funnel --bg 8362",
+            "tailscale funnel status --json"
+        ]
     );
 
     // At the end: what was done and how to undo each thing.
@@ -833,7 +838,7 @@ fn after_uninstall_nothing_of_tenawa_is_left_in_the_home() {
     // The entry was unloaded and the funnel setup had turned on is off.
     let calls = bench.calls();
     assert_eq!(bench.unloads(), 1, "{calls:?}");
-    assert!(calls.contains(&"tailscale funnel --https=443 off".to_string()), "{calls:?}");
+    assert!(calls.contains(&"tailscale funnel --https=443 --set-path=/ off".to_string()), "{calls:?}");
     assert!(!bench.root().join("funnel-on").exists());
     // tenawa's own files stay, without what is gone.
     let settings = bench.settings();
@@ -977,10 +982,10 @@ fn purge_deletes_nothing_while_something_setup_made_is_still_in_effect() {
         err.contains(&format!("the tunnel setup turned on for {FUNNEL} could not be turned off")),
         "{err}"
     );
-    assert!(err.contains("tailscale funnel --https=443 off"), "{err}");
+    assert!(err.contains("tailscale funnel --https=443 --set-path=/ off"), "{err}");
     // (Tailscale could not be asked whether the funnel is on: that it is, is not claimed.)
     assert!(
-        err.contains("(`tailscale` was not found on PATH). It may still be on, so it stays in the settings and nothing was changed: "),
+        err.contains("(`tailscale` was not found on PATH). It may still be on, so it stays in the settings and nothing was changed. "),
         "{err}"
     );
     assert!(
@@ -1000,7 +1005,11 @@ fn purge_deletes_nothing_while_something_setup_made_is_still_in_effect() {
     bench.forget_calls();
     let (code, out, err) = bench.tenawa(&["uninstall", "--purge"]);
     assert_eq!((code, err.as_str()), (0, ""), "{out}");
-    assert!(bench.calls().contains(&"tailscale funnel --https=443 off".to_string()), "{:?}", bench.calls());
+    assert!(
+        bench.calls().contains(&"tailscale funnel --https=443 --set-path=/ off".to_string()),
+        "{:?}",
+        bench.calls()
+    );
     assert!(!on.exists());
     assert!(!bench.space.config_dir().exists() && !bench.space.data_dir().exists(), "{out}");
 
@@ -1580,7 +1589,7 @@ fn setup_and_uninstall_reach_nothing_outside_the_scratch_folders() {
         "installed-hc --version",
         loader,
         "tailscale funnel --bg 8362",
-        "tailscale funnel --https=443 off",
+        "tailscale funnel --https=443 --set-path=/ off",
     ];
     if cfg!(target_os = "macos") {
         reached.push("codesign --verify ");
@@ -1605,6 +1614,11 @@ fn setup_and_uninstall_reach_nothing_outside_the_scratch_folders() {
     // Every path any of them was given is inside the scratch folder.
     let root = bench.root().display().to_string();
     for call in &calls {
+        // (`/` after `--set-path=` of `tailscale` is a path of a funnel, not of this computer.)
+        let call = &match call.starts_with("tailscale ") {
+            true => call.replace("--set-path=/", "--set-path"),
+            false => call.to_string(),
+        };
         for word in call.split([' ', '=']).filter(|word| word.starts_with('/') || word.starts_with("file://"))
         {
             let path = word.trim_start_matches("file://");
@@ -1826,7 +1840,7 @@ fn a_tunnel_setup_turned_on_that_cannot_be_turned_off_stays_recorded_and_is_trie
         );
         assert!(
             said.contains("`tailscale` was not found on PATH")
-                && said.contains("tailscale funnel --https=443 off")
+                && said.contains("tailscale funnel --https=443 --set-path=/ off")
         );
         // Nobody could be asked whether it is on.
         assert!(said.contains("It may still be on, so it stays") && !said.contains("is still on"), "{said}");
@@ -1959,7 +1973,7 @@ fn tailscale_before_a_failing_step(bench: &Bench) -> PathBuf {
     bench.stand_in(
         "tailscale",
         &format!(
-            "case \"$*\" in\n  'funnel status --json') if [ -f '{0}' ]; then /bin/cat '{1}'; else echo '{{}}'; fi ;;\n  'funnel --bg 8362') : > '{0}'; echo 'language = \"klingon\"' > '{3}' ;;\n  'funnel --https=443 off') if [ -f '{2}' ]; then echo 'Tailscale is stopped.' >&2; exit 1; fi; /bin/rm -f '{0}' ;;\n  *) echo \"unexpected: $*\" >&2; exit 64 ;;\nesac\n",
+            "case \"$*\" in\n  'status --json') echo '{{\"BackendState\":\"Running\"}}' ;;\n  'funnel status --json') if [ -f '{0}' ]; then /bin/cat '{1}'; else echo '{{}}'; fi ;;\n  'funnel --bg 8362') : > '{0}'; echo 'language = \"klingon\"' > '{3}' ;;\n  'funnel --https=443 --set-path=/ off') if [ -f '{2}' ]; then echo 'Tailscale is stopped.' >&2; exit 1; fi; /bin/rm -f '{0}' ;;\n  *) echo \"unexpected: $*\" >&2; exit 64 ;;\nesac\n",
             on.display(),
             status.display(),
             stuck.display(),
@@ -1995,8 +2009,12 @@ fn a_funnel_whose_address_cannot_be_kept_is_turned_off_again_or_stays_in_the_rec
         "{out}"
     );
     assert!(out.contains("Tailscale Funnel, which this run had turned on, was turned off again."), "{out}");
-    assert!(bench.calls().contains(&"tailscale funnel --https=443 off".to_string()), "{:?}", bench.calls());
-    assert!(!on.exists() && !record().contains("funnel"), "{}", record());
+    assert!(
+        bench.calls().contains(&"tailscale funnel --https=443 --set-path=/ off".to_string()),
+        "{:?}",
+        bench.calls()
+    );
+    assert!(!on.exists() && !record().lines().any(|line| line.starts_with("funnel")), "{}", record());
 
     // It cannot be turned off again either: it stays on, and in the setup record.
     fs::remove_file(bench.settings_file()).unwrap();
@@ -2007,7 +2025,7 @@ fn a_funnel_whose_address_cannot_be_kept_is_turned_off_again_or_stays_in_the_rec
         // (Tailscale said that the funnel is on, and did not turn it off: it is on.)
         "Tailscale Funnel, which this run had turned on, could not be turned off again (Tailscale did not turn Funnel off: Tailscale is stopped): it is still on, and stays in the setup record",
         "`tenawa setup --address none` or `tenawa uninstall` turns it off",
-        "`tailscale funnel --https=443 off`",
+        "`tailscale funnel --https=443 --set-path=/ off`",
     ] {
         assert!(out.contains(said), "`{said}` missing from:\n{out}");
     }
@@ -2031,8 +2049,12 @@ fn a_funnel_whose_address_cannot_be_kept_is_turned_off_again_or_stays_in_the_rec
     assert_eq!((code, err.as_str()), (0, ""), "{out}");
     assert!(out.contains("the setup record named what an earlier run had turned on"), "{out}");
     assert!(out.contains("The tunnel setup had turned on is off."), "{out}");
-    assert!(bench.calls().contains(&"tailscale funnel --https=443 off".to_string()), "{:?}", bench.calls());
-    assert!(!on.exists() && !record().contains("funnel"), "{}", record());
+    assert!(
+        bench.calls().contains(&"tailscale funnel --https=443 --set-path=/ off".to_string()),
+        "{:?}",
+        bench.calls()
+    );
+    assert!(!on.exists() && !record().lines().any(|line| line.starts_with("funnel")), "{}", record());
 }
 
 #[test]
@@ -3195,5 +3217,199 @@ fn doctor_says_when_the_registration_setup_made_names_a_program_that_is_not_ther
         fs::remove_file(bench.entry()).unwrap();
         let (_, out, _) = bench.tenawa(&["doctor"]);
         assert_eq!(registration(&out), 0, "{out}");
+    }
+}
+
+/// Tailscale is gone, or signed out: `uninstall` cannot finish and says the way out, and with the
+/// `funnel` lines of the setup record deleted by hand, `uninstall` and `--purge` finish and take
+/// away what setup made.
+#[test]
+fn with_the_funnel_lines_deleted_by_hand_uninstall_and_purge_finish() {
+    for (language, removed, way) in
+        [("en", true, "If you removed Tailscale"), ("ko", false, "다시는 쓰지 않는다면")]
+    {
+        let bench = Bench::new().with_tailscale();
+        let record_file = bench.space.data_dir().join("setup-made");
+        let record = || fs::read_to_string(&record_file).unwrap_or_default();
+        let (code, out, err) = bench.tenawa(&[
+            "setup",
+            "--role",
+            "main",
+            "--capture",
+            "off",
+            "--engine-start",
+            "external",
+            "--address",
+            "tailscale",
+            "--language",
+            language,
+        ]);
+        assert_eq!(code, 0, "{out}{err}");
+        let other: Vec<String> =
+            record().lines().filter(|line| !line.starts_with("funnel")).map(str::to_string).collect();
+        assert!(
+            record().lines().any(|line| line.starts_with("funnel\t")) && !other.is_empty(),
+            "{}",
+            record()
+        );
+
+        if removed {
+            fs::remove_file(bench.root().join("stand-ins/tailscale")).unwrap();
+        } else {
+            bench.stand_in(
+                "tailscale",
+                "case \"$*\" in\n  'status --json') echo '{\"BackendState\":\"NeedsLogin\"}' ;;\n  'funnel status --json') echo '{}' ;;\n  *) exit 64 ;;\nesac\n",
+            );
+        }
+        for words in [&["uninstall"][..], &["uninstall", "--purge"]] {
+            let (code, out, err) = bench.tenawa(words);
+            assert_eq!(code, 1, "{words:?}: {out}{err}");
+            let said = format!("{out}{err}");
+            assert!(said.contains(way) && said.contains(&record_file.display().to_string()), "{said}");
+            assert!(record().lines().any(|line| line.starts_with("funnel\t")), "{}", record());
+        }
+
+        let kept: String = record()
+            .lines()
+            .filter(|line| !line.starts_with("funnel"))
+            .map(|line| format!("{line}\n"))
+            .collect();
+        fs::write(&record_file, kept).unwrap();
+        let (code, out, err) = bench.tenawa(&["uninstall"]);
+        assert_eq!(code, 0, "{out}{err}");
+        assert!(!bench.entry().exists(), "{out}");
+        // With the lines gone, all that is known is that nothing records it.
+        let said = format!("{out}{err}");
+        let (known, claim) = match language {
+            "en" => ("Setup has no record of turning this tunnel on", "before setup"),
+            _ => ("켠 것으로 기록돼 있지 않아", "전부터"),
+        };
+        assert!(said.contains(known) && !said.contains(claim), "{said}");
+        let (code, out, err) = bench.tenawa(&["uninstall", "--purge"]);
+        assert_eq!(code, 0, "{out}{err}");
+        assert!(!bench.space.config_dir().exists() && !bench.space.data_dir().exists(), "{out}");
+    }
+}
+
+/// The record as an editor may save it: a byte order mark and CRLF line ends, here with the
+/// funnel's lines at the top. `uninstall` and `--purge` say and do what they do with the file
+/// as setup wrote it.
+#[test]
+fn a_record_saved_with_a_byte_order_mark_is_uninstalled_and_purged_like_the_untouched_one() {
+    let run = |edited: bool| {
+        let bench = Bench::new().with_tailscale();
+        let (code, out, err) = bench.tenawa(&[
+            "setup",
+            "--role",
+            "main",
+            "--capture",
+            "off",
+            "--engine-start",
+            "external",
+            "--address",
+            "tailscale",
+            "--language",
+            "en",
+        ]);
+        assert_eq!(code, 0, "{out}{err}");
+        let record_file = bench.space.data_dir().join("setup-made");
+        let record = fs::read_to_string(&record_file).unwrap();
+        let (funnel, other): (Vec<&str>, Vec<&str>) =
+            record.lines().partition(|line| line.starts_with("funnel"));
+        assert!(!funnel.is_empty() && !other.is_empty(), "{record}");
+        let (mark, end) = if edited { ("\u{feff}", "\r\n") } else { ("", "\n") };
+        let lines: String = funnel.iter().chain(&other).map(|line| format!("{line}{end}")).collect();
+        fs::write(&record_file, format!("{mark}{lines}")).unwrap();
+
+        let said: Vec<(i32, String)> = [&["uninstall"][..], &["uninstall", "--purge"]]
+            .iter()
+            .map(|words| {
+                let (code, out, err) = bench.tenawa(words);
+                (code, format!("{out}{err}").replace(&bench.root().display().to_string(), "<root>"))
+            })
+            .collect();
+        let left = [
+            bench.root().join("funnel-on").exists(),
+            bench.entry().exists(),
+            bench.space.config_dir().exists(),
+            bench.space.data_dir().exists(),
+        ];
+        (said, left)
+    };
+    let untouched = run(false);
+    assert!(untouched.0.iter().all(|(code, _)| *code == 0), "{untouched:?}");
+    assert_eq!(untouched.1, [false; 4], "{untouched:?}");
+    assert_eq!(run(true), untouched);
+}
+
+/// A person may edit the record. A line of it that cannot be understood is not passed over:
+/// `setup`, `uninstall` and `--purge` say which file and which line, print nothing of the line,
+/// and change and forget nothing.
+#[test]
+fn a_line_of_the_record_that_cannot_be_understood_stops_setup_uninstall_and_purge() {
+    for (language, line_2, way) in
+        [("en", "line 2 of it", "Put line 2 right"), ("ko", "2번째 줄", "2번째 줄을 바로잡")]
+    {
+        let bench = Bench::new().with_tailscale();
+        let setup = [
+            "setup",
+            "--role",
+            "main",
+            "--capture",
+            "off",
+            "--engine-start",
+            "external",
+            "--address",
+            "tailscale",
+            "--language",
+            language,
+        ];
+        let (code, out, err) = bench.tenawa(&setup);
+        assert_eq!(code, 0, "{out}{err}");
+        let record_file = bench.space.data_dir().join("setup-made");
+        // The funnel's line has lost its tabs and comes second; its path stands for an address.
+        let record = fs::read_to_string(&record_file).unwrap();
+        let mut lines: Vec<&str> = record.lines().filter(|line| !line.starts_with("funnel")).collect();
+        lines.insert(1, "funnel 443 /secret-word");
+        let edited = format!("{}\n", lines.join("\n"));
+        fs::write(&record_file, &edited).unwrap();
+
+        for words in [&setup[..], &["uninstall"], &["uninstall", "--purge"]] {
+            let (code, out, err) = bench.tenawa(words);
+            assert_eq!(code, 1, "{words:?}: {out}{err}");
+            let said = format!("{out}{err}");
+            // ... which lines only remember something and may go, and what a right line looks like.
+            let (tab, may_go) = match language {
+                "en" => ("<TAB>", "may simply be deleted"),
+                _ => ("<탭>", "그냥 지워도 됩니다"),
+            };
+            let example = format!("`funnel{tab}443{tab}/`");
+            for part in
+                [line_2, way, "setup-made", may_go, &example, "`engine-start`", "`address`", "`linger`"]
+            {
+                assert!(said.contains(part), "{words:?} lacks {part}: {said}");
+            }
+            // Of those three tenawa claims only that it switches nothing off for them; the `linger` line
+            // stands for something that is on, and what goes with it is said.
+            let (true_of_all, of_linger, claim) = match language {
+                "en" => (
+                    "tenawa switches nothing off on account of a line that begins with",
+                    "without the `linger` line, `uninstall` no longer reminds you that lingering stays on",
+                    "hangs on it",
+                ),
+                _ => (
+                    "줄 때문에 tenawa 가 끄는 것은 없으니",
+                    "lingering 이 켜진 채 남는다고 더는 알려 주지 않습니다",
+                    "달려 있지",
+                ),
+            };
+            assert!(
+                said.contains(true_of_all) && said.contains(of_linger) && !said.contains(claim),
+                "{said}"
+            );
+            assert!(!said.contains("secret-word"), "{said}");
+            assert_eq!(fs::read_to_string(&record_file).unwrap(), edited, "{words:?}");
+            assert!(bench.root().join("funnel-on").exists() && bench.entry().exists(), "{words:?}: {said}");
+        }
     }
 }

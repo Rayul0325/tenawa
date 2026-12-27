@@ -18,7 +18,7 @@ English: [setup.md](setup.md)
 
 ```sh
 npm install -g tenawa
-tenawa --version     # 버전을 출력합니다. 예: tenawa 0.2.0
+tenawa --version     # 버전을 출력합니다. 예: tenawa 0.2.1
 ```
 
 npm 은 실행기 `tenawa` 를 `PATH` 에 놓고, 그 옆에 내 컴퓨터에 맞는 꾸러미 하나(`tenawa-darwin-arm64`, `tenawa-darwin-x64`, `tenawa-linux-arm64`, `tenawa-linux-x64` 중 하나)를 놓습니다. tenawa 의 꾸러미는 설치하는 동안 스크립트를 돌리지 않습니다. bun 으로는 `bun install -g tenawa` 입니다. 실행기는 Node 스크립트라서 bun 을 쓸 때도 컴퓨터에 Node 18 이상이 있어야 합니다. npm 이 전역 폴더에 쓸 수 없다고 하면 그것은 내 컴퓨터의 npm 설정 문제이니, 그것 때문에 `sudo` 를 쓰지 마세요. 윈도우용 꾸러미는 없습니다. 윈도우에서는 `tenawa` 가 그렇게 말하고, 아래처럼 소스에서 만들어야 합니다. 맥용 프로그램은 서명하지 않았습니다([guide/security.ko.md](security.ko.md)).
@@ -35,7 +35,7 @@ npm 은 실행기 `tenawa` 를 `PATH` 에 놓고, 그 옆에 내 컴퓨터에 �
    ```
 
 3. 파일 하나 `target/release/tenawa` 를 `PATH` 에 있는 폴더(예: `~/.local/bin`)에 복사합니다. `PATH` 는 터미널이 명령을 찾아보는 폴더들입니다.
-4. `tenawa --version` 이 버전을 출력하는지 확인합니다(이 소스의 버전은 `tenawa 0.2.0` 입니다). 터미널이 `tenawa` 를 찾지 못하면 3번의 폴더가 `PATH` 에 없는 것입니다.
+4. `tenawa --version` 이 버전을 출력하는지 확인합니다(이 소스의 버전은 `tenawa 0.2.1` 입니다). 터미널이 `tenawa` 를 찾지 못하면 3번의 폴더가 `PATH` 에 없는 것입니다.
 
 직접 만든 tenawa 를 나중에 지우려면 그 파일을 지우면 됩니다. `tenawa setup` 을 실행한 적이 있으면 먼저 `tenawa uninstall` 을 실행합니다([아래](#답을-바꾸거나-tenawa-걷어-내기)). npm 으로 설치했다면 `npm uninstall -g tenawa` 도 `tenawa uninstall` 다음에 합니다.
 
@@ -181,7 +181,7 @@ $ tenawa setup --role main --capture on --start-mode ask --default-agent claude 
 지금 상태는 언제든 `tenawa status` 로 봅니다. 아래는 위와 같은 준비 뒤에 나오는 모양이고, 보고와 같은 방식으로 프로그램의 코드에서 옮겨 적었습니다(프로세스 번호와 시각은 예입니다).
 
 ```text
-tenawa 0.2.0
+tenawa 0.2.1
 엔진:         실행 중, 버전 0.1.21 (engine_start: external)
 서비스:       실행 중 (pid 74904, 시작 2026-11-19 17:26:40 +09:00)
 역할:         main

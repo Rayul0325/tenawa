@@ -57,9 +57,15 @@
 //! by hand), nothing is deleted on its account: an emptied file and an
 //! empty folder stay, and a funnel is left on.
 //!
+//! A person may edit the file by hand (the words for a Tailscale that is out
+//! of reach ask for it), so a byte order mark and CRLF line ends are read, and
+//! a line that begins with a word this version knows but cannot be understood
+//! is not passed over: it would read as "setup did not do that". Empty lines
+//! are passed over, and a line with a word of another version is kept.
+//!
 //! **A record that cannot be read is not an empty record.** Only a file
 //! that is not there is empty. A file that is there and cannot be read (a
-//! permission, a folder in its place, bytes that are not text) is
+//! permission, a folder in its place, bytes that are not text, such a line) is
 //! [`Unreadable`]: [`update`] writes nothing then (it would replace
 //! everything that is remembered), and every place that would delete, turn
 //! off or forget something because "the record does not say so" leaves it
@@ -114,6 +120,11 @@ pub enum UnreadableWhy {
     /// The system would not give it, in its own words.
     #[error("{0}")]
     System(String),
+    /// A line that begins with a word this version knows, and whose value cannot be
+    /// understood or that has lost its tab: its number, from 1. (The line itself is not
+    /// said: it can hold an address.)
+    #[error("line {0} of it cannot be understood")]
+    Line(usize),
 }
 
 impl Unreadable {
@@ -149,11 +160,71 @@ fn read(place: &Place<'_>) -> Result<Vec<(String, String)>, Unreadable> {
         Err(error) => return Err(Unreadable(UnreadableWhy::System(error.to_string()))),
     };
     let text = String::from_utf8(bytes).map_err(|_| Unreadable(UnreadableWhy::NotText))?;
-    Ok(text
-        .lines()
-        .filter_map(|line| line.split_once('\t'))
-        .map(|(word, values)| (word.to_string(), values.to_string()))
-        .collect())
+    // An editor may save the file with a byte order mark (a person who was told to delete lines
+    // of it); it is not part of the first word.
+    let mut entries = Vec::new();
+    for (at, line) in text.strip_prefix('\u{feff}').unwrap_or(&text).lines().enumerate() {
+        // An empty line is passed over.
+        let Some(first) = line.split_whitespace().next() else { continue };
+        match line.split_once('\t') {
+            // A word of another version is kept as it is.
+            Some((word, values)) if word == first => {
+                if understood(word, values) == Some(false) {
+                    return Err(Unreadable(UnreadableWhy::Line(at + 1)));
+                }
+                entries.push((word.to_string(), values.to_string()));
+            }
+            // A known word that is not followed by its tab (lost, or with spaces around it).
+            _ if understood(first, "").is_some() => {
+                return Err(Unreadable(UnreadableWhy::Line(at + 1)));
+            }
+            Some((word, values)) => entries.push((word.to_string(), values.to_string())),
+            None => {}
+        }
+    }
+    Ok(entries)
+}
+
+/// Whether `values` can be understood as what follows `word`: every form any version has
+/// written. `None` for a word this version does not know.
+fn understood(word: &str, values: &str) -> Option<bool> {
+    let fits = match word {
+        MADE | LINE => !values.is_empty(),
+        ENGINE_START => {
+            values == CHOSEN
+                || values == PICKED
+                || values
+                    .split_once('\t')
+                    .is_some_and(|(how, value)| how == PICKED && EngineStart::parse(value).is_some())
+        }
+        FUNNEL => funnel_line(values).is_some(),
+        FUNNEL_TO => funnel_to_line(values).is_some(),
+        TUNNEL => values.starts_with("https://") && !values.contains(char::is_whitespace),
+        ADDRESS => values == NONE,
+        LOADED => values == "service" || values == "tunnel",
+        LINGER => values == TURNED_ON,
+        _ => return None,
+    };
+    // (A carriage return inside a line: line ends that were not read as line ends.)
+    Some(fits && !values.contains('\r'))
+}
+
+/// The HTTPS port and the path of a `funnel` line. A path begins with `/`; a space after it is
+/// an editor's, and would make it another path.
+fn funnel_line(values: &str) -> Option<(u16, &str)> {
+    let (port, path) = values.split_once('\t')?;
+    if !path.starts_with('/') || path != path.trim_end() {
+        return None;
+    }
+    Some((port.parse().ok()?, path))
+}
+
+/// The HTTPS port, the path and the local port of a `funnel-to` line.
+fn funnel_to_line(values: &str) -> Option<(u16, &str, u16)> {
+    // The local port is the last value: a path may hold a tab.
+    let (rest, local) = values.rsplit_once('\t')?;
+    let (port, path) = funnel_line(rest)?;
+    Some((port, path, local.parse().ok()?))
 }
 
 /// Whether the record can be read: it is there and readable, or not there.
@@ -374,22 +445,16 @@ pub(crate) struct RecordedFunnel {
 pub(crate) fn funnel(place: &Place<'_>) -> Result<Option<RecordedFunnel>, Unreadable> {
     let entries = read(place)?;
     let Some((at, https_port, path)) = entries.iter().enumerate().find_map(|(at, (word, values))| {
-        if word != FUNNEL {
-            return None;
-        }
-        let (port, path) = values.split_once('\t')?;
-        Some((at, port.parse::<u16>().ok()?, path.to_string()))
+        let (port, path) = funnel_line(values).filter(|_| word == FUNNEL)?;
+        Some((at, port, path.to_string()))
     }) else {
         return Ok(None);
     };
-    let local_port = entries.get(at + 1).filter(|(word, _)| word == FUNNEL_TO).and_then(|(_, values)| {
-        // The local port is the last value: a path may hold a tab.
-        let (rest, local) = values.rsplit_once('\t')?;
-        let (port, there) = rest.split_once('\t')?;
-        (port.parse::<u16>().ok()? == https_port && there == path)
-            .then(|| local.parse::<u16>().ok())
-            .flatten()
-    });
+    let local_port = entries
+        .get(at + 1)
+        .filter(|(word, _)| word == FUNNEL_TO)
+        .and_then(|(_, values)| funnel_to_line(values))
+        .and_then(|(port, there, local)| (port == https_port && there == path).then_some(local));
     Ok(Some(RecordedFunnel { https_port, path, local_port }))
 }
 
@@ -572,5 +637,158 @@ mod tests {
         assert_eq!(line(Path::new("/home/me/x\r")), None);
         // Not text.
         assert_eq!(line(Path::new(OsStr::from_bytes(b"/home/\xff"))), None);
+    }
+
+    /// A person may be told to delete lines of the record by hand, and an editor may save the
+    /// file with a byte order mark and CRLF line ends: every entry is still read, whichever
+    /// stands in the first line.
+    #[test]
+    fn a_record_saved_with_a_byte_order_mark_and_crlf_is_read_in_full() {
+        let root = std::env::temp_dir().join(format!("tenawa-made-mark-{}", std::process::id()));
+        fs::create_dir_all(root.join("data")).unwrap();
+        let env = |_: &str| None;
+        let place = Place {
+            home: root.join("home"),
+            env: &env,
+            dirs: tenawa_core::names::Dirs { config: root.join("config"), data: root.join("data") },
+            program: root.join("tenawa"),
+            platform: crate::Platform { os: crate::Os::Linux, arch: crate::Arch::X86_64 },
+            uid: 0,
+            apps_root: root.join("apps"),
+            boundary: &crate::System,
+        };
+        let lines = [
+            "made\t/h/.config",
+            "line\t/h/.zshrc",
+            "loaded\tservice",
+            "funnel\t443\t/",
+            "funnel-to\t443\t/\t8362",
+        ];
+        for first in 0..lines.len() {
+            let mut saved = lines;
+            saved.rotate_left(first);
+            let text: String = saved.iter().map(|line| format!("{line}\r\n")).collect();
+            fs::write(record(&place), format!("\u{feff}{text}")).unwrap();
+            let expected: Vec<(String, String)> = saved
+                .iter()
+                .filter_map(|line| line.split_once('\t'))
+                .map(|(word, values)| (word.to_string(), values.to_string()))
+                .collect();
+            assert_eq!(read(&place).unwrap(), expected, "first: {}", saved[0]);
+        }
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A place whose record is in a scratch folder of this test.
+    fn with_record(name: &str, work: impl FnOnce(&Place<'_>)) {
+        let root = std::env::temp_dir().join(format!("tenawa-made-{name}-{}", std::process::id()));
+        fs::create_dir_all(root.join("data")).unwrap();
+        let env = |_: &str| None;
+        work(&Place {
+            home: root.join("home"),
+            env: &env,
+            dirs: tenawa_core::names::Dirs { config: root.join("config"), data: root.join("data") },
+            program: root.join("tenawa"),
+            platform: crate::Platform { os: crate::Os::Linux, arch: crate::Arch::X86_64 },
+            uid: 0,
+            apps_root: root.join("apps"),
+            boundary: &crate::System,
+        });
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Every form of a line that any version has written (read in the history of this file): a
+    /// record that holds them must stay readable.
+    #[test]
+    fn every_form_of_a_line_that_was_ever_written_is_still_read() {
+        let forms = [
+            "made\t/h/.config",
+            "made\t/h/a folder\twith a tab",
+            "line\t/h/.zshrc",
+            "engine-start\tpicked",
+            "engine-start\tpicked\tself",
+            "engine-start\tpicked\texternal",
+            "engine-start\tchosen",
+            // Without the local port: what versions before the `funnel-to` line wrote.
+            "funnel\t443\t/",
+            "funnel\t8443\t/a path",
+            "funnel-to\t443\t/\t8362",
+            "tunnel\thttps://tenawa.example",
+            "address\tnone",
+            "loaded\tservice",
+            "loaded\ttunnel",
+            "linger\tturned-on",
+        ];
+        with_record("forms", |place| {
+            for form in forms {
+                fs::write(record(place), format!("{form}\n")).unwrap();
+                let (word, values) = form.split_once('\t').unwrap();
+                assert_eq!(read(place).unwrap(), [(word.to_string(), values.to_string())], "{form:?}");
+            }
+            fs::write(record(place), forms.join("\r\n")).unwrap();
+            assert_eq!(read(place).unwrap().len(), forms.len());
+            // The first versions wrote a bare path to a line: passed over, as before.
+            fs::write(record(place), "/h/.config\n/h/.zshrc\nfunnel\t443\t/\n").unwrap();
+            assert_eq!(read(place).unwrap(), [("funnel".to_string(), "443\t/".to_string())]);
+        });
+    }
+
+    #[test]
+    fn a_line_of_a_known_word_that_cannot_be_understood_makes_the_record_unreadable() {
+        let broken = [
+            // The tab is gone.
+            "funnel 443 /",
+            "funnel",
+            "made /h/.config",
+            "tunnel https://tenawa.example",
+            "  funnel\t443\t/",
+            "funnel \t443\t/",
+            // The value is.
+            "made\t",
+            "line\t",
+            "engine-start\tpicke",
+            "engine-start\tpicked\tbananas",
+            "funnel\tabc",
+            "funnel\t443",
+            "funnel\t443\t",
+            "funnel\t44x\t/",
+            "funnel\t443\t/ ",
+            "funnel-to\t443\t/",
+            "funnel-to\t443\t/\tx",
+            "tunnel\t",
+            "tunnel\ttenawa.example",
+            "tunnel\thttps://tenawa.example ",
+            "address\tnon",
+            "loaded\tservic",
+            "linger\toff",
+            // Line ends an editor of another time writes: all of it is one line.
+            "made\t/h/a\rline\t/h/b",
+        ];
+        with_record("broken", |place| {
+            for line in broken {
+                let text = format!("made\t/h/.config\n{line}\n");
+                fs::write(record(place), &text).unwrap();
+                assert_eq!(read(place), Err(Unreadable(UnreadableWhy::Line(2))), "{line:?}");
+                // Nothing is written over it.
+                assert!(remember_no_address(place).is_err(), "{line:?}");
+                assert_eq!(fs::read_to_string(record(place)).unwrap(), text);
+            }
+        });
+    }
+
+    #[test]
+    fn empty_lines_are_passed_over_and_a_word_this_version_does_not_know_is_kept() {
+        with_record("unknown", |place| {
+            fs::write(record(place), "\n   \nfunnel-serve\t443\n\nmade\t/h/.config\nnot an entry\n").unwrap();
+            assert_eq!(
+                read(place).unwrap(),
+                [
+                    ("funnel-serve".to_string(), "443".to_string()),
+                    ("made".to_string(), "/h/.config".to_string())
+                ]
+            );
+            remember_no_address(place).unwrap();
+            assert!(fs::read_to_string(record(place)).unwrap().starts_with("funnel-serve\t443\n"));
+        });
     }
 }

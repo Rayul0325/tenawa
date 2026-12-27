@@ -15,6 +15,17 @@
 //!
 //! What always holds:
 //!
+//! - **Only the path setup turned on is turned off.** The command that turns a
+//!   funnel off names its path, `/` included: without one Tailscale takes every
+//!   path of the port, the person's own among them.
+//! - **What a command says is not what it did.** After every command that turns
+//!   a funnel on or off the serve configuration is read again, and only that is
+//!   said and recorded. A funnel is written down before the command that turns
+//!   it on, and stays written down when what became of it cannot be seen.
+//! - **An answer that is no serve configuration is no answer**, and one that
+//!   serves nothing is believed, where something is decided or forgotten on it,
+//!   only while Tailscale says it is running: signed out, it prints the same
+//!   `{}`.
 //! - **Only `https://`.** [`outside_address`] refuses everything else, and
 //!   every address a tunnel reports goes through it before it is used.
 //! - **A tunnel the person made is never touched.** Tailscale's port 443 is
@@ -313,6 +324,21 @@ pub enum NoAddress {
     PortNotFixed,
     #[error("Tailscale could not be asked: {0}")]
     TailscaleNotReady(String),
+    /// What Tailscale serves shows nothing, and it says it is not running (its
+    /// state): it shows nothing then whether something is set or not. Nothing
+    /// was turned on.
+    #[error("Tailscale is not running (its state is `{0}`): start it and sign in, then run this again")]
+    TailscaleNotRunning(String),
+    /// Setup asked for a funnel and then could not see what became of it:
+    /// `command` is what the command said when it did not end well, `status`
+    /// why Tailscale could not be asked afterwards. The funnel is in the setup
+    /// record, so that a later run or uninstall settles it.
+    #[error(
+        "whether Tailscale turned Funnel on is not known{}: it could not be asked afterwards ({}). The funnel is written in the setup record, so that a later `tenawa setup` or `tenawa uninstall` settles it. To look: `tailscale funnel status`. To switch it off by hand: `{by_hand}`",
+        command_said(.command),
+        ended(.status)
+    )]
+    MayBeOn { command: Option<String>, status: String, by_hand: String },
     #[error(
         "Tailscale already serves something else on port 443 of this computer; tenawa does not replace it"
     )]
@@ -352,9 +378,24 @@ pub enum NoAddress {
     /// and the record still names the funnel.
     #[error(
         "setup tried to turn off its earlier funnel (`{by_hand}`) before turning on the new one, and that failed ({}); nothing was turned on, and the record still names the funnel. Run that command yourself, then run setup again",
-        ended(.problem)
+        ended(&why_not_off(.problem))
     )]
-    OldFunnel { problem: String, by_hand: String },
+    OldFunnel { problem: OffFailure, by_hand: String },
+}
+
+/// What the command that was to turn a funnel on said, when it did not end
+/// well: in parentheses, or nothing.
+fn command_said(command: &Option<String>) -> String {
+    command.as_ref().map(|said| format!(" (the command: {})", ended(said))).unwrap_or_default()
+}
+
+/// Why a funnel is not off, in the tool's own words where the command that was
+/// to turn it off said why.
+fn why_not_off(why: &OffFailure) -> String {
+    match why {
+        OffFailure::NotTurnedOff(said) => said.clone(),
+        other => other.to_string(),
+    }
 }
 
 /// What became of a funnel setup had just turned on when a later step
@@ -369,9 +410,9 @@ pub enum OffAgain {
     /// turns it off.
     #[error(
         "The funnel setup had just turned on could not be turned off again ({}): it may still be on, and stays in the setup record, so that a later `tenawa setup` or `tenawa uninstall` turns it off. To turn it off by hand: `{by_hand}`.",
-        ended(.problem)
+        ended(&why_not_off(.problem))
     )]
-    StillOn { problem: String, by_hand: String },
+    StillOn { problem: OffFailure, by_hand: String },
 }
 
 /// `text` without the period (and the space) at its end: what a program
@@ -427,7 +468,8 @@ pub enum TurnedOff {
     /// (it is off already, or serves something else now): it was left
     /// alone, and is no longer setup's.
     LeftAlone,
-    /// The tunnel was there before setup: it is the person's, and stays on.
+    /// Setup's record names no such tunnel, so it is left as it is. That is
+    /// all that is known: not whose it is, and not whether it is on.
     /// `how` turns it off by hand: one command, or, for the person's
     /// hand-made set of three Tailscale lines, the three commands one per
     /// line.
@@ -478,6 +520,20 @@ pub enum OffFailure {
     /// Tailscale did not turn the funnel off.
     #[error("Tailscale did not turn Funnel off: {0}")]
     NotTurnedOff(String),
+    /// The command that turns the funnel off ended well and the funnel is
+    /// still served.
+    #[error("`tailscale` ended well, but the funnel is still there")]
+    StillThere,
+    /// The command was run, and whether the funnel is off could not be seen:
+    /// why not.
+    #[error("whether the funnel is off is not known: {0}")]
+    NotConfirmed(String),
+    /// What Tailscale serves shows nothing, and it says it is not running (its
+    /// state): a funnel it keeps comes back when it runs again.
+    #[error(
+        "Tailscale is not running (its state is `{0}`), and then it shows no funnel whether one is set or not"
+    )]
+    TailscaleNotRunning(String),
     /// The tunnel's auto-start entry (this name) could not be unloaded.
     #[error("the auto-start entry `{entry}` could not be unloaded ({problem}), so it was left as it is")]
     EntryNotUnloaded { entry: String, problem: LoaderProblem },
@@ -513,6 +569,45 @@ fn checked(address: String) -> Result<String, NoAddress> {
     outside_address(&address).map_err(|_| NoAddress::Unusable(address))
 }
 
+/// The fields of Tailscale's serve configuration (`ipn/serve.go`,
+/// `ServeConfig`): an object with none of them that is not empty is something
+/// else, an error object say.
+const SERVE_FIELDS: [&str; 5] = ["TCP", "Web", "Services", "AllowFunnel", "Foreground"];
+
+/// Why nothing is known of what Tailscale serves.
+enum NoLook {
+    /// It did not answer with a serve configuration.
+    NoAnswer(String),
+    /// Its answer serves nothing, and it is not running (its state).
+    NotRunning(String),
+}
+
+/// [`funnel_status`] for a look that something is decided or forgotten on: a
+/// configuration that serves nothing is believed only while Tailscale says it
+/// is running, since it prints the same `{}` when signed out
+/// (`ipn/ipnlocal`, `reloadServeConfigLocked`: no profile, no configuration).
+fn settled_status(place: &Place<'_>, tailscale: &Path) -> Result<Value, NoLook> {
+    let status = funnel_status(place, tailscale).map_err(NoLook::NoAnswer)?;
+    if status.as_object().is_some_and(serde_json::Map::is_empty) {
+        let ran = place
+            .run(tailscale, &["status", "--json"], ASK_LIMIT)
+            .map_err(|error| NoLook::NoAnswer(error.to_string()))?;
+        if !ran.ok() {
+            return Err(NoLook::NoAnswer(ran.said()));
+        }
+        let said: Value = serde_json::from_str(&ran.stdout).unwrap_or(Value::Null);
+        match said["BackendState"].as_str() {
+            Some("Running") => {}
+            // (One of a few words; anything else is not repeated.)
+            Some(state) if state.len() <= 32 && state.bytes().all(|byte| byte.is_ascii_alphabetic()) => {
+                return Err(NoLook::NotRunning(state.to_string()));
+            }
+            _ => return Err(NoLook::NoAnswer("its status does not say whether it is running".to_string())),
+        }
+    }
+    Ok(status)
+}
+
 /// What `tailscale funnel status --json` says, or why it says nothing.
 fn funnel_status(place: &Place<'_>, tailscale: &Path) -> Result<Value, String> {
     let ran = place
@@ -521,10 +616,17 @@ fn funnel_status(place: &Place<'_>, tailscale: &Path) -> Result<Value, String> {
     if !ran.ok() {
         return Err(ran.said());
     }
-    if ran.stdout.trim().is_empty() {
-        return Ok(Value::Object(serde_json::Map::new()));
+    let status: Value =
+        serde_json::from_str(&ran.stdout).map_err(|_| "its answer is not JSON".to_string())?;
+    // (A field that is there is an object: an empty one is left out.)
+    let configuration = status.as_object().is_some_and(|fields| {
+        let mut known = SERVE_FIELDS.iter().filter_map(|field| fields.get(*field)).peekable();
+        fields.is_empty() || (known.peek().is_some() && known.all(Value::is_object))
+    });
+    match configuration {
+        true => Ok(status),
+        false => Err("its answer is not a serve configuration".to_string()),
     }
-    serde_json::from_str(&ran.stdout).map_err(|_| "its answer is not JSON".to_string())
 }
 
 /// A funnel in front of tenawa: where Tailscale serves it.
@@ -544,14 +646,11 @@ impl Funnel {
         format!("https://{}{port}{}", self.host, self.path.trim_end_matches('/'))
     }
 
-    /// The arguments of `tailscale` that turn off exactly this funnel.
+    /// The arguments of `tailscale` that turn off exactly this funnel. The
+    /// path is always named, `/` included: without `--set-path` Tailscale takes
+    /// every path of the port (`serve_v2.go`, `removeWebServe`).
     fn off_args(port: u16, path: &str) -> Vec<String> {
-        let mut args = vec!["funnel".to_string(), format!("--https={port}")];
-        if path != "/" {
-            args.push(format!("--set-path={path}"));
-        }
-        args.push("off".to_string());
-        args
+        vec!["funnel".to_string(), format!("--https={port}"), format!("--set-path={path}"), "off".to_string()]
     }
 }
 
@@ -599,6 +698,30 @@ fn forwards_elsewhere(status: &Value, https_port: u16, path: &str, port: u16) ->
 /// Whether the funnel on `https_port` at `path` forwards to local port `to`.
 fn forwards_to(status: &Value, to: u16, https_port: u16, path: &str) -> bool {
     funnels_of_ours(status, to).iter().any(|funnel| funnel.port == https_port && funnel.path == path)
+}
+
+/// Every `(HTTPS port, path)` that forwards to tenawa's port `to`, open to
+/// the internet or not.
+fn entries_to(status: &Value, to: u16) -> Vec<(u16, String)> {
+    let targets = [local_target(to), format!("http://localhost:{to}")];
+    let mut entries = Vec::new();
+    for (served, host) in status["Web"].as_object().into_iter().flatten() {
+        let Some(https_port) = served.rsplit_once(':').and_then(|(_, port)| port.parse::<u16>().ok()) else {
+            continue;
+        };
+        for (path, handler) in host["Handlers"].as_object().into_iter().flatten() {
+            if handler["Proxy"].as_str().is_some_and(|proxy| targets.iter().any(|target| target == proxy)) {
+                entries.push((https_port, path.clone()));
+            }
+        }
+    }
+    entries
+}
+
+/// Whether `https_port` at `path` forwards to tenawa's port `to`, open to the
+/// internet or not.
+fn serves(status: &Value, to: u16, https_port: u16, path: &str) -> bool {
+    entries_to(status, to).iter().any(|(port, at)| *port == https_port && at == path)
 }
 
 /// Every host and HTTPS port that Funnel is switched on for, with the
@@ -867,29 +990,32 @@ fn tailscale_turned_on(
     // Whether a funnel is setup's is read from the record: when that cannot
     // be read, nothing is asked, turned on or turned off.
     let mut recorded = made::funnel(place).map_err(NoAddress::RecordUnreadable)?;
-    let mut status = funnel_status(place, &tailscale).map_err(NoAddress::TailscaleNotReady)?;
-    // The funnel setup turned on for a port the settings no longer hold (the
-    // person changed `[remote] port`) is still setup's, and is turned off
-    // first. When that fails, nothing is forgotten and nothing is turned on.
-    if let Some(RecordedFunnel { https_port, path, local_port: Some(former) }) = recorded.clone()
-        && former != port
-        && forwards_to(&status, former, https_port, &path)
-    {
-        let args = Funnel::off_args(https_port, &path);
-        let by_hand = format!("tailscale {}", args.join(" "));
-        let args: Vec<&str> = args.iter().map(String::as_str).collect();
-        let problem = match place.run(&tailscale, &args, ASK_LIMIT) {
-            Ok(ran) if ran.ok() => None,
-            Ok(ran) => Some(ran.said()),
-            Err(error) => Some(error.to_string()),
-        };
-        if let Some(problem) = problem {
+    let look = || {
+        settled_status(place, &tailscale).map_err(|why| match why {
+            NoLook::NoAnswer(problem) => NoAddress::TailscaleNotReady(problem),
+            NoLook::NotRunning(state) => NoAddress::TailscaleNotRunning(state),
+        })
+    };
+    let mut status = look()?;
+    // Setup's own line that is still served and is not its outside address as things are: the
+    // one to a port the settings no longer hold (the person changed `[remote] port`), and one
+    // that is no longer open to the internet (a `tailscale serve` for another path closes
+    // Funnel for the whole port; opened again, the line would be public and nobody's). It is
+    // taken back first. When that fails, nothing is forgotten and nothing is turned on.
+    let stale = recorded.clone().filter(|recorded| {
+        let to = recorded.local_port.unwrap_or(port);
+        serves(&status, to, recorded.https_port, &recorded.path)
+            && (to != port || !forwards_to(&status, to, recorded.https_port, &recorded.path))
+    });
+    if let Some(RecordedFunnel { https_port, path, local_port }) = stale {
+        let by_hand = format!("tailscale {}", Funnel::off_args(https_port, &path).join(" "));
+        if let Err(problem) = switch_off(place, &tailscale, https_port, &path, local_port.unwrap_or(port)) {
             return Err(NoAddress::OldFunnel { problem, by_hand });
         }
         made::forget_funnel(place);
         recorded = None;
         // What Tailscale serves now, without it.
-        status = funnel_status(place, &tailscale).map_err(NoAddress::TailscaleNotReady)?;
+        status = look()?;
     }
     let ours = funnels_of_ours(&status, port);
     let is_recorded = |funnel: &Funnel| {
@@ -952,41 +1078,49 @@ fn tailscale_turned_on(
     if serves_443(&status) {
         return Err(NoAddress::TailscaleBusy);
     }
-    let ran = place
-        .run(&tailscale, &["funnel", "--bg", &port.to_string()], TURN_ON_LIMIT)
-        .map_err(|error| NoAddress::TailscaleRefused(error.to_string()))?;
-    if !ran.ok() {
-        return Err(NoAddress::TailscaleRefused(ran.said()));
+    // Where that command serves it: port 443, all of it. Written down before
+    // it is run, so that whatever happens to this run, a later one or uninstall
+    // looks for it.
+    let on = (HTTPS_PORT, "/".to_string());
+    made::remember_funnel(place, on.0, &on.1, port).map_err(|error| NoAddress::Files(error.to_string()))?;
+    let problem = match place.run(&tailscale, &["funnel", "--bg", &port.to_string()], TURN_ON_LIMIT) {
+        Ok(ran) if ran.ok() => None,
+        Ok(ran) => Some(ran.said()),
+        Err(error) => Some(error.to_string()),
+    };
+    // Whatever it said, what it did is what Tailscale serves now.
+    let status = match settled_status(place, &tailscale) {
+        Ok(status) => status,
+        Err(why) => {
+            let status = match why {
+                NoLook::NoAnswer(problem) => problem,
+                NoLook::NotRunning(state) => format!("it is not running, its state is `{state}`"),
+            };
+            let by_hand = format!("tailscale {}", Funnel::off_args(on.0, &on.1).join(" "));
+            return Err(NoAddress::MayBeOn { command: problem, status, by_hand });
+        }
+    };
+    let refused = |otherwise: &str| {
+        NoAddress::TailscaleRefused(problem.clone().unwrap_or_else(|| otherwise.to_string()))
+    };
+    // Only the line this command makes can be setup's: HTTPS port 443, path `/`, to this port.
+    // It was not there before (443 was just seen to serve nothing). Anything else that appeared
+    // meanwhile is the person's: it is never recorded and never turned off.
+    if !serves(&status, port, on.0, &on.1) {
+        made::forget_funnel(place);
+        return Err(refused("it does not report a funnel to tenawa's port"));
     }
-    // It is on: written down at once, where that command serves it (port
-    // 443, all of it), before anything else is asked or checked.
-    let mut on = (HTTPS_PORT, "/".to_string());
     let undone = |on: &(u16, String), reason: NoAddress| NoAddress::AfterTurnedOn {
         reason: Box::new(reason),
-        funnel: funnel_off_again(place, &tailscale, on),
+        funnel: funnel_off_again(place, &tailscale, on, port),
     };
-    if let Err(error) = made::remember_funnel(place, on.0, &on.1, port) {
-        return Err(undone(&on, NoAddress::Files(error.to_string())));
-    }
-    let funnel = match funnel_status(place, &tailscale) {
-        Ok(status) => {
-            let ours = funnels_of_ours(&status, port);
-            let reported = ours.iter().find(|funnel| (funnel.port, &funnel.path) == (on.0, &on.1));
-            reported.or(ours.first()).cloned()
-        }
-        Err(problem) => return Err(undone(&on, NoAddress::TailscaleRefused(problem))),
-    };
+    let funnel = funnels_of_ours(&status, port)
+        .into_iter()
+        .find(|funnel| (funnel.port, &funnel.path) == (on.0, &on.1));
     let Some(funnel) = funnel else {
-        let reason = "it does not report a funnel to tenawa's port".to_string();
-        return Err(undone(&on, NoAddress::TailscaleRefused(reason)));
+        // Served, but not open to the internet: no outside address.
+        return Err(undone(&on, refused("it serves tenawa's port inside your own network only")));
     };
-    // Where Tailscale says it serves it is what is turned off again.
-    if (funnel.port, &funnel.path) != (on.0, &on.1) {
-        on = (funnel.port, funnel.path.clone());
-        if let Err(error) = made::remember_funnel(place, on.0, &on.1, port) {
-            return Err(undone(&on, NoAddress::Files(error.to_string())));
-        }
-    }
     let address = match checked(funnel.address()) {
         Ok(address) => address,
         Err(reason) => return Err(undone(&on, reason)),
@@ -1002,23 +1136,49 @@ fn tailscale_turned_on(
     })
 }
 
-/// Turn off again the funnel this run turned on (a step after it failed),
-/// and say what became of it: off, or still on and in the setup record.
-fn funnel_off_again(place: &Place<'_>, tailscale: &Path, on: &(u16, String)) -> OffAgain {
-    let args = Funnel::off_args(on.0, &on.1);
-    let by_hand = format!("tailscale {}", args.join(" "));
+/// Turn off the funnel at `https_port` and `path` that forwards to local port
+/// `to`, and look: it is off only when it is no longer served, whatever the
+/// command said.
+fn switch_off(
+    place: &Place<'_>,
+    tailscale: &Path,
+    https_port: u16,
+    path: &str,
+    to: u16,
+) -> Result<(), OffFailure> {
+    let args = Funnel::off_args(https_port, path);
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
-    let problem = match place.run(tailscale, &args, ASK_LIMIT) {
+    let said = match place.run(tailscale, &args, ASK_LIMIT) {
         Ok(ran) if ran.ok() => None,
         Ok(ran) => Some(ran.said()),
         Err(error) => Some(error.to_string()),
     };
-    match problem {
-        None => {
+    match settled_status(place, tailscale) {
+        Ok(status) if !entries_to(&status, to).contains(&(https_port, path.to_string())) => Ok(()),
+        Ok(_) => Err(said.map_or(OffFailure::StillThere, OffFailure::NotTurnedOff)),
+        Err(why) => {
+            let why = match why {
+                NoLook::NoAnswer(problem) => problem,
+                NoLook::NotRunning(state) => format!("it is not running, its state is `{state}`"),
+            };
+            let said = said.map(|said| format!("the command: {}; ", ended(&said))).unwrap_or_default();
+            Err(OffFailure::NotConfirmed(format!("{said}{why}")))
+        }
+    }
+}
+
+/// Turn off again the funnel this run turned on (a step after it failed),
+/// and say what became of it: off, or still on and in the setup record.
+fn funnel_off_again(place: &Place<'_>, tailscale: &Path, on: &(u16, String), port: u16) -> OffAgain {
+    match switch_off(place, tailscale, on.0, &on.1, port) {
+        Ok(()) => {
             made::forget_funnel(place);
             OffAgain::Off
         }
-        Some(problem) => OffAgain::StillOn { problem, by_hand },
+        Err(problem) => {
+            let by_hand = format!("tailscale {}", Funnel::off_args(on.0, &on.1).join(" "));
+            OffAgain::StillOn { problem, by_hand }
+        }
     }
 }
 
@@ -1058,12 +1218,16 @@ fn funnel_off(place: &Place<'_>, recorded: RecordedFunnel, port: u16) -> TurnedO
     let Some(tailscale) = place.find("tailscale") else {
         return TurnedOff::Failed(OffFailure::NotInstalled("tailscale"));
     };
-    let status = match funnel_status(place, &tailscale) {
+    let status = match settled_status(place, &tailscale) {
         Ok(status) => status,
         // Not known to be off: it stays recorded.
-        Err(problem) => return TurnedOff::Failed(OffFailure::NotAsked(problem)),
+        Err(NoLook::NoAnswer(problem)) => return TurnedOff::Failed(OffFailure::NotAsked(problem)),
+        Err(NoLook::NotRunning(state)) => {
+            return TurnedOff::Failed(OffFailure::TailscaleNotRunning(state));
+        }
     };
-    if !forwards_to(&status, local_port.unwrap_or(port), funnel_port, &path) {
+    // Setup's line, served there, open to the internet or not.
+    if !serves(&status, local_port.unwrap_or(port), funnel_port, &path) {
         if local_port.is_none()
             && let Some(forwards) = forwards_elsewhere(&status, funnel_port, &path, port)
         {
@@ -1075,16 +1239,13 @@ fn funnel_off(place: &Place<'_>, recorded: RecordedFunnel, port: u16) -> TurnedO
         made::forget_funnel(place);
         return TurnedOff::LeftAlone;
     }
-    let args = Funnel::off_args(funnel_port, &path);
-    let args: Vec<&str> = args.iter().map(String::as_str).collect();
-    match place.run(&tailscale, &args, ASK_LIMIT) {
-        Ok(ran) if ran.ok() => {
+    match switch_off(place, &tailscale, funnel_port, &path, local_port.unwrap_or(port)) {
+        Ok(()) => {
             made::forget_funnel(place);
             TurnedOff::Off { left: None }
         }
-        // Still on: it stays recorded.
-        Ok(ran) => TurnedOff::Failed(OffFailure::NotTurnedOff(ran.said())),
-        Err(error) => TurnedOff::Failed(OffFailure::NotTurnedOff(error.to_string())),
+        // Still on, or not seen to be off: it stays recorded.
+        Err(why) => TurnedOff::Failed(why),
     }
 }
 

@@ -15,8 +15,8 @@ use tenawa_setup::address::{
 };
 use tenawa_setup::made::made_paths;
 use tenawa_setup::{
-    AddressError, Boundary, LoaderProblem, NoAddress, OffAgain, OffFailure, Os, Ran, Shared443, TurnedOff,
-    Withheld, outside_address,
+    AddressError, Boundary, LoaderProblem, NoAddress, OffFailure, Os, Ran, Shared443, TurnedOff, Withheld,
+    outside_address,
 };
 use tenawa_store::{AddressSource, OutsideAddress};
 
@@ -29,19 +29,23 @@ fn funnel_to(target: &str) -> String {
     )
 }
 
+/// What `tailscale status --json` says while it runs.
+const RUNNING: &str = "{ \"BackendState\": \"Running\" }\n";
+
 /// A `tailscale` whose funnel is on or off.
 fn tailscale(on: &Cell<bool>) -> Fake<'_> {
     Fake::new(move |line, _| {
         Ok(match line {
             "tailscale funnel status --json" if on.get() => said(&funnel_to("http://127.0.0.1:8362")),
             "tailscale funnel status --json" => said("{}\n"),
+            "tailscale status --json" => said(RUNNING),
             "tailscale funnel --bg 8362" => {
                 on.set(true);
                 said(
                     "Available on the internet:\n\nhttps://box.tail1234.ts.net/\n|-- proxy http://127.0.0.1:8362\n",
                 )
             }
-            "tailscale funnel --https=443 off" => {
+            "tailscale funnel --https=443 --set-path=/ off" => {
                 on.set(false);
                 said("")
             }
@@ -202,7 +206,12 @@ fn tailscale_funnel_is_turned_on_in_front_of_the_port_and_gives_the_address() {
     assert_eq!(made.as_setting(), outside("https://box.tail1234.ts.net", AddressSource::Tailscale));
     assert_eq!(
         fake.runs(),
-        ["tailscale funnel status --json", "tailscale funnel --bg 8362", "tailscale funnel status --json"]
+        [
+            "tailscale funnel status --json",
+            "tailscale status --json",
+            "tailscale funnel --bg 8362",
+            "tailscale funnel status --json"
+        ]
     );
     assert_eq!(
         fake.calls.borrow()[0].program,
@@ -231,7 +240,7 @@ fn a_funnel_to_tenawa_that_was_there_before_setup_is_used_with_its_port_and_path
     let on_8443 = "{\"TCP\":{\"443\":{\"HTTPS\":true},\"8443\":{\"HTTPS\":true}},\"Web\":{\"box.tail1234.ts.net:443\":{\"Handlers\":{\"/\":{\"Proxy\":\"http://127.0.0.1:3000\"}}},\"box.tail1234.ts.net:8443\":{\"Handlers\":{\"/\":{\"Proxy\":\"http://127.0.0.1:8362\"}}}},\"AllowFunnel\":{\"box.tail1234.ts.net:443\":true,\"box.tail1234.ts.net:8443\":true}}";
     let under_path = "{\"TCP\":{\"443\":{\"HTTPS\":true}},\"Web\":{\"box.tail1234.ts.net:443\":{\"Handlers\":{\"/\":{\"Proxy\":\"http://127.0.0.1:3000\"},\"/tenawa\":{\"Proxy\":\"http://127.0.0.1:8362\"}}}},\"AllowFunnel\":{\"box.tail1234.ts.net:443\":true}}";
     for (status, address, by_hand) in [
-        (on_8443, "https://box.tail1234.ts.net:8443", "tailscale funnel --https=8443 off"),
+        (on_8443, "https://box.tail1234.ts.net:8443", "tailscale funnel --https=8443 --set-path=/ off"),
         (
             under_path,
             "https://box.tail1234.ts.net/tenawa",
@@ -317,7 +326,15 @@ fn turning_off_turns_off_the_funnel_setup_turned_on() {
     fake.clear();
     let turned = turn_off(&place, &made.as_setting(), PORT);
     assert_eq!(turned, TurnedOff::Off { left: None });
-    assert_eq!(fake.runs(), ["tailscale funnel status --json", "tailscale funnel --https=443 off"]);
+    assert_eq!(
+        fake.runs(),
+        [
+            "tailscale funnel status --json",
+            "tailscale funnel --https=443 --set-path=/ off",
+            "tailscale funnel status --json",
+            "tailscale status --json"
+        ]
+    );
     assert!(!on.get());
     // Off already: nothing is left of setup's, and nothing is run for it.
     fake.clear();
@@ -366,7 +383,9 @@ fn a_tailscale_that_cannot_make_the_address_says_why_and_setup_goes_on() {
         (&|_| said("not json"), "not JSON"),
     ];
     for (answer, expected) in cases {
-        let fake = Fake::new(|line, _| Ok(answer(line)));
+        let fake = Fake::new(|line, _| {
+            Ok(if line == "tailscale status --json" { said(RUNNING) } else { answer(line) })
+        });
         let refused = tailscale_on(&scratch.place(&lookup, &fake, Os::MacOs), PORT).unwrap_err();
         assert!(refused.to_string().contains(expected), "{refused}");
     }
@@ -374,7 +393,9 @@ fn a_tailscale_that_cannot_make_the_address_says_why_and_setup_goes_on() {
     // address the entrance can be served under.
     let turned_on = Cell::new(false);
     let fake = Fake::new(|line, _| {
-        Ok(if line.contains("--bg") {
+        Ok(if line == "tailscale status --json" {
+            said(RUNNING)
+        } else if line.contains("--bg") {
             turned_on.set(true);
             said("")
         } else if turned_on.get() {
@@ -412,14 +433,15 @@ impl Tailscale {
                     said(&funnel_to("http://127.0.0.1:8362"))
                 }
                 "tailscale funnel status --json" => said("{}\n"),
+                "tailscale status --json" => said(RUNNING),
                 "tailscale funnel --bg 8362" => {
                     self.on.set(true);
                     said("")
                 }
-                "tailscale funnel --https=443 off" if self.stuck.get() => {
+                "tailscale funnel --https=443 --set-path=/ off" if self.stuck.get() => {
                     failed(1, "Tailscale is stopped.\n")
                 }
-                "tailscale funnel --https=443 off" => {
+                "tailscale funnel --https=443 --set-path=/ off" => {
                     self.on.set(false);
                     said("")
                 }
@@ -429,7 +451,7 @@ impl Tailscale {
     }
 }
 
-const FUNNEL_OFF: &str = "tailscale funnel --https=443 off";
+const FUNNEL_OFF: &str = "tailscale funnel --https=443 --set-path=/ off";
 
 #[test]
 fn a_funnel_that_cannot_be_turned_off_stays_recorded_and_is_turned_off_by_a_later_run() {
@@ -468,14 +490,22 @@ fn a_funnel_that_cannot_be_turned_off_stays_recorded_and_is_turned_off_by_a_late
         set_broken(&tailscale, false);
         fake.clear();
         assert_eq!(turn_off(&place, &made.as_setting(), PORT), TurnedOff::Off { left: None });
-        assert_eq!(fake.runs(), ["tailscale funnel status --json", FUNNEL_OFF]);
+        assert_eq!(
+            fake.runs(),
+            [
+                "tailscale funnel status --json",
+                FUNNEL_OFF,
+                "tailscale funnel status --json",
+                "tailscale status --json"
+            ]
+        );
         assert!(!tailscale.on.get() && recorded(&place).is_empty());
     }
 }
 
 #[test]
-fn a_funnel_whose_later_step_fails_is_turned_off_again_at_once() {
-    // The funnel is on, and then Tailscale does not answer the question where it serves it.
+fn a_funnel_that_cannot_be_looked_at_after_it_was_asked_for_is_recorded_as_possibly_on() {
+    // The funnel is on, and then Tailscale does not answer the question what it serves.
     let scratch = Scratch::new();
     scratch.stand_in("tailscale");
     let tailscale = Tailscale::new();
@@ -493,24 +523,33 @@ fn a_funnel_whose_later_step_fails_is_turned_off_again_at_once() {
     let place = scratch.place(&lookup, &fake, Os::MacOs);
 
     let refused = tailscale_on(&place, PORT).unwrap_err();
-    let NoAddress::AfterTurnedOn { reason, funnel } = &refused else { panic!("{refused:?}") };
-    assert_eq!(**reason, NoAddress::TailscaleRefused("Tailscale is stopped.".to_string()));
-    assert_eq!(*funnel, OffAgain::Off);
-    assert_eq!(funnel.to_string(), "The funnel setup had just turned on was turned off again.");
-    // (What Tailscale said ends with a period: the sentence goes on without doubling it.)
-    assert!(
-        refused.to_string().starts_with("Tailscale did not turn Funnel on: Tailscale is stopped. The funnel")
+    assert_eq!(
+        refused,
+        NoAddress::MayBeOn {
+            command: None,
+            status: "Tailscale is stopped.".to_string(),
+            by_hand: FUNNEL_OFF.to_string()
+        }
     );
+    let said = refused.to_string();
+    for words in ["is not known", "written in the setup record", "`tailscale funnel status`", FUNNEL_OFF] {
+        assert!(said.contains(words), "`{words}` missing from: {said}");
+    }
+    assert!(!said.contains("did not turn"), "{said}");
+    // Nothing was turned off on a guess.
     assert_eq!(
         fake.runs(),
         [
             "tailscale funnel status --json",
+            "tailscale status --json",
             "tailscale funnel --bg 8362",
-            "tailscale funnel status --json",
-            FUNNEL_OFF
+            "tailscale funnel status --json"
         ]
     );
-    // Off, and nothing of it is left in the record.
+    assert!(tailscale.on.get());
+    // A later run settles it.
+    assert_eq!(recorded(&place), [(AddressSource::Tailscale, vec![FUNNEL_OFF.to_string()])]);
+    assert_eq!(turn_off_recorded(&place, AddressSource::Tailscale, PORT), TurnedOff::Off { left: None });
     assert!(!tailscale.on.get() && recorded(&place).is_empty());
 }
 
@@ -520,12 +559,13 @@ fn a_funnel_that_could_not_be_turned_off_again_is_in_the_record_for_a_later_run(
     scratch.stand_in("tailscale");
     let tailscale = Tailscale::new();
     tailscale.stuck.set(true);
-    let asked = Cell::new(0);
     let inner = tailscale.fake();
+    // The funnel is on, at a host name no address can be made of: it is to be turned off again.
     let fake = Fake::new(|line, call| {
-        if line == "tailscale funnel status --json" {
-            asked.set(asked.get() + 1);
-            tailscale.deaf.set(asked.get() == 2);
+        if line == "tailscale funnel status --json" && tailscale.on.get() {
+            let status =
+                funnel_to("http://127.0.0.1:8362").replace("box.tail1234.ts.net:443", "bad host/x:443");
+            return Ok(said(&status));
         }
         inner.run(call)
     });
@@ -539,18 +579,26 @@ fn a_funnel_that_could_not_be_turned_off_again_is_in_the_record_for_a_later_run(
     for words in [
         "could not be turned off again (Tailscale is stopped): it may still be on",
         "stays in the setup record",
-        "`tailscale funnel --https=443 off`",
+        "`tailscale funnel --https=443 --set-path=/ off`",
     ] {
         assert!(said.contains(words), "`{words}` missing from: {said}");
     }
-    // It was written down the moment it was on: the settings never held its address, the
+    // It was written down before it was on: the settings never held its address, the
     // record does, and that is enough to turn it off.
     assert!(tailscale.on.get());
     assert_eq!(recorded(&place), [(AddressSource::Tailscale, vec![FUNNEL_OFF.to_string()])]);
     tailscale.stuck.set(false);
     fake.clear();
     assert_eq!(turn_off_recorded(&place, AddressSource::Tailscale, PORT), TurnedOff::Off { left: None });
-    assert_eq!(fake.runs(), ["tailscale funnel status --json", FUNNEL_OFF]);
+    assert_eq!(
+        fake.runs(),
+        [
+            "tailscale funnel status --json",
+            FUNNEL_OFF,
+            "tailscale funnel status --json",
+            "tailscale status --json"
+        ]
+    );
     assert!(!tailscale.on.get() && recorded(&place).is_empty());
     // Nothing recorded: nothing to turn off, and nothing is run.
     fake.clear();
@@ -602,7 +650,9 @@ fn a_funnel_path_that_cannot_be_one_line_is_never_written_into_the_record() {
     .to_string();
     let on = Cell::new(false);
     let fake = Fake::new(|line, _| {
-        Ok(if line.contains("--bg") {
+        Ok(if line == "tailscale status --json" {
+            said(RUNNING)
+        } else if line.contains("--bg") {
             on.set(true);
             said("")
         } else if line.contains("status") && on.get() {
@@ -617,7 +667,8 @@ fn a_funnel_path_that_cannot_be_one_line_is_never_written_into_the_record() {
     let lookup = |key: &str| env.get(key).cloned();
     let place = scratch.place(&lookup, &fake, Os::MacOs);
     let refused = tailscale_on(&place, PORT).unwrap_err();
-    assert!(matches!(refused, NoAddress::AfterTurnedOn { .. }), "{refused:?}");
+    // Only the path `/` is ever recorded for a funnel setup asks for: this one is not setup's.
+    assert!(matches!(refused, NoAddress::TailscaleRefused(_)), "{refused:?}");
     assert!(!made_paths(&place).contains(&keep), "{:?}", made_paths(&place));
     let record = fs::read_to_string(scratch.dirs().data.join("setup-made")).unwrap_or_default();
     assert!(!record.contains("keep"), "{record}");
@@ -1132,9 +1183,9 @@ fn port_443_is_taken_when_something_else_is_served_there() {
 fn port_443_is_not_taken_when_nothing_or_only_tenawas_own_line_is_there() {
     let scratch = Scratch::new();
     scratch.stand_in("tailscale");
-    // Nothing served (an empty answer, and an empty object); only tenawa's own funnel.
+    // Nothing served (an empty object); only tenawa's own funnel.
     for status in
-        ["", "{}\n", funnel_to("http://127.0.0.1:8362").as_str(), funnel_to("http://localhost:8362").as_str()]
+        ["{}\n", funnel_to("http://127.0.0.1:8362").as_str(), funnel_to("http://localhost:8362").as_str()]
     {
         assert_eq!(looked_at_443(&scratch, status, PORT).0, Ok(false), "{status}");
     }
@@ -1570,6 +1621,6 @@ fn how_a_funnel_is_turned_off_by_hand_names_no_query_or_fragment_of_the_address(
     }
     assert_eq!(
         off_by_hand(&place, &outside("https://box.tail1234.ts.net:8443?fake=1", AddressSource::Tailscale)),
-        ["tailscale funnel --https=8443 off"]
+        ["tailscale funnel --https=8443 --set-path=/ off"]
     );
 }

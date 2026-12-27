@@ -18,7 +18,7 @@ To do it yourself, read on. There are two ways: npm (or bun), and building from 
 
 ```sh
 npm install -g tenawa
-tenawa --version     # prints the version, for example tenawa 0.2.0
+tenawa --version     # prints the version, for example tenawa 0.2.1
 ```
 
 npm puts the launcher `tenawa` on your `PATH` and, next to it, the one package that fits your computer: `tenawa-darwin-arm64`, `tenawa-darwin-x64`, `tenawa-linux-arm64` or `tenawa-linux-x64`. tenawa's packages run no script while they install. With bun it is `bun install -g tenawa`; the launcher is a Node script, so bun needs Node 18 or newer on the computer too. If npm says it cannot write to its global folder, that is a matter of how npm is set up on your computer; do not use `sudo` for it. There is no package for Windows: there, `tenawa` says so, and you build from source (below). The macOS programs are not signed ([guide/security.md](security.md)).
@@ -35,7 +35,7 @@ npm puts the launcher `tenawa` on your `PATH` and, next to it, the one package t
    ```
 
 3. Copy the one file `target/release/tenawa` into a folder on your `PATH` (the folders your terminal looks in for commands), for example `~/.local/bin`.
-4. Check it: `tenawa --version` prints the version (`tenawa 0.2.0` for the version of this tree). If the terminal does not find `tenawa`, the folder of step 3 is not on your `PATH`.
+4. Check it: `tenawa --version` prints the version (`tenawa 0.2.1` for the version of this tree). If the terminal does not find `tenawa`, the folder of step 3 is not on your `PATH`.
 
 To remove a tenawa that you built, delete that file. If you have run `tenawa setup`, run `tenawa uninstall` first ([below](#change-an-answer-or-remove-tenawa)); the same goes for `npm uninstall -g tenawa` after an install with npm.
 
@@ -181,7 +181,7 @@ Each line that starts with `-` is one thing setup did. The `undo:` line under it
 `tenawa status` shows where things stand at any time. This is what it shows after a setup like the one above, written out from the program's code in the same way as the report (the process number and the times are examples):
 
 ```text
-tenawa 0.2.0
+tenawa 0.2.1
 Engine:           running, version 0.1.21 (engine_start: external)
 Service:          running (pid 74755, since 2026-11-19 17:26:38 +09:00)
 Role:             main

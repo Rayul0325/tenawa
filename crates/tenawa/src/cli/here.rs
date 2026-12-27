@@ -11,7 +11,8 @@ use std::path::{Path, PathBuf};
 use tenawa_core::names::PROGRAM;
 use tenawa_setup::made::RECORD_FILE;
 use tenawa_setup::{
-    Change, FileChange, Forwards, LeftOn, Place, Platform, System, TurnedOff, Unreadable, find_program,
+    Change, FileChange, Forwards, LeftOn, OffFailure, Place, Platform, System, TurnedOff, Unreadable,
+    UnreadableWhy, find_program,
 };
 use tenawa_store::{AddressSource, Settings, Store, StoreError};
 
@@ -188,6 +189,17 @@ pub(crate) fn address_not_taken_out(lang: Lang, error: &dyn std::fmt::Display) -
 pub(crate) fn record_unreadable_sentence(lang: Lang, place: &Place<'_>, record: &Unreadable) -> String {
     let why = said::unreadable(lang, record);
     let file = place.shown(&place.dirs.data.join(RECORD_FILE));
+    // One line that cannot be understood is put right; the file is not given up for it.
+    if let UnreadableWhy::Line(number) = record.why() {
+        return match lang {
+            Lang::En => format!(
+                "{why}. So whether setup turned something on is not known, and nothing was turned off, forgotten or changed. The record is the file {file}. Put line {number} right, or delete that line if what it stands for is known to be off or gone. tenawa switches nothing off on account of a line that begins with `engine-start`, `address` or `linger`, so such a line may simply be deleted; without the `linger` line, `uninstall` no longer reminds you that lingering stays on. A line holds a word and its values with a tab between them; a right one, where <TAB> stands for the Tab key: `funnel<TAB>443<TAB>/`. Then run this again."
+            ),
+            Lang::Ko => format!(
+                "{why}. 그래서 준비 명령이 켠 것이 있는지 알 수 없고, 아무것도 끄거나 잊거나 바꾸지 않았습니다. 준비 기록은 {file} 파일입니다. {number}번째 줄을 바로잡거나, 그 줄이 가리키는 것이 꺼졌거나 없어진 것을 확인했다면 그 줄을 지우세요. `engine-start`, `address`, `linger` 로 시작하는 줄 때문에 tenawa 가 끄는 것은 없으니 그냥 지워도 됩니다. 다만 `linger` 줄을 지우면 `uninstall` 이 lingering 이 켜진 채 남는다고 더는 알려 주지 않습니다. 한 줄은 낱말과 값이고 그 사이는 탭입니다. 바른 줄의 예(<탭> 자리에서 Tab 키를 누릅니다): `funnel<탭>443<탭>/`. 그런 다음 다시 실행하세요."
+            ),
+        };
+    }
     match lang {
         Lang::En => format!(
             "{why}. So whether setup turned something on is not known, and nothing was turned off, forgotten or changed. The record is the file {file}. Repair that file, or remove it by hand: removing it means that tenawa no longer knows what setup made, so what setup turned on (a Tailscale funnel, a tunnel and its auto-start entry, the capture line in your start-up files, the auto-start entry of the service) then has to be taken away by hand. Then run this again."
@@ -316,13 +328,18 @@ pub(crate) fn turned_off_sentence(lang: Lang, turned: &TurnedOff) -> Option<Stri
         }
         TurnedOff::NotSetups { how } => Some(match lang {
             Lang::En => format!(
-                "The tunnel was there before setup, so it is yours and was left on; to turn it off yourself: `{how}`."
+                "Setup has no record of turning this tunnel on, so it was left as it is; to turn it off yourself: `{how}`."
             ),
             Lang::Ko => {
-                format!("그 터널은 준비 명령 전부터 있던 것이라 그대로 켜 두었습니다. 직접 끄려면: `{how}`.")
+                format!("그 터널은 준비 명령이 켠 것으로 기록돼 있지 않아 그대로 두었습니다. 직접 끄려면: `{how}`.")
             }
         }),
         TurnedOff::LeftOnUnknown(left) => Some(left_on_sentence(lang, left)),
+        TurnedOff::Failed(OffFailure::NotConfirmed(seen)) => Some(format!(
+            "{} ({}).",
+            lang.pick("Whether the tunnel is off could not be seen", "터널이 꺼졌는지 확인하지 못했습니다"),
+            tenawa_setup::address::ended(seen)
+        )),
         TurnedOff::Failed(why) => Some(format!(
             "{} ({}).",
             lang.pick("The tunnel could not be turned off", "터널을 끄지 못했습니다"),
@@ -360,7 +377,7 @@ mod tests {
     }
 
     #[test]
-    fn an_address_that_was_there_before_setup_names_one_command_or_all_three_of_a_set() {
+    fn an_address_setup_has_no_record_of_names_one_command_or_all_three_of_a_set() {
         let one = TurnedOff::NotSetups { how: "tailscale funnel off".to_string() };
         let three =
             TurnedOff::NotSetups { how: "tailscale a off\ntailscale b off\ntailscale c off".to_string() };
@@ -370,6 +387,34 @@ mod tests {
             let said = turned_off_sentence(lang, &three).unwrap();
             assert!(said.contains("\n  tailscale a off\n  tailscale b off\n  tailscale c off"), "{said}");
             assert!(!said.contains('`'), "no command is run together in one quote: {said}");
+        }
+    }
+
+    /// Setup knows only that its record does not name the tunnel: not that
+    /// it was there before, not whose it is, and not that it is on.
+    #[test]
+    fn an_address_setup_has_no_record_of_is_said_as_that_and_no_more() {
+        let one = TurnedOff::NotSetups { how: "tailscale funnel off".to_string() };
+        assert_eq!(
+            turned_off_sentence(Lang::En, &one).unwrap(),
+            "Setup has no record of turning this tunnel on, so it was left as it is; to turn it off yourself: \
+             `tailscale funnel off`."
+        );
+        assert_eq!(
+            turned_off_sentence(Lang::Ko, &one).unwrap(),
+            "그 터널은 준비 명령이 켠 것으로 기록돼 있지 않아 그대로 두었습니다. 직접 끄려면: `tailscale funnel off`."
+        );
+    }
+
+    #[test]
+    fn a_funnel_that_was_told_to_turn_off_and_not_seen_is_not_said_to_have_stayed_on() {
+        let unseen = TurnedOff::Failed(OffFailure::NotConfirmed("Tailscale is stopped.".to_string()));
+        for (lang, known, claim) in [
+            (Lang::En, "could not be seen (Tailscale is stopped).", "could not be turned off"),
+            (Lang::Ko, "확인하지 못했습니다 (Tailscale is stopped).", "끄지 못했습니다"),
+        ] {
+            let said = turned_off_sentence(lang, &unseen).unwrap();
+            assert!(said.contains(known) && !said.contains(claim), "{said}");
         }
     }
 
